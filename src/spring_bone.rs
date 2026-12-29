@@ -2,7 +2,7 @@
 //! and init-overlap exclusion (skirt, hair, bangs, earrings, ribbons).
 
 use crate::math::{Mat4, Quat, Vec3};
-use crate::vrm::{ColliderShape, VrmModel};
+use crate::vrm::{ColliderShape, SpringChain, SpringCollider, VrmModel};
 
 const FIXED_DT: f32 = 1.0 / 120.0;
 const MAX_FRAME_DT: f32 = 0.05;
@@ -13,6 +13,7 @@ pub struct SpringConfig {
     pub stiffness_scale: f32,
     pub drag_scale: f32,
     pub gravity_scale: f32,
+    pub wind_scale: f32,
 }
 
 impl Default for SpringConfig {
@@ -21,8 +22,179 @@ impl Default for SpringConfig {
             stiffness_scale: 1.0,
             drag_scale: 1.0,
             gravity_scale: 1.0,
+            wind_scale: 1.0,
         }
     }
+}
+
+fn compute_rest_world_mats(model: &VrmModel) -> Vec<Mat4> {
+    let mut world = vec![Mat4::IDENTITY; model.nodes.len()];
+    for &idx in &model.topo_order {
+        if idx >= model.nodes.len() {
+            continue;
+        }
+        let local = model.nodes[idx].rest_local_matrix();
+        world[idx] = match model.nodes[idx].parent {
+            Some(p) if p < world.len() => world[p].mul(local),
+            _ => local,
+        };
+    }
+    world
+}
+
+fn model_has_leg_colliders(model: &VrmModel) -> bool {
+    let hb = model.humanoid;
+    let leg_nodes = [
+        hb.left_upper_leg,
+        hb.right_upper_leg,
+        hb.left_lower_leg,
+        hb.right_lower_leg,
+    ];
+    model
+        .spring_colliders
+        .iter()
+        .any(|col| leg_nodes.contains(&Some(col.node)))
+}
+
+/// Generates left/right thigh capsule colliders when the model defines no leg colliders.
+pub fn auto_thigh_colliders(model: &VrmModel) -> Vec<SpringCollider> {
+    if model_has_leg_colliders(model) {
+        return Vec::new();
+    }
+    let rest_world = compute_rest_world_mats(model);
+    let mut out = Vec::with_capacity(2);
+    for (upper_opt, lower_opt) in [
+        (model.humanoid.left_upper_leg, model.humanoid.left_lower_leg),
+        (model.humanoid.right_upper_leg, model.humanoid.right_lower_leg),
+    ] {
+        let Some(upper) = upper_opt else {
+            continue;
+        };
+        if upper >= model.nodes.len() {
+            continue;
+        }
+        let mut d = if let Some(lower) = lower_opt
+            && lower < model.nodes.len()
+        {
+            if model.nodes[lower].parent == Some(upper) {
+                model.nodes[lower].rest_translation
+            } else {
+                rest_world[upper]
+                    .inverse_trs()
+                    .transform_point(rest_world[lower].translation())
+            }
+        } else {
+            Vec3::ZERO
+        };
+        if !d.is_finite() || d.length() < 0.05 {
+            d = Vec3::new(0.0, -(model.height_meters * 0.24).clamp(0.25, 0.55), 0.0);
+        }
+        let len = d.length().clamp(0.15, 0.70);
+        let offset = d * 0.12;
+        let tail = d * 0.92;
+        let radius = (len * 0.19).clamp(0.055, 0.11);
+        out.push(SpringCollider {
+            node: upper,
+            shape: ColliderShape::Capsule {
+                offset,
+                tail,
+                radius,
+            },
+        });
+    }
+    out
+}
+
+fn is_bust_name(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("bust") || lower.contains("breast") || lower.contains("boob")
+}
+
+fn is_lower_cloth_name(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("skirt")
+        || lower.contains("coat")
+        || lower.contains("dress")
+        || lower.contains("cloth")
+        || lower.contains("hem")
+        || lower.contains("ribbon")
+        || lower.contains("cape")
+        || lower.contains("apron")
+        || lower.contains("tail")
+}
+
+fn chain_uses_auto_thigh_colliders(
+    model: &VrmModel,
+    chain: &SpringChain,
+    rest_world: &[Mat4],
+    hips_y: f32,
+) -> bool {
+    if is_bust_name(&chain.name) {
+        return false;
+    }
+    if !chain.joints.is_empty()
+        && chain.joints.iter().all(|j| {
+            model
+                .nodes
+                .get(j.node)
+                .is_some_and(|n| is_bust_name(&n.name))
+        })
+    {
+        return false;
+    }
+    if is_lower_cloth_name(&chain.name)
+        || chain.joints.iter().any(|j| {
+            model
+                .nodes
+                .get(j.node)
+                .is_some_and(|n| is_lower_cloth_name(&n.name))
+        })
+    {
+        return true;
+    }
+    chain.joints.iter().any(|j| {
+        rest_world
+            .get(j.node)
+            .is_some_and(|m| m.translation().y <= hips_y + 0.08)
+    })
+}
+
+fn chain_has_static_cloth_siblings(
+    model: &VrmModel,
+    chain: &SpringChain,
+    all_spring_nodes: &std::collections::HashSet<usize>,
+) -> bool {
+    let is_cloth = is_lower_cloth_name(&chain.name)
+        || chain.joints.iter().any(|j| {
+            model
+                .nodes
+                .get(j.node)
+                .is_some_and(|n| is_lower_cloth_name(&n.name))
+        });
+    if !is_cloth {
+        return false;
+    }
+    let Some(root_joint) = chain.joints.first() else {
+        return false;
+    };
+    let Some(parent_idx) = model.nodes.get(root_joint.node).and_then(|n| n.parent) else {
+        return false;
+    };
+    model.nodes[parent_idx].children.iter().any(|&child| {
+        !all_spring_nodes.contains(&child)
+            && model
+                .nodes
+                .get(child)
+                .is_some_and(|n| is_lower_cloth_name(&n.name))
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SimFrame {
+    world_to_sim: Mat4,
+    sim_to_world: Mat4,
+    sim_scale: f32,
+    uses_root_fallback: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -85,13 +257,20 @@ fn clamp_dir_angle(dir: Vec3, rest_dir: Vec3, max_angle: f32) -> Vec3 {
         .normalize_or_zero()
 }
 
-fn max_swing_angle_for_bone(bone_length: f32) -> f32 {
-    if bone_length < 0.08 {
+fn max_swing_angle_for_joint(bone_length: f32, chain_len: usize, is_partial_static: bool) -> f32 {
+    let mut limit = if bone_length < 0.08 {
         let t = ((bone_length - 0.02) / 0.06).clamp(0.0, 1.0);
-        0.45 + t * (0.65 - 0.45)
+        0.40 + t * 0.20
     } else {
-        1.13
+        0.95
+    };
+    if chain_len > 2 {
+        limit = limit.min((1.05 / (chain_len as f32).sqrt()).clamp(0.18, 0.95));
     }
+    if is_partial_static {
+        limit = limit.min(0.14);
+    }
+    limit
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +299,10 @@ impl Default for JointRuntime {
 #[derive(Default)]
 pub struct SpringBoneState {
     chains: Vec<Vec<JointRuntime>>,
+    auto_colliders: Vec<SpringCollider>,
+    chain_colliders: Vec<Vec<usize>>,
+    chain_partial_static: Vec<bool>,
+    colliders_built: bool,
     last_origin: Vec3,
     has_origin: bool,
     accumulator: f32,
@@ -128,6 +311,10 @@ pub struct SpringBoneState {
 impl SpringBoneState {
     pub fn reset(&mut self) {
         self.chains.clear();
+        self.auto_colliders.clear();
+        self.chain_colliders.clear();
+        self.chain_partial_static.clear();
+        self.colliders_built = false;
         self.has_origin = false;
         self.accumulator = 0.0;
     }
@@ -140,6 +327,7 @@ impl SpringBoneState {
         model: &VrmModel,
         char_origin: Vec3,
         root_rot: Quat,
+        time_sec: f64,
         dt_sec: f32,
         config: SpringConfig,
         local_trans: &[Vec3],
@@ -151,21 +339,93 @@ impl SpringBoneState {
         // Guard against teleports (> 3m jump in a single frame resets spring velocity).
         let teleported = self.has_origin && (char_origin - self.last_origin).length_sq() > 9.0;
         let is_hitch = !dt_sec.is_finite() || dt_sec > 0.1;
+        let frame_delta_origin = if self.has_origin && !teleported {
+            char_origin - self.last_origin
+        } else {
+            Vec3::ZERO
+        };
         self.last_origin = char_origin;
         self.has_origin = true;
 
-        if self.chains.len() != model.spring_chains.len() {
+        if !self.colliders_built || self.chains.len() != model.spring_chains.len() {
             self.chains = model
                 .spring_chains
                 .iter()
                 .map(|c| vec![JointRuntime::default(); c.joints.len()])
                 .collect();
+            let mut all_spring_nodes = std::collections::HashSet::new();
+            for chain in &model.spring_chains {
+                for j in &chain.joints {
+                    all_spring_nodes.insert(j.node);
+                }
+            }
+            self.chain_partial_static = model
+                .spring_chains
+                .iter()
+                .map(|chain| chain_has_static_cloth_siblings(model, chain, &all_spring_nodes))
+                .collect();
+            self.auto_colliders = auto_thigh_colliders(model);
+            let rest_world = compute_rest_world_mats(model);
+            let hips_y = model
+                .humanoid
+                .hips
+                .and_then(|h| rest_world.get(h))
+                .map(|m| m.translation().y)
+                .unwrap_or(model.min_y + model.height_meters * 0.55);
+            let base_count = model.spring_colliders.len();
+            let auto_count = self.auto_colliders.len();
+            self.chain_colliders = model
+                .spring_chains
+                .iter()
+                .enumerate()
+                .map(|(c_idx, chain)| {
+                    let mut indices = chain.collider_indices.clone();
+                    if auto_count > 0
+                        && !self.chain_partial_static[c_idx]
+                        && chain_uses_auto_thigh_colliders(model, chain, &rest_world, hips_y)
+                    {
+                        indices.extend(base_count..(base_count + auto_count));
+                    }
+                    indices
+                })
+                .collect();
+            self.colliders_built = true;
         }
 
-        // Precompute collider world positions & scaled radii (supports exact capsules).
+        // Precompute per-chain simulation frames (center_node space when valid, else character-root space).
+        let chain_frames: Vec<SimFrame> = model
+            .spring_chains
+            .iter()
+            .map(|chain| {
+                let center = chain
+                    .center_node
+                    .filter(|&c| c < world_mats.len() && !chain.joints.iter().any(|j| j.node == c));
+                if let Some(c) = center {
+                    let sim_to_world = root_mat.mul(world_mats[c]);
+                    let world_to_sim = sim_to_world.inverse_trs();
+                    let sim_scale = approx_uniform_scale(world_to_sim);
+                    SimFrame {
+                        world_to_sim,
+                        sim_to_world,
+                        sim_scale,
+                        uses_root_fallback: false,
+                    }
+                } else {
+                    SimFrame {
+                        world_to_sim: root_mat.inverse_trs(),
+                        sim_to_world: root_mat,
+                        sim_scale: 1.0,
+                        uses_root_fallback: true,
+                    }
+                }
+            })
+            .collect();
+
+        // Precompute collider world positions & scaled radii (supports exact capsules + auto thigh capsules).
         let world_colliders: Vec<WorldCollider> = model
             .spring_colliders
             .iter()
+            .chain(self.auto_colliders.iter())
             .map(|col| {
                 let node_world = root_mat.mul(
                     world_mats
@@ -194,6 +454,8 @@ impl SpringBoneState {
 
         // Initialize uninitialized/teleported joints and exclude colliders already overlapping in rest pose.
         for (c_idx, chain) in model.spring_chains.iter().enumerate() {
+            let sim = chain_frames[c_idx];
+            let eff_cols = &self.chain_colliders[c_idx];
             let states = &mut self.chains[c_idx];
             for (j_idx, joint) in chain.joints.iter().enumerate() {
                 let node_idx = joint.node;
@@ -249,18 +511,26 @@ impl SpringBoneState {
                         .rotate_vec3(state.bone_axis)
                         .normalize_or_zero();
                     let effective_len = state.bone_length * node_world_scale;
-                    let init_tail = head_pos + rest_world_dir * effective_len;
-                    state.prev_tail = init_tail;
-                    state.curr_tail = init_tail;
-                    state.ignored_colliders = chain
-                        .collider_indices
+                    let head_sim = sim.world_to_sim.transform_point(head_pos);
+                    let raw_rest_sim = sim.world_to_sim.transform_dir(rest_world_dir).normalize_or_zero();
+                    let rest_dir_sim = if raw_rest_sim.length_sq() > 1e-6 {
+                        raw_rest_sim
+                    } else {
+                        Vec3::new(0.0, -1.0, 0.0)
+                    };
+                    let effective_len_sim = effective_len * sim.sim_scale;
+                    let init_tail_sim = head_sim + rest_dir_sim * effective_len_sim;
+                    let init_tail_world = sim.sim_to_world.transform_point(init_tail_sim);
+                    state.prev_tail = init_tail_sim;
+                    state.curr_tail = init_tail_sim;
+                    state.ignored_colliders = eff_cols
                         .iter()
                         .map(|&col_idx| {
                             if let Some(col) = world_colliders.get(col_idx) {
-                                let (c_tail, col_r) = collider_closest_point(init_tail, col);
+                                let (c_tail, col_r) = collider_closest_point(init_tail_world, col);
                                 let (c_head, _) = collider_closest_point(head_pos, col);
                                 let thresh = col_r + joint.hit_radius + 0.005;
-                                (init_tail - c_tail).length() < thresh
+                                (init_tail_world - c_tail).length() < thresh
                                     || (head_pos - c_head).length() < thresh
                             } else {
                                 false
@@ -289,6 +559,8 @@ impl SpringBoneState {
 
         let s = FIXED_DT * 60.0;
         let s2 = s * s;
+        let sub_fraction = (FIXED_DT / frame_dt.max(FIXED_DT)).clamp(0.0, 1.0);
+        let root_inv_rot = root_rot.conjugate();
         let mut steps = 0u32;
 
         while self.accumulator >= FIXED_DT && steps < MAX_SUBSTEPS {
@@ -296,6 +568,10 @@ impl SpringBoneState {
             steps += 1;
 
             for (c_idx, chain) in model.spring_chains.iter().enumerate() {
+                let sim = chain_frames[c_idx];
+                let eff_cols = &self.chain_colliders[c_idx];
+                let is_partial_static = self.chain_partial_static[c_idx];
+                let chain_len = chain.joints.len();
                 let states = &mut self.chains[c_idx];
                 for (j_idx, joint) in chain.joints.iter().enumerate() {
                     let node_idx = joint.node;
@@ -322,7 +598,16 @@ impl SpringBoneState {
                         .mul(model.nodes[node_idx].rest_rotation)
                         .rotate_vec3(state.bone_axis)
                         .normalize_or_zero();
-                    let rest_tail = head_pos + rest_world_dir * effective_len;
+
+                    let head_sim = sim.world_to_sim.transform_point(head_pos);
+                    let raw_rest_sim = sim.world_to_sim.transform_dir(rest_world_dir).normalize_or_zero();
+                    let rest_dir_sim = if raw_rest_sim.length_sq() > 1e-6 {
+                        raw_rest_sim
+                    } else {
+                        Vec3::new(0.0, -1.0, 0.0)
+                    };
+                    let effective_len_sim = effective_len * sim.sim_scale;
+                    let rest_tail_sim = head_sim + rest_dir_sim * effective_len_sim;
 
                     // Damping floor scaled cleanly from 60 Hz reference to 120 Hz substep.
                     let short_t = ((0.08 - state.bone_length) / 0.06).clamp(0.0, 1.0);
@@ -337,40 +622,94 @@ impl SpringBoneState {
 
                     // Velocity clamp to prevent overshoot on sudden motion.
                     let mut inertia = (state.curr_tail - state.prev_tail) * retention;
-                    let max_inertia = effective_len * 0.35;
+                    let max_inertia = effective_len_sim * 0.35;
                     let inertia_len = inertia.length();
                     if inertia_len > max_inertia && inertia_len > 1e-6 {
                         inertia = inertia * (max_inertia / inertia_len);
                     }
 
-                    // Length-invariant stiffness and gravity forces.
-                    let k_ang_60 = (joint.stiffness * config.stiffness_scale * 0.12).clamp(0.0, 0.45);
-                    let stiffness_force = (rest_tail - state.curr_tail) * (k_ang_60 * s2);
-                    let gravity_force = joint.gravity_dir
-                        * (joint.gravity_power * config.gravity_scale * 0.08 * effective_len * s2);
-                    let mut next_tail = state.curr_tail + inertia + stiffness_force + gravity_force;
+                    // Capped trailing root-motion inertia when simulating in character-root space.
+                    let root_trail = if sim.uses_root_fallback {
+                        let raw_trail =
+                            root_inv_rot.rotate_vec3(-frame_delta_origin * sub_fraction);
+                        let trail_scale = 0.42
+                            * (1.0 - eff_drag_60 * 0.55)
+                            * if is_partial_static { 0.35 } else { 1.0 };
+                        let mut trail = raw_trail * trail_scale;
+                        let max_trail =
+                            effective_len_sim * if is_partial_static { 0.05 } else { 0.16 };
+                        let trail_len = trail.length();
+                        if trail_len > max_trail && trail_len > 1e-6 {
+                            trail = trail * (max_trail / trail_len);
+                        }
+                        trail
+                    } else {
+                        Vec3::ZERO
+                    };
 
-                    // Length constraint + max angular deflection clamp.
-                    let max_angle = max_swing_angle_for_bone(state.bone_length);
-                    let raw_dir = (next_tail - head_pos).normalize_or_zero();
+                    // Length-invariant stiffness (linear in substep `s`), gravity, and subtle breeze.
+                    let k_ang_60 = (joint.stiffness * config.stiffness_scale * 0.16).clamp(0.0, 0.55);
+                    let stiffness_force = (rest_tail_sim - state.curr_tail) * (k_ang_60 * s);
+                    let gravity_dir_sim = sim
+                        .world_to_sim
+                        .transform_dir(joint.gravity_dir)
+                        .normalize_or_zero();
+                    let gravity_force = gravity_dir_sim
+                        * (joint.gravity_power * config.gravity_scale * 0.08 * effective_len_sim * s2);
+                    let wind_force = if config.wind_scale > 1e-4 {
+                        let t = (time_sec as f32) + (steps as f32) * FIXED_DT;
+                        let phase = c_idx as f32 * 0.73 + j_idx as f32 * 0.29;
+                        let gust = 0.55 + 0.45 * (t * 0.47).sin() * (t * 0.23 + 1.1).cos();
+                        let wind_world = Vec3::new(
+                            (t * 0.85 + phase).sin() * 0.70 + (t * 1.9 + phase * 1.7).sin() * 0.30,
+                            (t * 1.25 + phase * 0.5).cos() * 0.12,
+                            (t * 0.65 + phase + 1.57).cos() * 0.70
+                                + (t * 1.55 + phase * 1.3).sin() * 0.30,
+                        );
+                        let short_atten = if state.bone_length < 0.08 { 0.35 } else { 1.0 };
+                        let partial_atten = if is_partial_static { 0.35 } else { 1.0 };
+                        let wind_dir_sim = sim.world_to_sim.transform_dir(wind_world);
+                        wind_dir_sim
+                            * (config.wind_scale
+                                * gust
+                                * short_atten
+                                * partial_atten
+                                * 0.012
+                                * effective_len_sim
+                                * s2)
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let mut next_tail = state.curr_tail
+                        + inertia
+                        + root_trail
+                        + stiffness_force
+                        + gravity_force
+                        + wind_force;
+
+                    // Length constraint + chain-length/partial-static aware angular clamp.
+                    let max_angle =
+                        max_swing_angle_for_joint(state.bone_length, chain_len, is_partial_static);
+                    let raw_dir = (next_tail - head_sim).normalize_or_zero();
                     let dir = if raw_dir.length_sq() > 1e-6 {
                         raw_dir
                     } else {
-                        rest_world_dir
+                        rest_dir_sim
                     };
-                    let dir = clamp_dir_angle(dir, rest_world_dir, max_angle);
-                    next_tail = head_pos + dir * effective_len;
+                    let mut dir = clamp_dir_angle(dir, rest_dir_sim, max_angle);
+                    next_tail = head_sim + dir * effective_len_sim;
 
-                    // Collider push-out (skipping colliders that overlapped at rest init).
+                    // Smoothed collider push-out in world space (avoids left/right snap jitter).
                     let mut collided = false;
-                    for (ci, &col_idx) in chain.collider_indices.iter().enumerate() {
+                    for (ci, &col_idx) in eff_cols.iter().enumerate() {
                         if state.ignored_colliders.get(ci).copied().unwrap_or(false) {
                             continue;
                         }
                         if let Some(col) = world_colliders.get(col_idx) {
-                            let (col_pos, col_r) = collider_closest_point(next_tail, col);
+                            let next_tail_world = sim.sim_to_world.transform_point(next_tail);
+                            let (col_pos, col_r) = collider_closest_point(next_tail_world, col);
                             let min_dist = col_r + joint.hit_radius;
-                            let diff = next_tail - col_pos;
+                            let diff = next_tail_world - col_pos;
                             let dist = diff.length();
                             if dist < min_dist {
                                 let push_dir = if dist > 1e-5 {
@@ -378,12 +717,18 @@ impl SpringBoneState {
                                 } else {
                                     rest_world_dir
                                 };
-                                let pushed = col_pos + push_dir * min_dist;
-                                let re_dir = (pushed - head_pos).normalize_or_zero();
+                                let pushed_world = col_pos + push_dir * min_dist;
+                                let pushed_sim = sim.world_to_sim.transform_point(pushed_world);
+                                let re_dir = (pushed_sim - head_sim).normalize_or_zero();
                                 if re_dir.length_sq() > 1e-6 {
-                                    let clamped =
-                                        clamp_dir_angle(re_dir, rest_world_dir, max_angle);
-                                    next_tail = head_pos + clamped * effective_len;
+                                    let blended = (dir * 0.50 + re_dir * 0.50).normalize_or_zero();
+                                    let chosen = if blended.length_sq() > 1e-6 {
+                                        blended
+                                    } else {
+                                        re_dir
+                                    };
+                                    dir = clamp_dir_angle(chosen, rest_dir_sim, max_angle);
+                                    next_tail = head_sim + dir * effective_len_sim;
                                     collided = true;
                                 }
                             }
@@ -394,14 +739,15 @@ impl SpringBoneState {
                     if next_tail.is_finite() {
                         let mut new_prev = state.curr_tail;
                         if collided {
-                            new_prev = new_prev + (next_tail - new_prev) * 0.4;
+                            new_prev = new_prev + (next_tail - new_prev) * 0.6;
                         }
                         state.prev_tail = new_prev;
                         state.curr_tail = next_tail;
                     }
 
                     // Apply rotation immediately so child joints follow within the same substep.
-                    let target_world_dir = (state.curr_tail - head_pos).normalize_or_zero();
+                    let curr_tail_world = sim.sim_to_world.transform_point(state.curr_tail);
+                    let target_world_dir = (curr_tail_world - head_pos).normalize_or_zero();
                     let delta_world = Quat::from_rotation_arc(rest_world_dir, target_world_dir);
                     let final_world_rot = delta_world
                         .mul(parent_world_rot.mul(model.nodes[node_idx].rest_rotation))
@@ -423,6 +769,9 @@ impl SpringBoneState {
         // Always apply interpolated pose (critical when 0 substeps run on >120 FPS frames).
         let alpha = (self.accumulator / FIXED_DT).clamp(0.0, 1.0);
         for (c_idx, chain) in model.spring_chains.iter().enumerate() {
+            let sim = chain_frames[c_idx];
+            let is_partial_static = self.chain_partial_static[c_idx];
+            let chain_len = chain.joints.len();
             let states = &self.chains[c_idx];
             for (j_idx, joint) in chain.joints.iter().enumerate() {
                 let node_idx = joint.node;
@@ -448,14 +797,16 @@ impl SpringBoneState {
                     .rotate_vec3(state.bone_axis)
                     .normalize_or_zero();
 
-                let interp_tail = state.prev_tail + (state.curr_tail - state.prev_tail) * alpha;
-                let raw_dir = (interp_tail - head_pos).normalize_or_zero();
+                let interp_tail_sim = state.prev_tail + (state.curr_tail - state.prev_tail) * alpha;
+                let interp_tail_world = sim.sim_to_world.transform_point(interp_tail_sim);
+                let raw_dir = (interp_tail_world - head_pos).normalize_or_zero();
                 let dir = if raw_dir.length_sq() > 1e-6 {
                     raw_dir
                 } else {
                     rest_world_dir
                 };
-                let max_angle = max_swing_angle_for_bone(state.bone_length);
+                let max_angle =
+                    max_swing_angle_for_joint(state.bone_length, chain_len, is_partial_static);
                 let dir = clamp_dir_angle(dir, rest_world_dir, max_angle);
 
                 let delta_world = Quat::from_rotation_arc(rest_world_dir, dir);
@@ -520,6 +871,7 @@ mod tests {
                 &model,
                 Vec3::new(x, 64.0, 0.0),
                 Quat::IDENTITY,
+                frame as f64 / 60.0,
                 1.0 / 60.0,
                 SpringConfig::default(),
                 &local_trans,
@@ -593,6 +945,7 @@ mod tests {
                 collider_indices: vec![0],
                 center_node: None,
             }],
+            expressions: Vec::new(),
             height_meters: 1.6,
             min_y: 0.0,
         };
@@ -611,6 +964,7 @@ mod tests {
                 &model,
                 Vec3::ZERO,
                 Quat::IDENTITY,
+                frame as f64 / 240.0,
                 dt,
                 SpringConfig::default(),
                 &local_trans,
@@ -655,5 +1009,317 @@ mod tests {
 
         let (pt_end, _) = collider_closest_point(Vec3::new(0.0, 1.5, 0.0), &col);
         assert!((pt_end.y - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn center_node_ignores_world_translation() {
+        let nodes = vec![
+            VrmNode {
+                name: "hips".to_owned(),
+                parent: None,
+                children: vec![1, 3],
+                rest_translation: Vec3::new(0.0, 1.0, 0.0),
+                rest_rotation: Quat::IDENTITY,
+                rest_scale: Vec3::new(1.0, 1.0, 1.0),
+            },
+            VrmNode {
+                name: "centered_root".to_owned(),
+                parent: Some(0),
+                children: vec![2],
+                rest_translation: Vec3::new(-0.1, -0.1, 0.0),
+                rest_rotation: Quat::IDENTITY,
+                rest_scale: Vec3::new(1.0, 1.0, 1.0),
+            },
+            VrmNode {
+                name: "centered_tip".to_owned(),
+                parent: Some(1),
+                children: Vec::new(),
+                rest_translation: Vec3::new(0.0, -0.25, 0.0),
+                rest_rotation: Quat::IDENTITY,
+                rest_scale: Vec3::new(1.0, 1.0, 1.0),
+            },
+            VrmNode {
+                name: "world_root".to_owned(),
+                parent: Some(0),
+                children: vec![4],
+                rest_translation: Vec3::new(0.1, -0.1, 0.0),
+                rest_rotation: Quat::IDENTITY,
+                rest_scale: Vec3::new(1.0, 1.0, 1.0),
+            },
+            VrmNode {
+                name: "world_tip".to_owned(),
+                parent: Some(3),
+                children: Vec::new(),
+                rest_translation: Vec3::new(0.0, -0.25, 0.0),
+                rest_rotation: Quat::IDENTITY,
+                rest_scale: Vec3::new(1.0, 1.0, 1.0),
+            },
+        ];
+        let model = VrmModel {
+            name: "center_test".to_owned(),
+            version: VrmVersion::Vrm1,
+            nodes,
+            topo_order: vec![0, 1, 2, 3, 4],
+            skins: Vec::new(),
+            meshes: Vec::new(),
+            materials: vec![VrmMaterial {
+                alpha_mode: AlphaMode::Opaque,
+                ..Default::default()
+            }],
+            textures: vec![VrmTexture::white_1x1()],
+            humanoid: HumanoidBones::default(),
+            spring_colliders: Vec::new(),
+            spring_chains: vec![
+                SpringChain {
+                    name: "centered".to_owned(),
+                    joints: vec![SpringJoint {
+                        node: 1,
+                        stiffness: 0.8,
+                        gravity_power: 0.0,
+                        gravity_dir: Vec3::new(0.0, -1.0, 0.0),
+                        drag_force: 0.25,
+                        hit_radius: 0.02,
+                    }],
+                    collider_indices: Vec::new(),
+                    center_node: Some(0),
+                },
+                SpringChain {
+                    name: "world".to_owned(),
+                    joints: vec![SpringJoint {
+                        node: 3,
+                        stiffness: 0.8,
+                        gravity_power: 0.0,
+                        gravity_dir: Vec3::new(0.0, -1.0, 0.0),
+                        drag_force: 0.25,
+                        hit_radius: 0.02,
+                    }],
+                    collider_indices: Vec::new(),
+                    center_node: None,
+                },
+            ],
+            expressions: Vec::new(),
+            height_meters: 1.6,
+            min_y: 0.0,
+        };
+
+        let mut springs = SpringBoneState::default();
+        let mut world_mats = vec![Mat4::IDENTITY; model.nodes.len()];
+        let mut local_rots: Vec<Quat> = model.nodes.iter().map(|n| n.rest_rotation).collect();
+        let local_trans: Vec<Vec3> = model.nodes.iter().map(|n| n.rest_translation).collect();
+        let cfg = SpringConfig {
+            wind_scale: 0.0,
+            ..Default::default()
+        };
+        let rest_dir = Vec3::new(0.0, -1.0, 0.0);
+        let mut max_world_dev = 0.0f32;
+        for frame in 0..20 {
+            compute_fk(&model, &local_trans, &local_rots, &mut world_mats);
+            springs.step(
+                &model,
+                Vec3::new(frame as f32 * 0.25, 0.0, 0.0),
+                Quat::IDENTITY,
+                frame as f64 / 60.0,
+                1.0 / 60.0,
+                cfg,
+                &local_trans,
+                &mut local_rots,
+                &mut world_mats,
+            );
+            let world_dir = local_rots[3].rotate_vec3(rest_dir).normalize_or_zero();
+            let world_dev = rest_dir.dot(world_dir).clamp(-1.0, 1.0).acos();
+            max_world_dev = max_world_dev.max(world_dev);
+        }
+        let centered_dir = local_rots[1].rotate_vec3(rest_dir).normalize_or_zero();
+        let centered_dev = rest_dir.dot(centered_dir).clamp(-1.0, 1.0).acos();
+        assert!(
+            centered_dev < 1e-3,
+            "center_node chain deflected unexpectedly: {centered_dev}"
+        );
+        assert!(
+            max_world_dev > 0.05,
+            "world-space chain should deflect under fast translation: {max_world_dev}"
+        );
+    }
+
+    #[test]
+    fn wind_gently_sways_chain_when_stationary() {
+        let model = build_procedural_test_avatar();
+        let mut springs = SpringBoneState::default();
+        let mut world_mats = vec![Mat4::IDENTITY; model.nodes.len()];
+        let mut local_rots: Vec<Quat> = model.nodes.iter().map(|n| n.rest_rotation).collect();
+        let local_trans: Vec<Vec3> = model.nodes.iter().map(|n| n.rest_translation).collect();
+        let cfg = SpringConfig {
+            wind_scale: 1.5,
+            ..Default::default()
+        };
+        let target_node = model.spring_chains.last().unwrap().joints[0].node;
+        let rest_dir = Vec3::new(0.0, -1.0, 0.0);
+        let mut max_dev = 0.0f32;
+        for frame in 0..90 {
+            compute_fk(&model, &local_trans, &local_rots, &mut world_mats);
+            springs.step(
+                &model,
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                frame as f64 / 60.0,
+                1.0 / 60.0,
+                cfg,
+                &local_trans,
+                &mut local_rots,
+                &mut world_mats,
+            );
+            let cur_dir = local_rots[target_node]
+                .rotate_vec3(rest_dir)
+                .normalize_or_zero();
+            let dev = rest_dir.dot(cur_dir).clamp(-1.0, 1.0).acos();
+            assert!(dev.is_finite());
+            max_dev = max_dev.max(dev);
+        }
+        assert!(
+            max_dev > 0.005 && max_dev < 0.5,
+            "wind should sway gently: max_dev={max_dev}"
+        );
+    }
+
+    #[test]
+    fn auto_thigh_colliders_generated_when_missing_and_prevent_clipping() {
+        let mut model = build_procedural_test_avatar();
+        assert!(auto_thigh_colliders(&model).is_empty());
+
+        model.spring_colliders.clear();
+        for chain in &mut model.spring_chains {
+            chain.collider_indices.clear();
+        }
+        let auto = auto_thigh_colliders(&model);
+        assert_eq!(auto.len(), 2);
+
+        let mut springs = SpringBoneState::default();
+        let mut world_mats = vec![Mat4::IDENTITY; model.nodes.len()];
+        let mut local_rots: Vec<Quat> = model.nodes.iter().map(|n| n.rest_rotation).collect();
+        let local_trans: Vec<Vec3> = model.nodes.iter().map(|n| n.rest_translation).collect();
+        let l_uleg = model.humanoid.left_upper_leg.unwrap();
+        let skirt_front = model
+            .spring_chains
+            .iter()
+            .find(|c| c.name == "SkirtF")
+            .unwrap()
+            .joints[0]
+            .node;
+        let cfg = SpringConfig {
+            wind_scale: 0.0,
+            ..Default::default()
+        };
+
+        // Initialize in rest pose
+        compute_fk(&model, &local_trans, &local_rots, &mut world_mats);
+        springs.step(
+            &model,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            0.0,
+            1.0 / 60.0,
+            cfg,
+            &local_trans,
+            &mut local_rots,
+            &mut world_mats,
+        );
+
+        // Swing left thigh forward into the front skirt panel
+        local_rots[l_uleg] = Quat::from_axis_angle(Vec3::X, -0.85);
+        for frame in 1..=20 {
+            compute_fk(&model, &local_trans, &local_rots, &mut world_mats);
+            springs.step(
+                &model,
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                frame as f64 / 60.0,
+                1.0 / 60.0,
+                cfg,
+                &local_trans,
+                &mut local_rots,
+                &mut world_mats,
+            );
+        }
+        let skirt_dir = local_rots[skirt_front]
+            .rotate_vec3(Vec3::new(0.0, -1.0, 0.0))
+            .normalize_or_zero();
+        assert!(
+            skirt_dir.z > 0.05,
+            "front skirt should be pushed outward (+Z) by auto thigh capsule, got {skirt_dir:?}"
+        );
+    }
+
+    #[test]
+    fn partial_static_skirt_siblings_detected_and_clamped() {
+        let mut model = build_procedural_test_avatar();
+        model.spring_colliders.clear();
+        for chain in &mut model.spring_chains {
+            chain.collider_indices.clear();
+        }
+        let hips = model.humanoid.hips.unwrap();
+        let static_strip = model.nodes.len();
+        model.nodes.push(VrmNode {
+            name: "SkirtStatic_0".to_owned(),
+            parent: Some(hips),
+            children: Vec::new(),
+            rest_translation: Vec3::new(0.05, -0.02, -0.10),
+            rest_rotation: Quat::IDENTITY,
+            rest_scale: Vec3::new(1.0, 1.0, 1.0),
+        });
+        model.nodes[hips].children.push(static_strip);
+        model.topo_order.push(static_strip);
+
+        let mut springs = SpringBoneState::default();
+        let mut world_mats = vec![Mat4::IDENTITY; model.nodes.len()];
+        let mut local_rots: Vec<Quat> = model.nodes.iter().map(|n| n.rest_rotation).collect();
+        let local_trans: Vec<Vec3> = model.nodes.iter().map(|n| n.rest_translation).collect();
+        let skirt_back = model
+            .spring_chains
+            .iter()
+            .find(|c| c.name == "SkirtB")
+            .unwrap()
+            .joints[0]
+            .node;
+        let l_uleg = model.humanoid.left_upper_leg.unwrap();
+        let cfg = SpringConfig {
+            wind_scale: 0.0,
+            ..Default::default()
+        };
+
+        // Sprint forward while swinging thigh backward
+        for frame in 0..30 {
+            local_rots[l_uleg] = Quat::from_axis_angle(Vec3::X, 0.85);
+            compute_fk(&model, &local_trans, &local_rots, &mut world_mats);
+            springs.step(
+                &model,
+                Vec3::new(0.0, 0.0, frame as f32 * 0.10),
+                Quat::IDENTITY,
+                frame as f64 / 60.0,
+                1.0 / 60.0,
+                cfg,
+                &local_trans,
+                &mut local_rots,
+                &mut world_mats,
+            );
+        }
+
+        let back_idx = model
+            .spring_chains
+            .iter()
+            .position(|c| c.name == "SkirtB")
+            .unwrap();
+        assert!(springs.chain_partial_static[back_idx]);
+        assert!(
+            springs.chain_colliders[back_idx].is_empty(),
+            "partial-static skirt chain should skip auto thigh colliders"
+        );
+        let dir = local_rots[skirt_back]
+            .rotate_vec3(Vec3::new(0.0, -1.0, 0.0))
+            .normalize_or_zero();
+        let angle = dir.dot(Vec3::new(0.0, -1.0, 0.0)).clamp(-1.0, 1.0).acos();
+        assert!(
+            angle <= 0.15,
+            "partial-static skirt joint angle {angle} should stay within ~0.14 rad"
+        );
     }
 }

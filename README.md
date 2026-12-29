@@ -25,12 +25,14 @@
   - 解析 VRM 0.x `_ShadeColor`（sRGB 轉線性）與 VRM 1.0 `shadeColorFactor`
   - 主光仰角保護、半球環境光（天光 + 暖色地面反彈）、微弱鏡頭補光
 - [x] `/vrm spring` 物理微調指令與 `/vrm headscale` 頭部縮放比例指令
+- [x] `world_pos.y` 落地／滯空推算（`GroundTracker`）、修正蹲姿（上半身前傾＋屈膝）、走路膝蓋後彎／骨盆起伏與扭轉、跳躍收腿（`src/anim.rs`, `src/render_bridge.rs`）
+- [x] VRM 0.x / 1.0 表情與 Blink 眨眼偵測（`/vrm info` 顯示數量與是否支援眨眼，`src/vrm.rs`）
 
 ### 未完成 / 已知問題（TODO / Known Issues）
 - [ ] **細眼鏡框斷斷續續**（如 `Vayuna.vrm` 的 `Accessory_GlassesLowFrame_01_MATCAP`：`MASK` 裁切、無 mipmap、無 MSAA/alpha-to-coverage、TAA 抖動無 motion vector）
 - [ ] **半透明層排序**（尚未讀取 VRM `renderQueue` 或依相機距離由後往前排序 `BLEND` 網格）
 - [ ] **完整遊戲動作綁定**（揮手/攻擊/挖礦 `Hooks::set_player_pose`、拿道具、拉弓、舉盾、游泳、騎乘、睡覺、受傷閃紅）
-- [ ] **臉部表情與眨眼**（BlendShape / VRM Expression）
+- [ ] **臉部表情與眨眼**（已解析表情清單與 Blink 偵測，尚未載入 Morph Target 頂點位移與自動眨眼播放）
 - [ ] **完整 MToon Shader**（陰影貼圖、`_ShadeShift`/`_ShadeToony`、Rim Light、MatCap、卡通外框線）
 - [ ] **TAA 縮放解析度深度測試退路**（`world.depth_size != world.size` 時改用手動 `textureLoad` 遮擋判斷）
 - [ ] **多人模式其他玩家與第一人稱身體模式**
@@ -52,7 +54,7 @@
 
 ## 模型放置與編譯方式
 - **模型放置資料夾**：`%APPDATA%\Horizon\vrm-avatars\`（支援 `.vrm` / `.glb`）
-- **目標 Horizon 版本**：`nightly-2026-12-28-a397cae`（最新已安裝建置：`native-a397cae-482fbfee0152`）
+- **目標 Horizon 版本**：`nightly-2026-12-28-a397cae`（最新已安裝建置：`native-a397cae-ba24fe8e62c6`）
 
 ```powershell
 # 編譯並安裝到 Horizon 實例

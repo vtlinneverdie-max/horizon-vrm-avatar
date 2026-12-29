@@ -1,0 +1,1990 @@
+//! Generic glTF 2.0 keyframe animation engine with:
+//! - Embedded `.glb` animation playback (keyword auto-mapping + `<file>.anim.json` overrides)
+//! - `.vrma` (`VRMC_vrm_animation`) Humanoid rotation retargeting + pelvis height scaling
+//! - Player animation state machine with 0.15s Cross-Fade blending
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::anim::{PoseInput, detect_attack_swing, evaluate_procedural_pose};
+use crate::json::JsonValue;
+use crate::math::{Mat4, Quat, Vec3};
+use crate::vrm::{GltfReader, VrmModel, VrmNode, VrmVersion, build_topo_order, extract_glb_chunks, parse_nodes};
+
+pub const DEFAULT_CROSS_FADE_SEC: f32 = 0.15;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interpolation {
+    Linear,
+    Step,
+    CubicSpline,
+}
+
+#[derive(Clone, Debug)]
+pub enum TrackValues {
+    Translation(Vec<Vec3>),
+    Rotation(Vec<Quat>),
+    Scale(Vec<Vec3>),
+}
+
+#[derive(Clone, Debug)]
+pub struct AnimChannel {
+    pub target_node: usize,
+    pub interpolation: Interpolation,
+    pub times: Vec<f32>,
+    pub values: TrackValues,
+}
+
+#[derive(Clone, Debug)]
+pub struct GltfClip {
+    pub name: String,
+    pub duration: f32,
+    pub channels: Vec<AnimChannel>,
+}
+
+/// Parses `animations[]` from a glTF 2.0 JSON + BIN chunk pair.
+/// Only `translation`, `rotation`, and `scale` tracks are loaded (`weights` are skipped).
+pub fn parse_gltf_animations(gltf: &GltfReader<'_>, node_count: usize) -> Vec<GltfClip> {
+    let Some(anims) = gltf.root.get("animations").and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    let mut clips = Vec::with_capacity(anims.len());
+    for (anim_idx, anim) in anims.iter().enumerate() {
+        let name = anim
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("anim_{anim_idx}"));
+
+        let Some(samplers) = anim.get("samplers").and_then(JsonValue::as_array) else {
+            continue;
+        };
+        let Some(raw_channels) = anim.get("channels").and_then(JsonValue::as_array) else {
+            continue;
+        };
+
+        let mut channels = Vec::new();
+        let mut duration = 0.0f32;
+
+        for ch in raw_channels {
+            let Some(sampler_idx) = ch.get("sampler").and_then(JsonValue::as_usize) else {
+                continue;
+            };
+            let Some(sampler) = samplers.get(sampler_idx) else {
+                continue;
+            };
+            let Some(target) = ch.get("target") else {
+                continue;
+            };
+            let Some(target_node) = target.get("node").and_then(JsonValue::as_usize) else {
+                continue;
+            };
+            if target_node >= node_count {
+                continue;
+            }
+            let Some(path) = target.get("path").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            if !matches!(path, "translation" | "rotation" | "scale") {
+                continue;
+            }
+
+            let interpolation = match sampler.get("interpolation").and_then(JsonValue::as_str) {
+                Some("STEP") => Interpolation::Step,
+                Some("CUBICSPLINE") => Interpolation::CubicSpline,
+                _ => Interpolation::Linear,
+            };
+
+            let Some(in_acc) = sampler.get("input").and_then(JsonValue::as_usize) else {
+                continue;
+            };
+            let Some(out_acc) = sampler.get("output").and_then(JsonValue::as_usize) else {
+                continue;
+            };
+            let Some(times) = gltf.read_scalar_f32_accessor(in_acc) else {
+                continue;
+            };
+            if times.is_empty() || times.iter().any(|t| !t.is_finite()) {
+                continue;
+            }
+            let min_values = if interpolation == Interpolation::CubicSpline {
+                times.len() * 3
+            } else {
+                times.len()
+            };
+
+            let values = match path {
+                "translation" | "scale" => {
+                    let Some(raw) = gltf.read_vec3_accessor(out_acc) else {
+                        continue;
+                    };
+                    if raw.len() < min_values {
+                        continue;
+                    }
+                    let vecs: Vec<Vec3> = raw
+                        .into_iter()
+                        .take(min_values)
+                        .map(|a| {
+                            let v = Vec3::from_array(a);
+                            if v.is_finite() {
+                                v
+                            } else if path == "scale" {
+                                Vec3::new(1.0, 1.0, 1.0)
+                            } else {
+                                Vec3::ZERO
+                            }
+                        })
+                        .collect();
+                    if path == "translation" {
+                        TrackValues::Translation(vecs)
+                    } else {
+                        TrackValues::Scale(vecs)
+                    }
+                }
+                "rotation" => {
+                    let Some(raw) = gltf.read_vec4_accessor(out_acc) else {
+                        continue;
+                    };
+                    if raw.len() < min_values {
+                        continue;
+                    }
+                    let quats: Vec<Quat> = raw
+                        .into_iter()
+                        .take(min_values)
+                        .enumerate()
+                        .map(|(idx, a)| {
+                            let q = Quat::from_array(a);
+                            if interpolation == Interpolation::CubicSpline && idx % 3 != 1 {
+                                // CubicSpline in/out tangents are not unit quaternions.
+                                if q.x.is_finite()
+                                    && q.y.is_finite()
+                                    && q.z.is_finite()
+                                    && q.w.is_finite()
+                                {
+                                    q
+                                } else {
+                                    Quat::from_xyzw(0.0, 0.0, 0.0, 0.0)
+                                }
+                            } else {
+                                q.normalize()
+                            }
+                        })
+                        .collect();
+                    TrackValues::Rotation(quats)
+                }
+                _ => continue,
+            };
+
+            if let Some(&last_t) = times.last()
+                && last_t.is_finite()
+                && last_t > duration
+            {
+                duration = last_t;
+            }
+
+            channels.push(AnimChannel {
+                target_node,
+                interpolation,
+                times,
+                values,
+            });
+        }
+
+        if !channels.is_empty() {
+            clips.push(GltfClip {
+                name,
+                duration,
+                channels,
+            });
+        }
+    }
+    clips
+}
+
+fn find_keyframe_span(times: &[f32], t: f32) -> (usize, usize, f32, f32) {
+    let n = times.len();
+    if n <= 1 || t <= times[0] {
+        return (0, 0, 0.0, 0.0);
+    }
+    if t >= times[n - 1] {
+        return (n - 1, n - 1, 0.0, 0.0);
+    }
+    let i1 = times.partition_point(|&tk| tk <= t).clamp(1, n - 1);
+    let i0 = i1 - 1;
+    let t0 = times[i0];
+    let t1 = times[i1];
+    let dt = t1 - t0;
+    if dt <= 1e-6 {
+        return (i0, i0, 0.0, 0.0);
+    }
+    let u = ((t - t0) / dt).clamp(0.0, 1.0);
+    (i0, i1, u, dt)
+}
+
+fn hermite_basis(u: f32) -> (f32, f32, f32, f32) {
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+    let h10 = u3 - 2.0 * u2 + u;
+    let h01 = -2.0 * u3 + 3.0 * u2;
+    let h11 = u3 - u2;
+    (h00, h10, h01, h11)
+}
+
+fn sample_vec3(times: &[f32], values: &[Vec3], interpolation: Interpolation, t: f32) -> Vec3 {
+    if times.is_empty() || values.is_empty() {
+        return Vec3::ZERO;
+    }
+    let (i0, i1, u, dt) = find_keyframe_span(times, t);
+    match interpolation {
+        Interpolation::Step => values[i0],
+        Interpolation::Linear => {
+            if i0 == i1 {
+                values[i0]
+            } else {
+                values[i0].lerp(values[i1], u)
+            }
+        }
+        Interpolation::CubicSpline => {
+            if i0 == i1 {
+                return values[i0 * 3 + 1];
+            }
+            let p0 = values[i0 * 3 + 1];
+            let m0 = values[i0 * 3 + 2] * dt;
+            let p1 = values[i1 * 3 + 1];
+            let m1 = values[i1 * 3] * dt;
+            let (h00, h10, h01, h11) = hermite_basis(u);
+            p0 * h00 + m0 * h10 + p1 * h01 + m1 * h11
+        }
+    }
+}
+
+fn sample_quat(times: &[f32], values: &[Quat], interpolation: Interpolation, t: f32) -> Quat {
+    if times.is_empty() || values.is_empty() {
+        return Quat::IDENTITY;
+    }
+    let (i0, i1, u, dt) = find_keyframe_span(times, t);
+    match interpolation {
+        Interpolation::Step => values[i0],
+        Interpolation::Linear => {
+            if i0 == i1 {
+                values[i0]
+            } else {
+                values[i0].slerp(values[i1], u)
+            }
+        }
+        Interpolation::CubicSpline => {
+            if i0 == i1 {
+                return values[i0 * 3 + 1].normalize();
+            }
+            let p0 = values[i0 * 3 + 1];
+            let out0 = values[i0 * 3 + 2];
+            let p1 = values[i1 * 3 + 1];
+            let in1 = values[i1 * 3];
+            let (h00, h10, h01, h11) = hermite_basis(u);
+            let sign = if p0.dot(p1) < 0.0 { -1.0 } else { 1.0 };
+            Quat::from_xyzw(
+                h00 * p0.x + h10 * dt * out0.x + h01 * sign * p1.x + h11 * dt * sign * in1.x,
+                h00 * p0.y + h10 * dt * out0.y + h01 * sign * p1.y + h11 * dt * sign * in1.y,
+                h00 * p0.z + h10 * dt * out0.z + h01 * sign * p1.z + h11 * dt * sign * in1.z,
+                h00 * p0.w + h10 * dt * out0.w + h01 * sign * p1.w + h11 * dt * sign * in1.w,
+            )
+            .normalize()
+        }
+    }
+}
+
+fn wrap_clip_time(t: f32, duration: f32, looping: bool) -> f32 {
+    if !t.is_finite() || duration <= 1e-5 {
+        return 0.0;
+    }
+    if looping {
+        t.rem_euclid(duration)
+    } else {
+        t.clamp(0.0, duration)
+    }
+}
+
+/// Evaluates an embedded glTF 2.0 animation clip directly onto `local_trans`/`local_rots`/`local_scales`.
+pub fn evaluate_gltf_clip(
+    clip: &GltfClip,
+    time_sec: f32,
+    looping: bool,
+    local_trans: &mut [Vec3],
+    local_rots: &mut [Quat],
+    local_scales: &mut [Vec3],
+) {
+    let t = wrap_clip_time(time_sec, clip.duration, looping);
+    for ch in &clip.channels {
+        let idx = ch.target_node;
+        match &ch.values {
+            TrackValues::Translation(vals) if idx < local_trans.len() => {
+                local_trans[idx] = sample_vec3(&ch.times, vals, ch.interpolation, t);
+            }
+            TrackValues::Rotation(vals) if idx < local_rots.len() => {
+                local_rots[idx] = sample_quat(&ch.times, vals, ch.interpolation, t);
+            }
+            TrackValues::Scale(vals) if idx < local_scales.len() => {
+                local_scales[idx] = sample_vec3(&ch.times, vals, ch.interpolation, t);
+            }
+            _ => {}
+        }
+    }
+}
+
+// ============================================================================
+// Animation States, Keyword Auto-Mapping & `<filename>.anim.json` Overrides
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AnimState {
+    Idle,
+    Walk,
+    Run,
+    Jump,
+    Fall,
+    Attack,
+    Swim,
+    Crouch,
+}
+
+impl AnimState {
+    pub const ALL: [AnimState; 8] = [
+        AnimState::Idle,
+        AnimState::Walk,
+        AnimState::Run,
+        AnimState::Jump,
+        AnimState::Fall,
+        AnimState::Attack,
+        AnimState::Swim,
+        AnimState::Crouch,
+    ];
+
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            AnimState::Idle => "idle",
+            AnimState::Walk => "walk",
+            AnimState::Run => "run",
+            AnimState::Jump => "jump",
+            AnimState::Fall => "fall",
+            AnimState::Attack => "attack",
+            AnimState::Swim => "swim",
+            AnimState::Crouch => "crouch",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "idle" => Some(AnimState::Idle),
+            "walk" => Some(AnimState::Walk),
+            "run" => Some(AnimState::Run),
+            "jump" => Some(AnimState::Jump),
+            "fall" => Some(AnimState::Fall),
+            "attack" => Some(AnimState::Attack),
+            "swim" => Some(AnimState::Swim),
+            "crouch" => Some(AnimState::Crouch),
+            _ => None,
+        }
+    }
+
+    pub const fn is_looping(self) -> bool {
+        !matches!(self, AnimState::Attack | AnimState::Jump)
+    }
+}
+
+fn state_keywords(state: AnimState) -> (&'static [&'static str], &'static [&'static str]) {
+    match state {
+        AnimState::Idle => (
+            &["idle", "stand", "standing", "rest", "wait", "breath", "breathing", "stay", "default"],
+            &["待機", "待机", "站立", "閒置", "闲置"],
+        ),
+        AnimState::Walk => (
+            &["walk", "walking", "stroll", "move", "moving", "locomotion", "march", "trot", "pace"],
+            &["走", "移動", "移动"],
+        ),
+        AnimState::Run => (
+            &["run", "running", "sprint", "sprinting", "dash", "dashing", "jog", "jogging", "gallop", "rush"],
+            &["跑", "奔", "衝", "冲"],
+        ),
+        AnimState::Jump => (
+            &["jump", "jumping", "leap", "hop", "takeoff", "launch", "rise"],
+            &["跳", "躍", "跃"],
+        ),
+        AnimState::Fall => (
+            &["fall", "falling", "air", "airborne", "inair", "drop", "descent", "glide", "gliding", "fly", "flying", "float", "hover"],
+            &["落", "掉", "墜", "坠", "飛", "飞"],
+        ),
+        AnimState::Attack => (
+            &["attack", "atk", "hit", "strike", "slash", "swing", "punch", "kick", "bite", "claw", "shoot", "cast", "fire", "combat", "melee", "skill"],
+            &["攻", "擊", "击", "打", "斬", "斩", "揮", "挥"],
+        ),
+        AnimState::Swim => (
+            &["swim", "swimming", "dive", "diving", "paddle", "water", "tread"],
+            &["游", "泳", "潛", "潜"],
+        ),
+        AnimState::Crouch => (
+            &["crouch", "crouching", "sneak", "sneaking", "duck", "crawl", "squat", "stealth", "sit"],
+            &["蹲", "潛行", "潜行", "伏"],
+        ),
+    }
+}
+
+/// Tokenizes animation/file names across delimiters and CamelCase boundaries.
+fn tokenize_name(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    let mut prev_digit = false;
+
+    for ch in name.chars() {
+        if matches!(ch, '_' | '-' | ' ' | '.' | '/' | ':' | '|' | '\\' | '(' | ')' | '[' | ']') {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            prev_digit = false;
+            continue;
+        }
+        let is_upper = ch.is_ascii_uppercase();
+        let is_digit = ch.is_ascii_digit();
+        if !cur.is_empty() && ((is_upper && prev_lower) || (is_digit != prev_digit)) {
+            tokens.push(std::mem::take(&mut cur));
+        }
+        for lc in ch.to_lowercase() {
+            cur.push(lc);
+        }
+        prev_lower = ch.is_ascii_lowercase();
+        prev_digit = is_digit;
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn score_name_for_state(name: &str, state: AnimState) -> i32 {
+    let lower = name.to_lowercase();
+    let tokens = tokenize_name(name);
+    let (ascii_kws, cjk_kws) = state_keywords(state);
+    let exact_key = state.as_key();
+
+    let mut score = 0i32;
+    if lower == exact_key {
+        score = 1000;
+    } else if tokens.iter().any(|t| t == exact_key) {
+        score = 600;
+    } else if let Some(pos) = ascii_kws.iter().position(|&kw| tokens.iter().any(|t| t == kw)) {
+        score = 450 - (pos as i32 * 5).min(100);
+    } else if let Some(pos) = ascii_kws.iter().position(|&kw| lower.contains(kw)) {
+        score = 260 - (pos as i32 * 5).min(100);
+    } else if let Some(pos) = cjk_kws.iter().position(|&kw| name.contains(kw)) {
+        score = 320 - (pos as i32 * 5).min(100);
+    }
+
+    if score > 0 {
+        for bad in ["back", "backward", "left", "right", "hurt", "dead", "death", "die", "strafe"] {
+            if tokens.iter().any(|t| t == bad) {
+                score -= 80;
+            }
+        }
+        // Prefer shorter clean names when scores tie (e.g. `Idle` over `Idle_Variation_02`).
+        score -= (tokens.len() as i32).min(10);
+    }
+    score
+}
+
+fn best_match_index(names: &[String], state: AnimState) -> Option<usize> {
+    let mut best: Option<(usize, i32)> = None;
+    for (i, name) in names.iter().enumerate() {
+        let s = score_name_for_state(name, state);
+        if s > 0 && best.is_none_or(|(_, bs)| s > bs) {
+            best = Some((i, s));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipSelector {
+    Disabled,
+    Index(usize),
+    Name(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct StateOverride {
+    pub selector: ClipSelector,
+    pub speed: f32,
+    pub looping: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AnimOverrideConfig {
+    pub cross_fade_sec: Option<f32>,
+    pub use_vrma: Option<bool>,
+    pub states: BTreeMap<AnimState, StateOverride>,
+}
+
+impl AnimOverrideConfig {
+    pub fn load_sidecar(model_path: &Path) -> Option<Self> {
+        let parent = model_path.parent()?;
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
+        if let Some(stem) = model_path.file_stem().and_then(|s| s.to_str()) {
+            candidates.push(parent.join(format!("{stem}.anim.json")));
+        }
+        if let Some(fname) = model_path.file_name().and_then(|s| s.to_str()) {
+            candidates.push(parent.join(format!("{fname}.anim.json")));
+        }
+        for path in candidates {
+            if path.is_file()
+                && let Ok(text) = std::fs::read_to_string(&path)
+                && let Ok(cfg) = Self::parse_json(&text)
+            {
+                return Some(cfg);
+            }
+        }
+        None
+    }
+
+    pub fn parse_json(text: &str) -> Result<Self, String> {
+        let root = JsonValue::parse(text)?;
+        let Some(obj) = root.as_object() else {
+            return Err("anim override root must be a JSON object".to_owned());
+        };
+        let mut cfg = Self::default();
+        if let Some(cf) = obj.get("cross_fade_sec").and_then(JsonValue::as_f32)
+            && cf.is_finite()
+        {
+            cfg.cross_fade_sec = Some(cf.clamp(0.0, 2.0));
+        }
+        if let Some(uv) = obj.get("use_vrma").and_then(JsonValue::as_bool) {
+            cfg.use_vrma = Some(uv);
+        }
+
+        let parse_selector = |v: &JsonValue| -> Option<ClipSelector> {
+            match v {
+                JsonValue::Null => Some(ClipSelector::Disabled),
+                JsonValue::Str(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("none")
+                        || trimmed.eq_ignore_ascii_case("procedural")
+                    {
+                        Some(ClipSelector::Disabled)
+                    } else {
+                        Some(ClipSelector::Name(trimmed.to_owned()))
+                    }
+                }
+                JsonValue::Number(n) if *n >= 0.0 && n.is_finite() => {
+                    Some(ClipSelector::Index(*n as usize))
+                }
+                _ => None,
+            }
+        };
+
+        let parse_entry = |v: &JsonValue| -> Option<StateOverride> {
+            if let Some(sel) = parse_selector(v) {
+                return Some(StateOverride {
+                    selector: sel,
+                    speed: 1.0,
+                    looping: None,
+                });
+            }
+            if let Some(map) = v.as_object() {
+                let clip_val = map.get("clip")?;
+                let selector = parse_selector(clip_val)?;
+                let speed = map
+                    .get("speed")
+                    .and_then(JsonValue::as_f32)
+                    .filter(|s| s.is_finite() && *s > 0.01)
+                    .unwrap_or(1.0)
+                    .clamp(0.05, 8.0);
+                let looping = map.get("loop").and_then(JsonValue::as_bool);
+                return Some(StateOverride {
+                    selector,
+                    speed,
+                    looping,
+                });
+            }
+            None
+        };
+
+        let target_map = obj
+            .get("states")
+            .and_then(JsonValue::as_object)
+            .unwrap_or(obj);
+        for (k, v) in target_map {
+            if let Some(state) = AnimState::from_key(k)
+                && let Some(entry) = parse_entry(v)
+            {
+                cfg.states.insert(state, entry);
+            }
+        }
+        Ok(cfg)
+    }
+}
+
+// ============================================================================
+// VRMA (`.vrma` / `VRMC_vrm_animation`) Loader & Humanoid Retargeting
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct VrmaClip {
+    pub file_name: String,
+    pub clip: GltfClip,
+    /// Canonical VRM 1.0 bone name -> VRMA node index.
+    pub humanoid_nodes: BTreeMap<String, usize>,
+    pub rest_local_rots: Vec<Quat>,
+    pub parent_rest_world_rots: Vec<Quat>,
+    pub hips_node: Option<usize>,
+    pub hips_rest_local_trans: Vec3,
+    pub hips_parent_rest_world_mat: Mat4,
+    pub source_hips_height: f32,
+    pub has_hips_translation: bool,
+    pub strip_root_motion_xz: bool,
+    pub start_hips_xz_delta: Vec3,
+    pub end_hips_xz_delta: Vec3,
+}
+
+impl VrmaClip {
+    pub fn match_name(&self) -> String {
+        let stem = Path::new(&self.file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(self.file_name.as_str());
+        if self.clip.name.starts_with("anim_") || self.clip.name.is_empty() {
+            stem.to_owned()
+        } else {
+            format!("{stem} {}", self.clip.name)
+        }
+    }
+}
+
+fn compute_nodes_rest_world(nodes: &[VrmNode], topo_order: &[usize]) -> (Vec<Mat4>, Vec<Quat>) {
+    let n = nodes.len();
+    let mut world_mats = vec![Mat4::IDENTITY; n];
+    let mut world_rots = vec![Quat::IDENTITY; n];
+    let mut parent_world_rots = vec![Quat::IDENTITY; n];
+    for &idx in topo_order {
+        if idx >= n {
+            continue;
+        }
+        let local = nodes[idx].rest_local_matrix();
+        match nodes[idx].parent {
+            Some(p) if p < n => {
+                world_mats[idx] = world_mats[p].mul(local);
+                parent_world_rots[idx] = world_rots[p];
+                world_rots[idx] = world_rots[p].mul(nodes[idx].rest_rotation).normalize();
+            }
+            _ => {
+                world_mats[idx] = local;
+                parent_world_rots[idx] = Quat::IDENTITY;
+                world_rots[idx] = nodes[idx].rest_rotation.normalize();
+            }
+        }
+    }
+    (world_mats, parent_world_rots)
+}
+
+/// Parses a `.vrma` binary (`VRMC_vrm_animation`) without requiring any meshes.
+pub fn parse_vrma_bytes(bytes: &[u8], file_name: String) -> Result<Vec<VrmaClip>, String> {
+    let (root, bin) = extract_glb_chunks(bytes)?;
+    let gltf = GltfReader { root: &root, bin };
+    let mut nodes = parse_nodes(&root);
+    if nodes.is_empty() {
+        return Err("VRMA has no nodes".to_owned());
+    }
+    let topo_order = build_topo_order(&mut nodes);
+    let clips = parse_gltf_animations(&gltf, nodes.len());
+    if clips.is_empty() {
+        return Err("VRMA contains no animations".to_owned());
+    }
+
+    let mut humanoid_nodes = BTreeMap::new();
+    if let Some(hb) = root
+        .get("extensions")
+        .and_then(|e| e.get("VRMC_vrm_animation"))
+        .and_then(|a| a.get("humanoid"))
+        .and_then(|h| h.get("humanBones"))
+        .and_then(JsonValue::as_object)
+    {
+        for (bone_name, val) in hb {
+            if let Some(node) = val.get("node").and_then(JsonValue::as_usize)
+                && node < nodes.len()
+            {
+                humanoid_nodes.insert(bone_name.clone(), node);
+            }
+        }
+    }
+    if humanoid_nodes.is_empty() {
+        return Err("VRMA missing VRMC_vrm_animation.humanoid.humanBones".to_owned());
+    }
+
+    let (rest_world_mats, parent_rest_world_rots) = compute_nodes_rest_world(&nodes, &topo_order);
+    let rest_local_rots: Vec<Quat> = nodes.iter().map(|n| n.rest_rotation.normalize()).collect();
+
+    let hips_node = humanoid_nodes.get("hips").copied();
+    let (hips_rest_local_trans, hips_parent_rest_world_mat, source_hips_height) =
+        if let Some(hn) = hips_node {
+            let parent_mat = nodes[hn]
+                .parent
+                .and_then(|p| rest_world_mats.get(p).copied())
+                .unwrap_or(Mat4::IDENTITY);
+            let hips_y = rest_world_mats[hn].translation().y.abs().max(0.05);
+            (nodes[hn].rest_translation, parent_mat, hips_y)
+        } else {
+            (Vec3::ZERO, Mat4::IDENTITY, 1.0)
+        };
+
+    let mut out = Vec::with_capacity(clips.len());
+    for clip in clips {
+        let mut has_hips_translation = false;
+        let mut strip_root_motion_xz = false;
+        let mut start_hips_xz_delta = Vec3::ZERO;
+        let mut end_hips_xz_delta = Vec3::ZERO;
+
+        if let Some(hn) = hips_node {
+            for ch in &clip.channels {
+                if ch.target_node == hn
+                    && let TrackValues::Translation(vals) = &ch.values
+                {
+                    has_hips_translation = true;
+                    let t_start = sample_vec3(&ch.times, vals, ch.interpolation, 0.0);
+                    let t_end = sample_vec3(&ch.times, vals, ch.interpolation, clip.duration);
+                    let d_start = hips_parent_rest_world_mat
+                        .transform_dir(t_start - hips_rest_local_trans);
+                    let d_end =
+                        hips_parent_rest_world_mat.transform_dir(t_end - hips_rest_local_trans);
+                    let dx = d_end.x - d_start.x;
+                    let dz = d_end.z - d_start.z;
+                    let horiz_drift = (dx * dx + dz * dz).sqrt();
+                    if horiz_drift > 0.25 * source_hips_height {
+                        strip_root_motion_xz = true;
+                        start_hips_xz_delta = Vec3::new(d_start.x, 0.0, d_start.z);
+                        end_hips_xz_delta = Vec3::new(d_end.x, 0.0, d_end.z);
+                    }
+                    break;
+                }
+            }
+        }
+
+        out.push(VrmaClip {
+            file_name: file_name.clone(),
+            clip,
+            humanoid_nodes: humanoid_nodes.clone(),
+            rest_local_rots: rest_local_rots.clone(),
+            parent_rest_world_rots: parent_rest_world_rots.clone(),
+            hips_node,
+            hips_rest_local_trans,
+            hips_parent_rest_world_mat,
+            source_hips_height,
+            has_hips_translation,
+            strip_root_motion_xz,
+            start_hips_xz_delta,
+            end_hips_xz_delta,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VrmaLibrary {
+    pub clips: Vec<VrmaClip>,
+}
+
+impl VrmaLibrary {
+    pub fn load_from_dir(dir: &Path) -> Self {
+        let mut files = Vec::new();
+        collect_vrma_files(dir, 0, &mut files);
+        files.sort();
+        let mut clips = Vec::new();
+        for path in files {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let label = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("anim.vrma")
+                .to_owned();
+            if let Ok(mut parsed) = parse_vrma_bytes(&bytes, label) {
+                clips.append(&mut parsed);
+            }
+        }
+        Self { clips }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty()
+    }
+
+    pub fn find_by_name(&self, query: &str) -> Option<usize> {
+        let q = query.trim().strip_prefix("vrma:").unwrap_or(query.trim());
+        let ql = q.to_lowercase();
+        let stem_of = |name: &str| {
+            Path::new(name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(name)
+                .to_lowercase()
+        };
+        if let Some(idx) = self
+            .clips
+            .iter()
+            .position(|c| c.file_name.to_lowercase() == ql || stem_of(&c.file_name) == ql || c.clip.name.to_lowercase() == ql)
+        {
+            return Some(idx);
+        }
+        self.clips.iter().position(|c| {
+            c.file_name.to_lowercase().contains(&ql) || c.clip.name.to_lowercase().contains(&ql)
+        })
+    }
+}
+
+fn collect_vrma_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_file() {
+            let is_vrma = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("vrma"));
+            if is_vrma {
+                out.push(path);
+            }
+        } else if path.is_dir() && depth < 1 {
+            collect_vrma_files(&path, depth + 1, out);
+        }
+    }
+}
+
+/// Cached rest-pose transforms for a target `VrmModel` used by VRMA retargeting.
+#[derive(Clone, Debug, Default)]
+pub struct TargetRigCache {
+    pub rest_world_mats: Vec<Mat4>,
+    pub parent_rest_world_rots: Vec<Quat>,
+    pub hips_parent_inv_mat: Mat4,
+    pub hips_height: f32,
+    pub has_humanoid: bool,
+}
+
+impl TargetRigCache {
+    pub fn build(model: &VrmModel) -> Self {
+        let (rest_world_mats, parent_rest_world_rots) =
+            compute_nodes_rest_world(&model.nodes, &model.topo_order);
+        let (hips_parent_inv_mat, hips_height) = if let Some(hips) = model.humanoid.hips
+            && hips < model.nodes.len()
+        {
+            let parent_inv = model.nodes[hips]
+                .parent
+                .and_then(|p| rest_world_mats.get(p).copied())
+                .map(Mat4::inverse_trs)
+                .unwrap_or(Mat4::IDENTITY);
+            let h = (rest_world_mats[hips].translation().y - model.min_y).max(0.05);
+            (parent_inv, h)
+        } else {
+            (Mat4::IDENTITY, 1.0)
+        };
+        let has_humanoid = model.humanoid.hips.is_some() && model.humanoid_map.len() >= 4;
+        Self {
+            rest_world_mats,
+            parent_rest_world_rots,
+            hips_parent_inv_mat,
+            hips_height,
+            has_humanoid,
+        }
+    }
+}
+
+/// Evaluates a `.vrma` clip onto a target humanoid `VrmModel` using canonical T-pose
+/// rotation retargeting and pelvis height ratio scaling.
+pub fn evaluate_vrma_clip(
+    vrma: &VrmaClip,
+    model: &VrmModel,
+    target_rig: &TargetRigCache,
+    pose: &PoseInput,
+    time_sec: f32,
+    looping: bool,
+    local_trans: &mut [Vec3],
+    local_rots: &mut [Quat],
+    local_scales: &mut [Vec3],
+) {
+    // Start from target rest pose so un-animated bones stay clean.
+    for (i, node) in model.nodes.iter().enumerate() {
+        if i < local_trans.len() {
+            local_trans[i] = node.rest_translation;
+        }
+        if i < local_rots.len() {
+            local_rots[i] = node.rest_rotation;
+        }
+        if i < local_scales.len() {
+            local_scales[i] = node.rest_scale;
+        }
+    }
+
+    let t = wrap_clip_time(time_sec, vrma.clip.duration, looping);
+
+    // Sample only source humanoid rotations & hips translation.
+    let mut src_rot_by_node: BTreeMap<usize, Quat> = BTreeMap::new();
+    let mut src_hips_trans: Option<Vec3> = None;
+    for ch in &vrma.clip.channels {
+        match &ch.values {
+            TrackValues::Rotation(vals) => {
+                src_rot_by_node.insert(
+                    ch.target_node,
+                    sample_quat(&ch.times, vals, ch.interpolation, t),
+                );
+            }
+            TrackValues::Translation(vals) if vrma.hips_node == Some(ch.target_node) => {
+                src_hips_trans = Some(sample_vec3(&ch.times, vals, ch.interpolation, t));
+            }
+            _ => {}
+        }
+    }
+
+    // Step 1: Canonical T-pose world-space delta rotations keyed by bone name.
+    let mut norm_rots: BTreeMap<&str, Quat> = BTreeMap::new();
+    for (bone_name, &src_node) in &vrma.humanoid_nodes {
+        let Some(&r_src) = src_rot_by_node.get(&src_node) else {
+            continue;
+        };
+        let p_src = vrma
+            .parent_rest_world_rots
+            .get(src_node)
+            .copied()
+            .unwrap_or(Quat::IDENTITY);
+        let r_src_rest = vrma
+            .rest_local_rots
+            .get(src_node)
+            .copied()
+            .unwrap_or(Quat::IDENTITY);
+        let q_norm = p_src
+            .mul(r_src)
+            .mul(r_src_rest.conjugate())
+            .mul(p_src.conjugate())
+            .normalize();
+        norm_rots.insert(bone_name.as_str(), q_norm);
+    }
+
+    // Step 2: Fold missing intermediate bones onto their nearest present parent.
+    let fallbacks: [(&str, &[&str]); 4] = [
+        ("upperChest", &["chest", "spine"]),
+        ("chest", &["spine"]),
+        ("leftShoulder", &["leftUpperArm"]),
+        ("rightShoulder", &["rightUpperArm"]),
+    ];
+    for (child, parents) in fallbacks {
+        if !model.humanoid_map.contains_key(child)
+            && let Some(q_child) = norm_rots.remove(child)
+        {
+            for &parent in parents {
+                if model.humanoid_map.contains_key(parent) {
+                    let entry = norm_rots.entry(parent).or_insert(Quat::IDENTITY);
+                    *entry = entry.mul(q_child).normalize();
+                    break;
+                }
+            }
+        }
+    }
+
+    // Step 3: Convert canonical world-space rotations into target bone local space.
+    let is_vrm0 = model.version == VrmVersion::Vrm0;
+    for (bone_name, q_norm) in norm_rots {
+        let Some(&dst_node) = model.humanoid_map.get(bone_name) else {
+            continue;
+        };
+        if dst_node >= model.nodes.len() || dst_node >= local_rots.len() {
+            continue;
+        }
+        let q_target = if is_vrm0 {
+            Quat::from_xyzw(-q_norm.x, q_norm.y, -q_norm.z, q_norm.w).normalize()
+        } else {
+            q_norm
+        };
+        let p_dst = target_rig
+            .parent_rest_world_rots
+            .get(dst_node)
+            .copied()
+            .unwrap_or(Quat::IDENTITY);
+        let r_dst_rest = model.nodes[dst_node].rest_rotation.normalize();
+        local_rots[dst_node] = p_dst
+            .conjugate()
+            .mul(q_target)
+            .mul(p_dst)
+            .mul(r_dst_rest)
+            .normalize();
+    }
+
+    // Step 4: Retarget hips translation scaled by pelvis height ratio.
+    if vrma.has_hips_translation
+        && let (Some(t_src), Some(dst_hips)) = (src_hips_trans, model.humanoid.hips)
+        && dst_hips < model.nodes.len()
+        && dst_hips < local_trans.len()
+    {
+        let mut delta_world_src = vrma
+            .hips_parent_rest_world_mat
+            .transform_dir(t_src - vrma.hips_rest_local_trans);
+        if vrma.strip_root_motion_xz && vrma.clip.duration > 1e-5 {
+            let frac = (t / vrma.clip.duration).clamp(0.0, 1.0);
+            let drift = vrma
+                .start_hips_xz_delta
+                .lerp(vrma.end_hips_xz_delta, frac);
+            delta_world_src.x -= drift.x;
+            delta_world_src.z -= drift.z;
+        }
+        let ratio = (target_rig.hips_height / vrma.source_hips_height.max(0.05)).clamp(0.15, 5.0);
+        let scaled = delta_world_src * ratio;
+        let delta_world_dst = if is_vrm0 {
+            Vec3::new(-scaled.x, scaled.y, -scaled.z)
+        } else {
+            scaled
+        };
+        let delta_local_dst = target_rig.hips_parent_inv_mat.transform_dir(delta_world_dst);
+        if delta_local_dst.is_finite() {
+            local_trans[dst_hips] = model.nodes[dst_hips].rest_translation + delta_local_dst;
+        }
+    }
+
+    // Step 5: Gentle additive head look-at so mouse look stays responsive during VRMA playback.
+    if let Some(head) = model.humanoid.head
+        && head < local_rots.len()
+    {
+        let sign = if is_vrm0 { -1.0 } else { 1.0 };
+        let hy = ((-pose.head_yaw_rel_deg).to_radians() * 0.75).clamp(-1.0, 1.0);
+        let hp = (pose.head_pitch_deg.to_radians() * 0.75).clamp(-0.85, 0.85) * sign;
+        local_rots[head] = local_rots[head]
+            .mul(Quat::from_euler_yxz(hy, hp, 0.0))
+            .normalize();
+    }
+}
+
+// ============================================================================
+// State Machine & 0.15s Cross-Fade Controller
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipSource {
+    Embedded(usize),
+    Vrma(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResolvedBinding {
+    source: ClipSource,
+    speed: f32,
+    looping: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ActiveLayer {
+    Procedural,
+    Clip {
+        state: AnimState,
+        binding: ResolvedBinding,
+        time: f32,
+    },
+}
+
+impl ActiveLayer {
+    fn matches_target(&self, state: AnimState, binding: Option<ResolvedBinding>) -> bool {
+        match (*self, binding) {
+            (ActiveLayer::Procedural, None) => true,
+            (ActiveLayer::Clip { state: s, binding: b, .. }, Some(tb)) => {
+                s == state && b.source == tb.source
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OutgoingLayer {
+    Active(ActiveLayer),
+    Snapshot,
+}
+
+pub struct AnimController {
+    enabled: bool,
+    cross_fade_sec: f32,
+    target_rig: TargetRigCache,
+    bindings: [Option<ResolvedBinding>; 8],
+    current_state: AnimState,
+    current_layer: ActiveLayer,
+    outgoing_layer: Option<OutgoingLayer>,
+    fade_elapsed: f32,
+    fade_duration: f32,
+    // Reusable scratch buffers
+    prev_trans: Vec<Vec3>,
+    prev_rots: Vec<Quat>,
+    prev_scales: Vec<Vec3>,
+    snap_trans: Vec<Vec3>,
+    snap_rots: Vec<Quat>,
+    snap_scales: Vec<Vec3>,
+    last_trans: Vec<Vec3>,
+    last_rots: Vec<Quat>,
+    last_scales: Vec<Vec3>,
+    scratch_world: Vec<Mat4>,
+    // Kinematics tracking for state machine hysteresis
+    prev_world_pos: Option<[f64; 3]>,
+    smoothed_vy: f32,
+    smoothed_horiz_speed: f32,
+    was_running: bool,
+    was_walking: bool,
+    was_swinging: bool,
+    last_source_label: String,
+    active_clip_count: usize,
+    active_vrma_count: usize,
+}
+
+impl Default for AnimController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnimController {
+    pub fn new() -> Self {
+        Self {
+            enabled: true,
+            cross_fade_sec: DEFAULT_CROSS_FADE_SEC,
+            target_rig: TargetRigCache::default(),
+            bindings: [None; 8],
+            current_state: AnimState::Idle,
+            current_layer: ActiveLayer::Procedural,
+            outgoing_layer: None,
+            fade_elapsed: 0.0,
+            fade_duration: DEFAULT_CROSS_FADE_SEC,
+            prev_trans: Vec::new(),
+            prev_rots: Vec::new(),
+            prev_scales: Vec::new(),
+            snap_trans: Vec::new(),
+            snap_rots: Vec::new(),
+            snap_scales: Vec::new(),
+            last_trans: Vec::new(),
+            last_rots: Vec::new(),
+            last_scales: Vec::new(),
+            scratch_world: Vec::new(),
+            prev_world_pos: None,
+            smoothed_vy: 0.0,
+            smoothed_horiz_speed: 0.0,
+            was_running: false,
+            was_walking: false,
+            was_swinging: false,
+            last_source_label: "procedural".to_owned(),
+            active_clip_count: 0,
+            active_vrma_count: 0,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.reset();
+        }
+    }
+
+    pub fn current_state(&self) -> AnimState {
+        self.current_state
+    }
+
+    pub fn current_source_label(&self) -> &str {
+        &self.last_source_label
+    }
+
+    pub fn cross_fade_sec(&self) -> f32 {
+        self.cross_fade_sec
+    }
+
+    pub fn reset(&mut self) {
+        self.current_state = AnimState::Idle;
+        self.current_layer = ActiveLayer::Procedural;
+        self.outgoing_layer = None;
+        self.fade_elapsed = 0.0;
+        self.prev_world_pos = None;
+        self.smoothed_vy = 0.0;
+        self.smoothed_horiz_speed = 0.0;
+        self.was_running = false;
+        self.was_walking = false;
+        self.was_swinging = false;
+        self.last_source_label = "procedural".to_owned();
+    }
+
+    /// Recomputes target rig cache and state -> clip bindings for `model` and `vrma_lib`.
+    pub fn rebuild(&mut self, model: &VrmModel, vrma_lib: &VrmaLibrary) {
+        self.target_rig = TargetRigCache::build(model);
+        self.cross_fade_sec = model
+            .anim_overrides
+            .as_ref()
+            .and_then(|c| c.cross_fade_sec)
+            .unwrap_or(DEFAULT_CROSS_FADE_SEC);
+        let use_vrma = self.target_rig.has_humanoid
+            && model
+                .anim_overrides
+                .as_ref()
+                .and_then(|c| c.use_vrma)
+                .unwrap_or(true);
+
+        let embedded_names: Vec<String> = model.animations.iter().map(|c| c.name.clone()).collect();
+        let vrma_names: Vec<String> = vrma_lib.clips.iter().map(VrmaClip::match_name).collect();
+        let has_embedded = !model.animations.is_empty();
+
+        let mut bindings: [Option<ResolvedBinding>; 8] = [None; 8];
+        let mut any_embedded_matched = false;
+
+        for (slot, state) in AnimState::ALL.iter().copied().enumerate() {
+            // 1. Explicit `<file>.anim.json` override
+            if let Some(ov) = model
+                .anim_overrides
+                .as_ref()
+                .and_then(|c| c.states.get(&state))
+            {
+                match &ov.selector {
+                    ClipSelector::Disabled => {
+                        bindings[slot] = None;
+                    }
+                    ClipSelector::Index(idx) => {
+                        if *idx < model.animations.len() {
+                            bindings[slot] = Some(ResolvedBinding {
+                                source: ClipSource::Embedded(*idx),
+                                speed: ov.speed,
+                                looping: ov.looping.unwrap_or(state.is_looping()),
+                            });
+                            any_embedded_matched = true;
+                        }
+                    }
+                    ClipSelector::Name(name) => {
+                        if let Some(idx) = find_embedded_by_name(&model.animations, name) {
+                            bindings[slot] = Some(ResolvedBinding {
+                                source: ClipSource::Embedded(idx),
+                                speed: ov.speed,
+                                looping: ov.looping.unwrap_or(state.is_looping()),
+                            });
+                            any_embedded_matched = true;
+                        } else if use_vrma
+                            && let Some(idx) = vrma_lib.find_by_name(name)
+                        {
+                            bindings[slot] = Some(ResolvedBinding {
+                                source: ClipSource::Vrma(idx),
+                                speed: ov.speed,
+                                looping: ov.looping.unwrap_or(state.is_looping()),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // 2. Embedded `.glb` clip matched by keyword
+            if let Some(idx) = best_match_index(&embedded_names, state) {
+                bindings[slot] = Some(ResolvedBinding {
+                    source: ClipSource::Embedded(idx),
+                    speed: 1.0,
+                    looping: state.is_looping(),
+                });
+                any_embedded_matched = true;
+                continue;
+            }
+
+            // 3. VRMA clip matched by filename / clip keyword
+            if use_vrma && let Some(idx) = best_match_index(&vrma_names, state) {
+                bindings[slot] = Some(ResolvedBinding {
+                    source: ClipSource::Vrma(idx),
+                    speed: 1.0,
+                    looping: state.is_looping(),
+                });
+            }
+        }
+
+        // Fallback: if Run has no direct clip, speed up Walk clip by 1.35x.
+        let walk_slot = AnimState::Walk as usize;
+        let run_slot = AnimState::Run as usize;
+        if bindings[run_slot].is_none()
+            && !model
+                .anim_overrides
+                .as_ref()
+                .is_some_and(|c| c.states.contains_key(&AnimState::Run))
+            && let Some(walk_bind) = bindings[walk_slot]
+        {
+            bindings[run_slot] = Some(ResolvedBinding {
+                source: walk_bind.source,
+                speed: walk_bind.speed * 1.35,
+                looping: true,
+            });
+        }
+
+        // For non-humanoid `.glb` models with embedded clips, guarantee animation playback
+        // even when clip names do not match keywords or some states are missing.
+        if has_embedded && !self.target_rig.has_humanoid {
+            let fallback_idle = bindings[AnimState::Idle as usize]
+                .or(if !any_embedded_matched {
+                    Some(ResolvedBinding {
+                        source: ClipSource::Embedded(0),
+                        speed: 1.0,
+                        looping: true,
+                    })
+                } else {
+                    bindings[walk_slot]
+                });
+            let fallback_move = bindings[walk_slot].or(fallback_idle);
+            for (slot, state) in AnimState::ALL.iter().copied().enumerate() {
+                if model
+                    .anim_overrides
+                    .as_ref()
+                    .is_some_and(|c| c.states.contains_key(&state))
+                {
+                    continue;
+                }
+                if bindings[slot].is_none() {
+                    bindings[slot] = match state {
+                        AnimState::Idle | AnimState::Crouch => fallback_idle,
+                        AnimState::Walk | AnimState::Run | AnimState::Swim => fallback_move,
+                        AnimState::Jump | AnimState::Fall => fallback_move.or(fallback_idle),
+                        AnimState::Attack => None,
+                    };
+                }
+            }
+        }
+
+        self.bindings = bindings;
+        self.active_clip_count = model.animations.len();
+        self.active_vrma_count = if use_vrma { vrma_lib.clips.len() } else { 0 };
+        self.reset();
+    }
+
+    pub fn binding_summary_lines(&self, model: &VrmModel, vrma_lib: &VrmaLibrary) -> Vec<String> {
+        let mut lines = vec![format!(
+            "§b[VRM] 動畫系統: §f{} §7| §fCross-Fade={:.2}s §7| §f內嵌={} §7| §fVRMA={}",
+            if self.enabled { "開" } else { "關" },
+            self.cross_fade_sec,
+            self.active_clip_count,
+            self.active_vrma_count
+        )];
+        lines.push(format!(
+            "§b[VRM] 狀態: §f{} §7(來源: {})",
+            self.current_state.as_key(),
+            self.last_source_label
+        ));
+        let mut parts = Vec::new();
+        for (slot, state) in AnimState::ALL.iter().copied().enumerate() {
+            let desc = match self.bindings[slot] {
+                Some(b) => match b.source {
+                    ClipSource::Embedded(i) => {
+                        let n = model
+                            .animations
+                            .get(i)
+                            .map(|c| c.name.as_str())
+                            .unwrap_or("?");
+                        format!("glb:{n}")
+                    }
+                    ClipSource::Vrma(i) => {
+                        let n = vrma_lib
+                            .clips
+                            .get(i)
+                            .map(|c| c.file_name.as_str())
+                            .unwrap_or("?");
+                        format!("vrma:{n}")
+                    }
+                },
+                None => "proc".to_owned(),
+            };
+            parts.push(format!("{}={}", state.as_key(), desc));
+        }
+        lines.push(format!("§7對應: {}", parts.join(" | ")));
+        lines
+    }
+
+    fn update_kinematics(&mut self, pose: &PoseInput) {
+        let dt = pose.dt_sec.max(0.001);
+        if let Some(prev) = self.prev_world_pos {
+            let dx = pose.world_pos[0] - prev[0];
+            let dy = pose.world_pos[1] - prev[1];
+            let dz = pose.world_pos[2] - prev[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if dist_sq > 16.0 || !dist_sq.is_finite() {
+                self.smoothed_vy = 0.0;
+                self.smoothed_horiz_speed = 0.0;
+            } else {
+                let raw_vy = (dy as f32) / dt;
+                let raw_h = ((dx * dx + dz * dz).sqrt() as f32) / dt;
+                let alpha = (dt / 0.08).clamp(0.05, 0.5);
+                if raw_vy.abs() > 0.01 {
+                    self.smoothed_vy += (raw_vy - self.smoothed_vy) * alpha;
+                } else {
+                    self.smoothed_vy *= 0.85;
+                }
+                self.smoothed_horiz_speed += (raw_h - self.smoothed_horiz_speed) * alpha;
+            }
+        }
+        self.prev_world_pos = Some(pose.world_pos);
+    }
+
+    fn select_state(&mut self, pose: &PoseInput) -> (AnimState, Option<ResolvedBinding>) {
+        let speed = pose.walk_speed;
+        let h = self.smoothed_horiz_speed;
+        let walking = if self.was_walking {
+            speed > 0.04 || h > 0.25
+        } else {
+            speed > 0.08 || h > 0.45
+        };
+        let running = if self.was_running {
+            walking && h > 4.55
+        } else {
+            walking && (h > 4.95 || (speed > 0.92 && h > 4.75))
+        };
+        self.was_walking = walking;
+        self.was_running = running;
+
+        let swinging = detect_attack_swing(pose);
+        let just_swung = swinging && !self.was_swinging;
+        self.was_swinging = swinging;
+
+        let gliding = pose.gliding;
+        let swimming = !gliding && pose.swimming;
+        let riding = !gliding && !swimming && pose.riding;
+        let treading_water = !gliding && !swimming && !riding && pose.in_water && !pose.on_ground;
+        let crouch_active = !gliding && !swimming && !riding && pose.crouching;
+
+        let attack_bind = self.bindings[AnimState::Attack as usize];
+        let attack_active = if attack_bind.is_some() {
+            if let ActiveLayer::Clip {
+                state: AnimState::Attack,
+                time,
+                ..
+            } = self.current_layer
+            {
+                let finished = time >= self.last_clip_hint_duration();
+                if swinging && (!finished || just_swung) {
+                    true
+                } else {
+                    !finished && !just_swung
+                }
+            } else {
+                swinging
+            }
+        } else {
+            false
+        };
+
+        let (state, allow_riding_proc) = if riding {
+            (AnimState::Idle, self.target_rig.has_humanoid)
+        } else if swimming {
+            (AnimState::Swim, false)
+        } else if gliding {
+            (AnimState::Fall, false)
+        } else if attack_active {
+            (AnimState::Attack, false)
+        } else if !pose.on_ground && !treading_water {
+            if self.smoothed_vy > 0.35 {
+                (AnimState::Jump, false)
+            } else {
+                (AnimState::Fall, false)
+            }
+        } else if treading_water {
+            (AnimState::Swim, false)
+        } else if crouch_active {
+            (AnimState::Crouch, false)
+        } else if running {
+            (AnimState::Run, false)
+        } else if walking {
+            (AnimState::Walk, false)
+        } else {
+            (AnimState::Idle, false)
+        };
+
+        if allow_riding_proc {
+            return (state, None);
+        }
+        (state, self.bindings[state as usize])
+    }
+
+    fn last_clip_hint_duration(&self) -> f32 {
+        // One-shot attack duration is tracked explicitly during evaluate() below;
+        // this helper is used only when choosing whether to stay in Attack.
+        0.35
+    }
+
+    /// Evaluates the current animation state (with 0.15s Cross-Fade blending) into
+    /// `(local_trans, local_rots, local_scales)`.
+    pub fn evaluate(
+        &mut self,
+        model: &VrmModel,
+        vrma_lib: &VrmaLibrary,
+        pose: &PoseInput,
+        local_trans: &mut [Vec3],
+        local_rots: &mut [Quat],
+        local_scales: &mut [Vec3],
+    ) {
+        let n = model.nodes.len();
+        self.prev_trans.resize(n, Vec3::ZERO);
+        self.prev_rots.resize(n, Quat::IDENTITY);
+        self.prev_scales.resize(n, Vec3::new(1.0, 1.0, 1.0));
+        self.snap_trans.resize(n, Vec3::ZERO);
+        self.snap_rots.resize(n, Quat::IDENTITY);
+        self.snap_scales.resize(n, Vec3::new(1.0, 1.0, 1.0));
+        self.last_trans.resize(n, Vec3::ZERO);
+        self.last_rots.resize(n, Quat::IDENTITY);
+        self.last_scales.resize(n, Vec3::new(1.0, 1.0, 1.0));
+        self.scratch_world.resize(n, Mat4::IDENTITY);
+
+        let dt = pose.dt_sec.clamp(0.0, 0.1);
+        self.update_kinematics(pose);
+
+        let (next_state, next_binding) = if !self.enabled {
+            (AnimState::Idle, None)
+        } else {
+            let mut sel = self.select_state(pose);
+            // Refine one-shot Attack completion using the actual clip duration.
+            if sel.0 == AnimState::Attack
+                && let ActiveLayer::Clip {
+                    state: AnimState::Attack,
+                    binding,
+                    time,
+                } = self.current_layer
+            {
+                let dur = clip_duration(binding.source, model, vrma_lib).max(0.15);
+                if time >= dur && !detect_attack_swing(pose) {
+                    sel = (AnimState::Idle, self.bindings[AnimState::Idle as usize]);
+                }
+            }
+            sel
+        };
+
+        self.current_state = next_state;
+
+        let retrigger_attack = next_state == AnimState::Attack
+            && matches!(
+                self.current_layer,
+                ActiveLayer::Clip {
+                    state: AnimState::Attack,
+                    binding,
+                    time,
+                } if time >= clip_duration(binding.source, model, vrma_lib).max(0.15)
+            );
+
+        if !self.current_layer.matches_target(next_state, next_binding) || retrigger_attack {
+            let fading = self.outgoing_layer.is_some() && self.fade_elapsed < self.fade_duration;
+            if fading {
+                self.snap_trans.copy_from_slice(&self.last_trans[..n]);
+                self.snap_rots.copy_from_slice(&self.last_rots[..n]);
+                self.snap_scales.copy_from_slice(&self.last_scales[..n]);
+                self.outgoing_layer = Some(OutgoingLayer::Snapshot);
+            } else {
+                self.outgoing_layer = Some(OutgoingLayer::Active(self.current_layer));
+            }
+            self.current_layer = match next_binding {
+                Some(binding) => ActiveLayer::Clip {
+                    state: next_state,
+                    binding,
+                    time: 0.0,
+                },
+                None => ActiveLayer::Procedural,
+            };
+            self.fade_elapsed = 0.0;
+            self.fade_duration = self.cross_fade_sec;
+        }
+
+        // Advance playback timers.
+        if let ActiveLayer::Clip { binding, time, .. } = &mut self.current_layer {
+            *time += dt * binding.speed;
+        }
+        if let Some(OutgoingLayer::Active(ActiveLayer::Clip { binding, time, .. })) =
+            &mut self.outgoing_layer
+        {
+            *time += dt * binding.speed;
+        }
+
+        // Evaluate active layer.
+        self.last_source_label = format_layer_label(self.current_layer, model, vrma_lib);
+        evaluate_layer(
+            self.current_layer,
+            model,
+            vrma_lib,
+            &self.target_rig,
+            pose,
+            &mut self.scratch_world,
+            local_trans,
+            local_rots,
+            local_scales,
+        );
+
+        // Blend outgoing layer during Cross-Fade window.
+        if let Some(outgoing) = self.outgoing_layer
+            && self.fade_duration > 1e-4
+            && self.fade_elapsed < self.fade_duration
+        {
+            let raw_t = (self.fade_elapsed / self.fade_duration).clamp(0.0, 1.0);
+            let alpha = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+            let (out_t, out_r, out_s) = match outgoing {
+                OutgoingLayer::Snapshot => (
+                    &self.snap_trans[..n],
+                    &self.snap_rots[..n],
+                    &self.snap_scales[..n],
+                ),
+                OutgoingLayer::Active(layer) => {
+                    evaluate_layer(
+                        layer,
+                        model,
+                        vrma_lib,
+                        &self.target_rig,
+                        pose,
+                        &mut self.scratch_world,
+                        &mut self.prev_trans,
+                        &mut self.prev_rots,
+                        &mut self.prev_scales,
+                    );
+                    (
+                        &self.prev_trans[..n],
+                        &self.prev_rots[..n],
+                        &self.prev_scales[..n],
+                    )
+                }
+            };
+            for i in 0..n {
+                local_trans[i] = out_t[i].lerp(local_trans[i], alpha);
+                local_rots[i] = out_r[i].slerp(local_rots[i], alpha);
+                local_scales[i] = out_s[i].lerp(local_scales[i], alpha);
+            }
+            self.fade_elapsed += dt;
+            if self.fade_elapsed >= self.fade_duration {
+                self.outgoing_layer = None;
+            }
+        } else {
+            self.outgoing_layer = None;
+        }
+
+        // Snapshot blended local pose for pop-free mid-fade interrupts.
+        self.last_trans[..n].copy_from_slice(&local_trans[..n]);
+        self.last_rots[..n].copy_from_slice(&local_rots[..n]);
+        self.last_scales[..n].copy_from_slice(&local_scales[..n]);
+    }
+}
+
+fn find_embedded_by_name(clips: &[GltfClip], query: &str) -> Option<usize> {
+    let ql = query.trim().to_lowercase();
+    if let Some(i) = clips.iter().position(|c| c.name.to_lowercase() == ql) {
+        return Some(i);
+    }
+    clips.iter().position(|c| c.name.to_lowercase().contains(&ql))
+}
+
+fn clip_duration(source: ClipSource, model: &VrmModel, vrma_lib: &VrmaLibrary) -> f32 {
+    match source {
+        ClipSource::Embedded(i) => model.animations.get(i).map_or(0.0, |c| c.duration),
+        ClipSource::Vrma(i) => vrma_lib.clips.get(i).map_or(0.0, |c| c.clip.duration),
+    }
+}
+
+fn format_layer_label(layer: ActiveLayer, model: &VrmModel, vrma_lib: &VrmaLibrary) -> String {
+    match layer {
+        ActiveLayer::Procedural => "procedural".to_owned(),
+        ActiveLayer::Clip { binding, .. } => match binding.source {
+            ClipSource::Embedded(i) => {
+                let n = model.animations.get(i).map_or("?", |c| c.name.as_str());
+                format!("glb:{n}")
+            }
+            ClipSource::Vrma(i) => {
+                let n = vrma_lib
+                    .clips
+                    .get(i)
+                    .map_or("?", |c| c.file_name.as_str());
+                format!("vrma:{n}")
+            }
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_layer(
+    layer: ActiveLayer,
+    model: &VrmModel,
+    vrma_lib: &VrmaLibrary,
+    target_rig: &TargetRigCache,
+    pose: &PoseInput,
+    scratch_world: &mut [Mat4],
+    local_trans: &mut [Vec3],
+    local_rots: &mut [Quat],
+    local_scales: &mut [Vec3],
+) {
+    match layer {
+        ActiveLayer::Procedural => {
+            evaluate_procedural_pose(
+                model,
+                pose,
+                scratch_world,
+                local_trans,
+                local_rots,
+                local_scales,
+            );
+        }
+        ActiveLayer::Clip { binding, time, .. } => {
+            // Reset to rest pose first so channels omitted by the clip stay grounded.
+            for (i, node) in model.nodes.iter().enumerate() {
+                if i < local_trans.len() {
+                    local_trans[i] = node.rest_translation;
+                }
+                if i < local_rots.len() {
+                    local_rots[i] = node.rest_rotation;
+                }
+                if i < local_scales.len() {
+                    local_scales[i] = node.rest_scale;
+                }
+            }
+            match binding.source {
+                ClipSource::Embedded(idx) => {
+                    if let Some(clip) = model.animations.get(idx) {
+                        evaluate_gltf_clip(
+                            clip,
+                            time,
+                            binding.looping,
+                            local_trans,
+                            local_rots,
+                            local_scales,
+                        );
+                    }
+                }
+                ClipSource::Vrma(idx) => {
+                    if let Some(vrma) = vrma_lib.clips.get(idx) {
+                        evaluate_vrma_clip(
+                            vrma,
+                            model,
+                            target_rig,
+                            pose,
+                            time,
+                            binding.looping,
+                            local_trans,
+                            local_rots,
+                            local_scales,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vrm::build_procedural_test_avatar;
+
+    #[test]
+    fn sample_linear_step_and_cubic_spline() {
+        let times = vec![0.0, 1.0];
+        let lin_v = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 2.0, -2.0)];
+        assert_eq!(sample_vec3(&times, &lin_v, Interpolation::Step, 0.5), lin_v[0]);
+        let mid = sample_vec3(&times, &lin_v, Interpolation::Linear, 0.5);
+        assert!((mid - Vec3::new(2.0, 1.0, -1.0)).length() < 1e-5);
+
+        // CubicSpline layout: [in0, val0, out0, in1, val1, out1]
+        let spline_v = vec![
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 4.0, 0.0),
+            Vec3::new(0.0, -4.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::ZERO,
+        ];
+        let arch = sample_vec3(&times, &spline_v, Interpolation::CubicSpline, 0.5);
+        assert!((arch.y - 1.0).abs() < 1e-4);
+
+        let q0 = Quat::IDENTITY;
+        let q1 = Quat::from_axis_angle(Vec3::Y, 1.0);
+        let q_mid = sample_quat(&times, &[q0, q1], Interpolation::Linear, 0.5);
+        assert!(q_mid.dot(Quat::from_axis_angle(Vec3::Y, 0.5)).abs() > 0.9999);
+    }
+
+    #[test]
+    fn keyword_auto_mapping_and_override_json() {
+        let names = vec![
+            "Armature|IdleBreath".to_owned(),
+            "RunForward".to_owned(),
+            "Walk_Left".to_owned(),
+            "Walking".to_owned(),
+            "攻擊斬".to_owned(),
+            "JumpStart".to_owned(),
+        ];
+        assert_eq!(best_match_index(&names, AnimState::Idle), Some(0));
+        assert_eq!(best_match_index(&names, AnimState::Run), Some(1));
+        assert_eq!(best_match_index(&names, AnimState::Walk), Some(3));
+        assert_eq!(best_match_index(&names, AnimState::Attack), Some(4));
+        assert_eq!(best_match_index(&names, AnimState::Jump), Some(5));
+
+        let json = r#"{
+            "cross_fade_sec": 0.2,
+            "use_vrma": true,
+            "states": {
+                "idle": "CustomIdle",
+                "walk": { "clip": 2, "speed": 1.5, "loop": true },
+                "run": null,
+                "jump": "procedural"
+            }
+        }"#;
+        let cfg = AnimOverrideConfig::parse_json(json).unwrap();
+        assert_eq!(cfg.cross_fade_sec, Some(0.2));
+        assert_eq!(cfg.use_vrma, Some(true));
+        assert_eq!(
+            cfg.states[&AnimState::Idle].selector,
+            ClipSelector::Name("CustomIdle".to_owned())
+        );
+        assert_eq!(cfg.states[&AnimState::Walk].selector, ClipSelector::Index(2));
+        assert!((cfg.states[&AnimState::Walk].speed - 1.5).abs() < 1e-5);
+        assert_eq!(cfg.states[&AnimState::Run].selector, ClipSelector::Disabled);
+        assert_eq!(cfg.states[&AnimState::Jump].selector, ClipSelector::Disabled);
+    }
+
+    #[test]
+    fn vrma_retargeting_vrm1_vrm0_and_hips_scaling() {
+        let mut target = build_procedural_test_avatar();
+        let target_rig = TargetRigCache::build(&target);
+
+        let rot_src = Quat::from_axis_angle(Vec3::X, 0.5);
+        let parent_rot = Quat::from_axis_angle(Vec3::Y, 0.3);
+        let vrma_hips_rest = Vec3::new(0.0, 0.45, 0.0); // half of target 0.90m hips
+        let vrma = VrmaClip {
+            file_name: "walk.vrma".to_owned(),
+            clip: GltfClip {
+                name: "walk".to_owned(),
+                duration: 1.0,
+                channels: vec![
+                    AnimChannel {
+                        target_node: 0,
+                        interpolation: Interpolation::Linear,
+                        times: vec![0.0, 1.0],
+                        values: TrackValues::Translation(vec![
+                            Vec3::new(0.0, 0.50, 0.0),
+                            Vec3::new(0.0, 0.50, 1.0),
+                        ]),
+                    },
+                    AnimChannel {
+                        target_node: 1,
+                        interpolation: Interpolation::Linear,
+                        times: vec![0.0, 1.0],
+                        values: TrackValues::Rotation(vec![rot_src, rot_src]),
+                    },
+                ],
+            },
+            humanoid_nodes: BTreeMap::from([
+                ("hips".to_owned(), 0usize),
+                ("spine".to_owned(), 1usize),
+            ]),
+            rest_local_rots: vec![Quat::IDENTITY, Quat::IDENTITY],
+            parent_rest_world_rots: vec![Quat::IDENTITY, parent_rot],
+            hips_node: Some(0),
+            hips_rest_local_trans: vrma_hips_rest,
+            hips_parent_rest_world_mat: Mat4::IDENTITY,
+            source_hips_height: 0.45,
+            has_hips_translation: true,
+            strip_root_motion_xz: true,
+            start_hips_xz_delta: Vec3::ZERO,
+            end_hips_xz_delta: Vec3::new(0.0, 0.0, 1.0),
+        };
+
+        let pose = PoseInput::default();
+        let n = target.nodes.len();
+        let mut lt = vec![Vec3::ZERO; n];
+        let mut lr = vec![Quat::IDENTITY; n];
+        let mut ls = vec![Vec3::new(1.0, 1.0, 1.0); n];
+
+        evaluate_vrma_clip(&vrma, &target, &target_rig, &pose, 0.5, true, &mut lt, &mut lr, &mut ls);
+
+        // Pelvis Y delta (+0.05m) scaled 2x -> +0.10m on target hips (0.90 -> 1.00m).
+        let hips = target.humanoid.hips.unwrap();
+        assert!((lt[hips].y - 1.00).abs() < 1e-4);
+        // Root motion Z drift stripped completely at midpoint.
+        assert!(lt[hips].z.abs() < 1e-4);
+
+        // VRM 1.0 spine rotation matches p_src * rot_src * p_src^-1.
+        let spine = target.humanoid.spine.unwrap();
+        let expected_vrm1 = parent_rot.mul(rot_src).mul(parent_rot.conjugate()).normalize();
+        assert!(lr[spine].dot(expected_vrm1).abs() > 0.9999);
+
+        // VRM 0.x flips X and Z of canonical delta quaternion.
+        target.version = VrmVersion::Vrm0;
+        evaluate_vrma_clip(&vrma, &target, &target_rig, &pose, 0.5, true, &mut lt, &mut lr, &mut ls);
+        let expected_vrm0 = Quat::from_xyzw(
+            -expected_vrm1.x,
+            expected_vrm1.y,
+            -expected_vrm1.z,
+            expected_vrm1.w,
+        )
+        .normalize();
+        assert!(lr[spine].dot(expected_vrm0).abs() > 0.9999);
+    }
+
+    #[test]
+    fn cross_fade_blends_smoothly_and_falls_back_to_procedural() {
+        let mut model = build_procedural_test_avatar();
+        let hips = model.humanoid.hips.unwrap();
+        model.animations.push(GltfClip {
+            name: "Idle".to_owned(),
+            duration: 1.0,
+            channels: vec![AnimChannel {
+                target_node: hips,
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 1.0],
+                values: TrackValues::Translation(vec![
+                    Vec3::new(0.0, 0.90, 0.0),
+                    Vec3::new(0.0, 0.90, 0.0),
+                ]),
+            }],
+        });
+        model.animations.push(GltfClip {
+            name: "Walk".to_owned(),
+            duration: 1.0,
+            channels: vec![AnimChannel {
+                target_node: hips,
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 1.0],
+                values: TrackValues::Translation(vec![
+                    Vec3::new(0.0, 1.10, 0.0),
+                    Vec3::new(0.0, 1.10, 0.0),
+                ]),
+            }],
+        });
+
+        let vrma_lib = VrmaLibrary::default();
+        let mut ctrl = AnimController::new();
+        ctrl.rebuild(&model, &vrma_lib);
+
+        let n = model.nodes.len();
+        let mut lt = vec![Vec3::ZERO; n];
+        let mut lr = vec![Quat::IDENTITY; n];
+        let mut ls = vec![Vec3::new(1.0, 1.0, 1.0); n];
+
+        let mut pose = PoseInput::default();
+        pose.on_ground = true;
+        pose.dt_sec = 0.05;
+        ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        assert_eq!(ctrl.current_state(), AnimState::Idle);
+        assert!((lt[hips].y - 0.90).abs() < 1e-4);
+
+        // Transition to Walk -> starts 0.15s cross-fade from 0.90 to 1.10.
+        pose.walk_speed = 0.6;
+        ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        assert_eq!(ctrl.current_state(), AnimState::Walk);
+        // Frame 1 at t=0.0 -> 0.90, advances elapsed to 0.05.
+        ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        // Frame 2 at t=0.05/0.15 -> smoothstep(1/3) = 7/27 ~= 0.259 -> blended between 0.90 and 1.10.
+        assert!(lt[hips].y > 0.93 && lt[hips].y < 1.05);
+
+        // Finish cross-fade.
+        for _ in 0..4 {
+            ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        }
+        assert!((lt[hips].y - 1.10).abs() < 1e-4);
+
+        // Model with no clips falls back to procedural cleanly.
+        let empty_model = build_procedural_test_avatar();
+        ctrl.rebuild(&empty_model, &vrma_lib);
+        ctrl.evaluate(&empty_model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        assert_eq!(ctrl.current_source_label(), "procedural");
+    }
+}

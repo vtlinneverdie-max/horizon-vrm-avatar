@@ -5,9 +5,9 @@ use std::io::Cursor;
 use crate::json::JsonValue;
 use crate::math::{Mat4, Quat, Vec3};
 
-pub const MAX_JOINTS: usize = 512;
+pub const MAX_JOINTS: usize = 1024;
 
-/// GPU-ready skinned vertex layout (64 bytes, 16-byte aligned).
+/// GPU-ready skinned vertex layout (96 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuVertex {
@@ -16,6 +16,11 @@ pub struct GpuVertex {
     pub uv: [f32; 2],
     pub joints: [u32; 4],
     pub weights: [f32; 4],
+    /// Tangent vector `(tx, ty, tz, bitangent_sign)`.
+    pub tangent: [f32; 4],
+    /// `xyz` = position-welded smooth geometric normal for outline extrusion,
+    /// `w` = `face_factor` in `0.0..=1.0`.
+    pub smooth_normal_face: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,23 +56,73 @@ impl VrmTexture {
 
 #[derive(Clone, Debug)]
 pub struct VrmMaterial {
+    pub name: String,
     pub base_color_factor: [f32; 4],
     pub shade_color_factor: [f32; 4],
     pub base_color_texture: Option<usize>,
+    pub shade_texture: Option<usize>,
+    pub normal_texture: Option<usize>,
+    pub normal_scale: f32,
+    pub matcap_texture: Option<usize>,
+    pub matcap_factor: [f32; 4],
+    pub emission_texture: Option<usize>,
+    pub emission_factor: [f32; 4],
+    pub rim_texture: Option<usize>,
+    pub rim_color: [f32; 4],
+    pub rim_fresnel_power: f32,
+    pub rim_lift: f32,
+    pub rim_lighting_mix: f32,
+    /// Canonical VRM 1.0 convention: `dot(N, L) + shading_shift`.
+    pub shading_shift: f32,
+    /// Canonical VRM 1.0 convention: `linearstep(-(1 - toony), 1 - toony, ...)`.
+    pub shading_toony: f32,
+    /// `0` = None, `1` = WorldCoordinates, `2` = ScreenCoordinates.
+    pub outline_width_mode: u32,
+    /// Meters for WorldCoordinates, screen-height fraction for ScreenCoordinates.
+    pub outline_width: f32,
+    pub outline_width_texture: Option<usize>,
+    /// Linear RGB outline color.
+    pub outline_color: [f32; 4],
+    /// `0` = FixedColor, `1` = MixedLighting.
+    pub outline_color_mode: u32,
+    pub outline_lighting_mix: f32,
     pub alpha_mode: AlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
+    pub render_queue: i32,
 }
 
 impl Default for VrmMaterial {
     fn default() -> Self {
         Self {
+            name: String::new(),
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             shade_color_factor: [0.86, 0.78, 0.76, 1.0],
             base_color_texture: None,
+            shade_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
+            matcap_texture: None,
+            matcap_factor: [1.0, 1.0, 1.0, 1.0],
+            emission_texture: None,
+            emission_factor: [0.0, 0.0, 0.0, 1.0],
+            rim_texture: None,
+            rim_color: [0.0, 0.0, 0.0, 1.0],
+            rim_fresnel_power: 5.0,
+            rim_lift: 0.0,
+            rim_lighting_mix: 1.0,
+            shading_shift: 0.05,
+            shading_toony: 0.75,
+            outline_width_mode: 0,
+            outline_width: 0.0,
+            outline_width_texture: None,
+            outline_color: [0.12, 0.08, 0.12, 1.0],
+            outline_color_mode: 1,
+            outline_lighting_mix: 1.0,
             alpha_mode: AlphaMode::Opaque,
             alpha_cutoff: 0.5,
             double_sided: true,
+            render_queue: 2000,
         }
     }
 }
@@ -118,12 +173,16 @@ pub struct HumanoidBones {
     pub right_upper_arm: Option<usize>,
     pub right_lower_arm: Option<usize>,
     pub right_hand: Option<usize>,
+    pub left_shoulder: Option<usize>,
+    pub right_shoulder: Option<usize>,
     pub left_upper_leg: Option<usize>,
     pub left_lower_leg: Option<usize>,
     pub left_foot: Option<usize>,
+    pub left_toes: Option<usize>,
     pub right_upper_leg: Option<usize>,
     pub right_lower_leg: Option<usize>,
     pub right_foot: Option<usize>,
+    pub right_toes: Option<usize>,
 }
 
 impl HumanoidBones {
@@ -135,21 +194,39 @@ impl HumanoidBones {
             "upperChest" => self.upper_chest = Some(node),
             "neck" => self.neck = Some(node),
             "head" => self.head = Some(node),
+            "leftShoulder" => self.left_shoulder = Some(node),
             "leftUpperArm" => self.left_upper_arm = Some(node),
             "leftLowerArm" => self.left_lower_arm = Some(node),
             "leftHand" => self.left_hand = Some(node),
+            "rightShoulder" => self.right_shoulder = Some(node),
             "rightUpperArm" => self.right_upper_arm = Some(node),
             "rightLowerArm" => self.right_lower_arm = Some(node),
             "rightHand" => self.right_hand = Some(node),
             "leftUpperLeg" => self.left_upper_leg = Some(node),
             "leftLowerLeg" => self.left_lower_leg = Some(node),
             "leftFoot" => self.left_foot = Some(node),
+            "leftToes" => self.left_toes = Some(node),
             "rightUpperLeg" => self.right_upper_leg = Some(node),
             "rightLowerLeg" => self.right_lower_leg = Some(node),
             "rightFoot" => self.right_foot = Some(node),
+            "rightToes" => self.right_toes = Some(node),
             _ => {}
         }
     }
+}
+
+/// Normalizes VRM 0.x humanoid bone names to VRM 1.0 canonical camelCase names.
+pub fn normalize_humanoid_bone_name(name: &str, version: VrmVersion) -> String {
+    if version == VrmVersion::Vrm0 {
+        match name {
+            "leftThumbProximal" => return "leftThumbMetacarpal".to_owned(),
+            "leftThumbIntermediate" => return "leftThumbProximal".to_owned(),
+            "rightThumbProximal" => return "rightThumbMetacarpal".to_owned(),
+            "rightThumbIntermediate" => return "rightThumbProximal".to_owned(),
+            _ => {}
+        }
+    }
+    name.to_owned()
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +260,22 @@ pub struct SpringChain {
 }
 
 #[derive(Clone, Debug)]
+pub struct MorphTargetBind {
+    pub mesh_index: usize,
+    pub morph_target_index: usize,
+    /// Normalized weight in `0.0..=1.0`.
+    pub weight: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct VrmExpression {
+    pub name: String,
+    pub preset: Option<String>,
+    pub binds: Vec<MorphTargetBind>,
+    pub is_binary: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct VrmModel {
     pub name: String,
     pub version: VrmVersion,
@@ -194,12 +287,42 @@ pub struct VrmModel {
     pub materials: Vec<VrmMaterial>,
     pub textures: Vec<VrmTexture>,
     pub humanoid: HumanoidBones,
+    /// Canonical VRM 1.0 camelCase bone name -> node index.
+    pub humanoid_map: std::collections::BTreeMap<String, usize>,
+    pub animations: Vec<crate::gltf_anim::GltfClip>,
+    pub anim_overrides: Option<crate::gltf_anim::AnimOverrideConfig>,
     pub spring_colliders: Vec<SpringCollider>,
     pub spring_chains: Vec<SpringChain>,
+    pub expressions: Vec<VrmExpression>,
     /// Estimated total model height in meters for auto-scaling against player height (~1.8m).
     pub height_meters: f32,
     /// Minimum Y in rest pose so feet touch the ground at `y = 0`.
     pub min_y: f32,
+}
+
+impl VrmModel {
+    pub fn has_blink(&self) -> bool {
+        let mut has_full = false;
+        let mut has_left = false;
+        let mut has_right = false;
+        for expr in &self.expressions {
+            if expr.binds.is_empty() {
+                continue;
+            }
+            let key = expr
+                .preset
+                .as_deref()
+                .unwrap_or(expr.name.as_str())
+                .to_ascii_lowercase();
+            match key.as_str() {
+                "blink" => has_full = true,
+                "blink_l" | "blinkleft" => has_left = true,
+                "blink_r" | "blinkright" => has_right = true,
+                _ => {}
+            }
+        }
+        has_full || (has_left && has_right)
+    }
 }
 
 pub fn load_vrm_file(path: &std::path::Path) -> Result<VrmModel, String> {
@@ -209,10 +332,12 @@ pub fn load_vrm_file(path: &std::path::Path) -> Result<VrmModel, String> {
         .and_then(|s| s.to_str())
         .unwrap_or("avatar.vrm")
         .to_owned();
-    parse_glb_vrm(&bytes, name)
+    let mut model = parse_glb_vrm(&bytes, name)?;
+    model.anim_overrides = crate::gltf_anim::AnimOverrideConfig::load_sidecar(path);
+    Ok(model)
 }
 
-pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
+pub(crate) fn extract_glb_chunks(bytes: &[u8]) -> Result<(JsonValue, &[u8]), String> {
     if bytes.len() < 20 {
         return Err("GLB too short".to_owned());
     }
@@ -266,6 +391,11 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
         .map_err(|_| "GLB JSON chunk is not valid UTF-8".to_owned())?
         .trim_end_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
     let root = JsonValue::parse(json_str)?;
+    Ok((root, bin_bytes))
+}
+
+pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
+    let (root, bin_bytes) = extract_glb_chunks(bytes)?;
 
     let gltf = GltfReader {
         root: &root,
@@ -275,6 +405,9 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
     // Nodes
     let mut nodes = parse_nodes(&root);
     let topo_order = build_topo_order(&mut nodes);
+
+    // Embedded glTF 2.0 animations
+    let animations = crate::gltf_anim::parse_gltf_animations(&gltf, nodes.len());
 
     // Skins
     let skins = parse_skins(&gltf);
@@ -320,8 +453,10 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
     // VRM extensions (1.0 vs 0.x)
     let mut vrm_version = VrmVersion::GenericGltf;
     let mut humanoid = HumanoidBones::default();
+    let mut humanoid_map = std::collections::BTreeMap::new();
     let mut spring_colliders = Vec::new();
     let mut spring_chains = Vec::new();
+    let mut expressions = Vec::new();
 
     if let Some(ext) = root.get("extensions") {
         if let Some(vrmc) = ext.get("VRMC_vrm") {
@@ -336,12 +471,14 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
                         && node < nodes.len()
                     {
                         humanoid.set_by_name(bone_name, node);
+                        humanoid_map.insert(bone_name.clone(), node);
                     }
                 }
             }
             if let Some(sb) = ext.get("VRMC_springBone") {
                 parse_vrm1_spring_bones(sb, nodes.len(), &mut spring_colliders, &mut spring_chains);
             }
+            expressions = parse_vrm1_expressions(vrmc, &root);
         } else if let Some(vrm0) = ext.get("VRM") {
             vrm_version = VrmVersion::Vrm0;
             if let Some(hb) = vrm0
@@ -356,12 +493,15 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
                     ) && node < nodes.len()
                     {
                         humanoid.set_by_name(bone_name, node);
+                        let canonical = normalize_humanoid_bone_name(bone_name, VrmVersion::Vrm0);
+                        humanoid_map.insert(canonical, node);
                     }
                 }
             }
             if let Some(sec) = vrm0.get("secondaryAnimation") {
                 parse_vrm0_spring_bones(sec, &nodes, &mut spring_colliders, &mut spring_chains);
             }
+            expressions = parse_vrm0_expressions(vrm0);
         }
     }
 
@@ -383,12 +523,17 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
             textures
         },
         humanoid,
+        humanoid_map,
+        animations,
+        anim_overrides: None,
         spring_colliders,
         spring_chains,
+        expressions,
         height_meters: (max_y - min_y).max(0.25),
         min_y,
     };
     unify_skins(&mut model);
+    preprocess_mesh_normals(&mut model);
     Ok(model)
 }
 
@@ -465,7 +610,7 @@ fn unify_skins(model: &mut VrmModel) {
     }
 }
 
-fn parse_nodes(root: &JsonValue) -> Vec<VrmNode> {
+pub(crate) fn parse_nodes(root: &JsonValue) -> Vec<VrmNode> {
     let Some(arr) = root.get("nodes").and_then(JsonValue::as_array) else {
         return Vec::new();
     };
@@ -518,7 +663,7 @@ fn parse_nodes(root: &JsonValue) -> Vec<VrmNode> {
     nodes
 }
 
-fn build_topo_order(nodes: &mut [VrmNode]) -> Vec<usize> {
+pub(crate) fn build_topo_order(nodes: &mut [VrmNode]) -> Vec<usize> {
     let mut order = Vec::with_capacity(nodes.len());
     let mut visited = vec![false; nodes.len()];
     let mut stack = Vec::new();
@@ -671,6 +816,45 @@ fn decode_image_bytes(raw: &[u8], mime: &str) -> Option<VrmTexture> {
     None
 }
 
+fn srgb_to_linear_rgb(v: f32) -> f32 {
+    v.clamp(0.0, 1.0).powf(2.2)
+}
+
+fn read_rgb_linear(val: Option<&JsonValue>, fallback: [f32; 3], max_val: f32) -> [f32; 4] {
+    if let Some(arr) = val.and_then(JsonValue::as_array)
+        && arr.len() >= 3
+    {
+        [
+            arr[0].as_f32().unwrap_or(fallback[0]).clamp(0.0, max_val),
+            arr[1].as_f32().unwrap_or(fallback[1]).clamp(0.0, max_val),
+            arr[2].as_f32().unwrap_or(fallback[2]).clamp(0.0, max_val),
+            1.0,
+        ]
+    } else {
+        [fallback[0], fallback[1], fallback[2], 1.0]
+    }
+}
+
+fn read_rgb_srgb_to_linear(val: Option<&JsonValue>, fallback: [f32; 3]) -> [f32; 4] {
+    if let Some(arr) = val.and_then(JsonValue::as_array)
+        && arr.len() >= 3
+    {
+        [
+            srgb_to_linear_rgb(arr[0].as_f32().unwrap_or(fallback[0])),
+            srgb_to_linear_rgb(arr[1].as_f32().unwrap_or(fallback[1])),
+            srgb_to_linear_rgb(arr[2].as_f32().unwrap_or(fallback[2])),
+            1.0,
+        ]
+    } else {
+        [
+            srgb_to_linear_rgb(fallback[0]),
+            srgb_to_linear_rgb(fallback[1]),
+            srgb_to_linear_rgb(fallback[2]),
+            1.0,
+        ]
+    }
+}
+
 fn parse_materials(root: &JsonValue) -> Vec<VrmMaterial> {
     let Some(arr) = root.get("materials").and_then(JsonValue::as_array) else {
         return Vec::new();
@@ -683,6 +867,16 @@ fn parse_materials(root: &JsonValue) -> Vec<VrmMaterial> {
     let mut out = Vec::with_capacity(arr.len());
     for (idx, jm) in arr.iter().enumerate() {
         let mut mat = VrmMaterial::default();
+        let mp = vrm0_mat_props.and_then(|a| a.get(idx));
+
+        mat.name = jm
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .or_else(|| mp.and_then(|p| p.get("name")).and_then(JsonValue::as_str))
+            .unwrap_or("")
+            .to_owned();
+
+        // Standard glTF 2.0 PBR channels
         if let Some(pbr) = jm.get("pbrMetallicRoughness") {
             if let Some(arr) = pbr.get("baseColorFactor").and_then(JsonValue::as_array)
                 && arr.len() == 4
@@ -696,31 +890,33 @@ fn parse_materials(root: &JsonValue) -> Vec<VrmMaterial> {
                 .and_then(|t| t.get("index"))
                 .and_then(JsonValue::as_usize);
         }
-        if let Some(sc) = jm
-            .get("extensions")
-            .and_then(|e| e.get("VRMC_materials_mtoon"))
-            .and_then(|m| m.get("shadeColorFactor"))
-            .and_then(JsonValue::as_array)
-            && sc.len() >= 3
+        if let Some(nt) = jm.get("normalTexture") {
+            mat.normal_texture = nt.get("index").and_then(JsonValue::as_usize);
+            if let Some(scale) = nt.get("scale").and_then(JsonValue::as_f32) {
+                mat.normal_scale = scale.clamp(0.0, 2.0);
+            }
+        }
+        if let Some(et) = jm.get("emissiveTexture") {
+            mat.emission_texture = et.get("index").and_then(JsonValue::as_usize);
+        }
+        if let Some(ef) = jm.get("emissiveFactor").and_then(JsonValue::as_array)
+            && ef.len() >= 3
         {
-            mat.shade_color_factor = [
-                sc[0].as_f32().unwrap_or(0.86).clamp(0.0, 1.0),
-                sc[1].as_f32().unwrap_or(0.78).clamp(0.0, 1.0),
-                sc[2].as_f32().unwrap_or(0.76).clamp(0.0, 1.0),
+            let strength = jm
+                .get("extensions")
+                .and_then(|e| e.get("KHR_materials_emissive_strength"))
+                .and_then(|s| s.get("emissiveStrength"))
+                .and_then(JsonValue::as_f32)
+                .unwrap_or(1.0)
+                .clamp(0.0, 4.0);
+            mat.emission_factor = [
+                (ef[0].as_f32().unwrap_or(0.0) * strength).clamp(0.0, 4.0),
+                (ef[1].as_f32().unwrap_or(0.0) * strength).clamp(0.0, 4.0),
+                (ef[2].as_f32().unwrap_or(0.0) * strength).clamp(0.0, 4.0),
                 1.0,
             ];
-        } else if let Some(sc) = vrm0_mat_props
-            .and_then(|a| a.get(idx))
-            .and_then(|mp| mp.get("vectorProperties"))
-            .and_then(|vp| vp.get("_ShadeColor"))
-            .and_then(JsonValue::as_array)
-            && sc.len() >= 3
-        {
-            let r = sc[0].as_f32().unwrap_or(0.93).clamp(0.0, 1.0).powf(2.2);
-            let g = sc[1].as_f32().unwrap_or(0.89).clamp(0.0, 1.0).powf(2.2);
-            let b = sc[2].as_f32().unwrap_or(0.88).clamp(0.0, 1.0).powf(2.2);
-            mat.shade_color_factor = [r, g, b, 1.0];
         }
+
         if let Some(mode) = jm.get("alphaMode").and_then(JsonValue::as_str) {
             mat.alpha_mode = match mode {
                 "MASK" => AlphaMode::Mask,
@@ -728,11 +924,243 @@ fn parse_materials(root: &JsonValue) -> Vec<VrmMaterial> {
                 _ => AlphaMode::Opaque,
             };
         }
+        mat.render_queue = match mat.alpha_mode {
+            AlphaMode::Opaque => 2000,
+            AlphaMode::Mask => 2450,
+            AlphaMode::Blend => 3000,
+        };
         if let Some(cutoff) = jm.get("alphaCutoff").and_then(JsonValue::as_f32) {
             mat.alpha_cutoff = cutoff;
         }
         if let Some(ds) = jm.get("doubleSided").and_then(JsonValue::as_bool) {
             mat.double_sided = ds;
+        }
+
+        // VRM 1.0 VRMC_materials_mtoon vs VRM 0.x materialProperties
+        if let Some(mtoon1) = jm
+            .get("extensions")
+            .and_then(|e| e.get("VRMC_materials_mtoon"))
+        {
+            if mtoon1.get("shadeColorFactor").is_some() {
+                mat.shade_color_factor =
+                    read_rgb_linear(mtoon1.get("shadeColorFactor"), [0.86, 0.78, 0.76], 1.0);
+            }
+            if let Some(t) = mtoon1
+                .get("shadeMultiplyTexture")
+                .and_then(|t| t.get("index"))
+                .and_then(JsonValue::as_usize)
+            {
+                mat.shade_texture = Some(t);
+            }
+            if let Some(s) = mtoon1.get("shadingShiftFactor").and_then(JsonValue::as_f32) {
+                mat.shading_shift = s.clamp(-1.0, 1.0);
+            }
+            if let Some(t) = mtoon1.get("shadingToonyFactor").and_then(JsonValue::as_f32) {
+                mat.shading_toony = t.clamp(0.0, 0.995);
+            }
+            if let Some(t) = mtoon1
+                .get("matcapTexture")
+                .and_then(|t| t.get("index"))
+                .and_then(JsonValue::as_usize)
+            {
+                mat.matcap_texture = Some(t);
+            }
+            if mtoon1.get("matcapFactor").is_some() {
+                mat.matcap_factor =
+                    read_rgb_linear(mtoon1.get("matcapFactor"), [1.0, 1.0, 1.0], 2.0);
+            }
+            if mtoon1.get("parametricRimColorFactor").is_some() {
+                mat.rim_color = read_rgb_linear(
+                    mtoon1.get("parametricRimColorFactor"),
+                    [0.0, 0.0, 0.0],
+                    4.0,
+                );
+            }
+            if let Some(t) = mtoon1
+                .get("rimMultiplyTexture")
+                .and_then(|t| t.get("index"))
+                .and_then(JsonValue::as_usize)
+            {
+                mat.rim_texture = Some(t);
+            }
+            if let Some(f) = mtoon1
+                .get("parametricRimFresnelPowerFactor")
+                .and_then(JsonValue::as_f32)
+            {
+                mat.rim_fresnel_power = f.clamp(0.1, 100.0);
+            }
+            if let Some(l) = mtoon1
+                .get("parametricRimLiftFactor")
+                .and_then(JsonValue::as_f32)
+            {
+                mat.rim_lift = l.clamp(-1.0, 1.0);
+            }
+            if let Some(m) = mtoon1.get("rimLightingMixFactor").and_then(JsonValue::as_f32) {
+                mat.rim_lighting_mix = m.clamp(0.0, 1.0);
+            }
+            if let Some(mode) = mtoon1.get("outlineWidthMode").and_then(JsonValue::as_str) {
+                mat.outline_width_mode = match mode {
+                    "worldCoordinates" => 1,
+                    "screenCoordinates" => 2,
+                    _ => 0,
+                };
+            }
+            if let Some(w) = mtoon1.get("outlineWidthFactor").and_then(JsonValue::as_f32) {
+                mat.outline_width = w.clamp(0.0, 0.05);
+            }
+            if let Some(t) = mtoon1
+                .get("outlineWidthMultiplyTexture")
+                .and_then(|t| t.get("index"))
+                .and_then(JsonValue::as_usize)
+            {
+                mat.outline_width_texture = Some(t);
+            }
+            if mtoon1.get("outlineColorFactor").is_some() {
+                mat.outline_color =
+                    read_rgb_linear(mtoon1.get("outlineColorFactor"), [0.12, 0.08, 0.12], 1.0);
+            }
+            if let Some(m) = mtoon1
+                .get("outlineLightingMixFactor")
+                .and_then(JsonValue::as_f32)
+            {
+                mat.outline_lighting_mix = m.clamp(0.0, 1.0);
+            }
+            mat.outline_color_mode = 1;
+            if let Some(offset) = mtoon1
+                .get("renderQueueOffsetNumber")
+                .and_then(JsonValue::as_f64)
+                .filter(|v| v.is_finite())
+            {
+                mat.render_queue = mat.render_queue.saturating_add(offset.round() as i32);
+            }
+        } else if let Some(mp) = mp {
+            if let Some(rq) = mp
+                .get("renderQueue")
+                .and_then(JsonValue::as_f64)
+                .filter(|v| v.is_finite())
+            {
+                mat.render_queue = rq.round() as i32;
+            }
+            let kw = mp.get("keywordMap");
+            if let Some(tp) = mp.get("textureProperties") {
+                if mat.base_color_texture.is_none() {
+                    mat.base_color_texture = tp.get("_MainTex").and_then(JsonValue::as_usize);
+                }
+                if let Some(t) = tp.get("_ShadeTexture").and_then(JsonValue::as_usize) {
+                    mat.shade_texture = Some(t);
+                }
+                if let Some(t) = tp.get("_BumpMap").and_then(JsonValue::as_usize) {
+                    mat.normal_texture = Some(t);
+                }
+                if let Some(t) = tp.get("_SphereAdd").and_then(JsonValue::as_usize) {
+                    mat.matcap_texture = Some(t);
+                }
+                if let Some(t) = tp.get("_EmissionMap").and_then(JsonValue::as_usize) {
+                    mat.emission_texture = Some(t);
+                }
+                if let Some(t) = tp.get("_RimTexture").and_then(JsonValue::as_usize) {
+                    mat.rim_texture = Some(t);
+                }
+                if let Some(t) = tp.get("_OutlineWidthTexture").and_then(JsonValue::as_usize) {
+                    mat.outline_width_texture = Some(t);
+                }
+            }
+            if kw
+                .and_then(|k| k.get("_NORMALMAP"))
+                .and_then(JsonValue::as_bool)
+                == Some(false)
+            {
+                mat.normal_texture = None;
+            }
+            if let Some(vp) = mp.get("vectorProperties") {
+                if vp.get("_ShadeColor").is_some() {
+                    mat.shade_color_factor =
+                        read_rgb_srgb_to_linear(vp.get("_ShadeColor"), [0.93, 0.89, 0.88]);
+                }
+                let emissive_zero = mat.emission_factor[0] <= 1e-5
+                    && mat.emission_factor[1] <= 1e-5
+                    && mat.emission_factor[2] <= 1e-5;
+                if emissive_zero && vp.get("_EmissionColor").is_some() {
+                    mat.emission_factor =
+                        read_rgb_linear(vp.get("_EmissionColor"), [0.0, 0.0, 0.0], 4.0);
+                }
+                if vp.get("_RimColor").is_some() {
+                    mat.rim_color = read_rgb_srgb_to_linear(vp.get("_RimColor"), [0.0, 0.0, 0.0]);
+                }
+                if vp.get("_OutlineColor").is_some() {
+                    mat.outline_color =
+                        read_rgb_srgb_to_linear(vp.get("_OutlineColor"), [0.12, 0.08, 0.12]);
+                }
+            }
+            if let Some(fp) = mp.get("floatProperties") {
+                if let Some(bs) = fp.get("_BumpScale").and_then(JsonValue::as_f32) {
+                    mat.normal_scale = bs.clamp(0.0, 2.0);
+                }
+                // Exact algebraic conversion from VRM 0.x MToonCore.cginc to canonical VRM 1.0:
+                // min_v = shift0, max_v = (1 - toony0) + min_v * toony0
+                if fp.get("_ShadeShift").is_some() || fp.get("_ShadeToony").is_some() {
+                    let shift0 = fp
+                        .get("_ShadeShift")
+                        .and_then(JsonValue::as_f32)
+                        .unwrap_or(0.0)
+                        .clamp(-1.0, 1.0);
+                    let toony0 = fp
+                        .get("_ShadeToony")
+                        .and_then(JsonValue::as_f32)
+                        .unwrap_or(0.9)
+                        .clamp(0.0, 1.0);
+                    let min_v = shift0;
+                    let max_v = (1.0 - toony0) + min_v * toony0;
+                    let mid = 0.5 * (min_v + max_v);
+                    let half_w = (0.5 * (max_v - min_v)).max(0.0);
+                    mat.shading_shift = (-mid).clamp(-1.0, 1.0);
+                    mat.shading_toony = (1.0 - half_w).clamp(0.0, 0.995);
+                }
+                if let Some(f) = fp.get("_RimFresnelPower").and_then(JsonValue::as_f32) {
+                    mat.rim_fresnel_power = f.clamp(0.1, 100.0);
+                }
+                if let Some(l) = fp.get("_RimLift").and_then(JsonValue::as_f32) {
+                    mat.rim_lift = l.clamp(-1.0, 1.0);
+                }
+                if let Some(m) = fp.get("_RimLightingMix").and_then(JsonValue::as_f32) {
+                    mat.rim_lighting_mix = m.clamp(0.0, 1.0);
+                }
+                if let Some(mode) = fp.get("_OutlineWidthMode").and_then(JsonValue::as_f64) {
+                    mat.outline_width_mode = match mode.round() as i32 {
+                        1 => 1,
+                        2 => 2,
+                        _ => 0,
+                    };
+                } else if kw
+                    .and_then(|k| k.get("MTOON_OUTLINE_WIDTH_WORLD"))
+                    .and_then(JsonValue::as_bool)
+                    == Some(true)
+                {
+                    mat.outline_width_mode = 1;
+                } else if kw
+                    .and_then(|k| k.get("MTOON_OUTLINE_WIDTH_SCREEN"))
+                    .and_then(JsonValue::as_bool)
+                    == Some(true)
+                {
+                    mat.outline_width_mode = 2;
+                }
+                if let Some(raw_w) = fp.get("_OutlineWidth").and_then(JsonValue::as_f32) {
+                    // VRM 0.x stores outline width in centimeters (Unity multiplies by 0.01).
+                    mat.outline_width = (raw_w * 0.01).clamp(0.0, 0.05);
+                }
+                if let Some(cm) = fp.get("_OutlineColorMode").and_then(JsonValue::as_f64) {
+                    mat.outline_color_mode = if cm.round() as i32 == 1 { 1 } else { 0 };
+                } else {
+                    mat.outline_color_mode = 0;
+                }
+                if let Some(m) = fp.get("_OutlineLightingMix").and_then(JsonValue::as_f32) {
+                    mat.outline_lighting_mix = m.clamp(0.0, 1.0);
+                }
+            }
+        }
+
+        if mat.shade_texture.is_none() {
+            mat.shade_texture = mat.base_color_texture;
         }
         out.push(mat);
     }
@@ -785,6 +1213,10 @@ fn parse_mesh_primitives(
             .get("TEXCOORD_0")
             .and_then(JsonValue::as_usize)
             .and_then(|acc| gltf.read_vec2_accessor(acc));
+        let tangents = attrs
+            .get("TANGENT")
+            .and_then(JsonValue::as_usize)
+            .and_then(|acc| gltf.read_vec4_accessor(acc));
         let joints = attrs
             .get("JOINTS_0")
             .and_then(JsonValue::as_usize)
@@ -811,12 +1243,17 @@ fn parse_mesh_primitives(
                 .as_ref()
                 .and_then(|js| js.get(i).copied())
                 .unwrap_or([0, 0, 0, 0]);
+            let n = normals
+                .as_ref()
+                .and_then(|ns| ns.get(i).copied())
+                .unwrap_or([0.0, 1.0, 0.0]);
+            let t = tangents
+                .as_ref()
+                .and_then(|ts| ts.get(i).copied())
+                .unwrap_or([1.0, 0.0, 0.0, 1.0]);
             vertices.push(GpuVertex {
                 pos: positions[i],
-                normal: normals
-                    .as_ref()
-                    .and_then(|ns| ns.get(i).copied())
-                    .unwrap_or([0.0, 1.0, 0.0]),
+                normal: n,
                 uv: uvs
                     .as_ref()
                     .and_then(|ts| ts.get(i).copied())
@@ -828,6 +1265,8 @@ fn parse_mesh_primitives(
                     j[3].min((MAX_JOINTS - 1) as u32),
                 ],
                 weights: w,
+                tangent: t,
+                smooth_normal_face: [n[0], n[1], n[2], 0.0],
             });
         }
 
@@ -838,6 +1277,9 @@ fn parse_mesh_primitives(
         };
         if indices.len() < 3 {
             continue;
+        }
+        if tangents.is_none() {
+            compute_mesh_tangents(&mut vertices, &indices);
         }
         let mat_idx = prim
             .get("material")
@@ -852,6 +1294,119 @@ fn parse_mesh_primitives(
             skin_index,
             owner_node: Some(owner_node),
         });
+    }
+    out
+}
+
+fn parse_vrm0_expressions(vrm0: &JsonValue) -> Vec<VrmExpression> {
+    let Some(groups) = vrm0
+        .get("blendShapeMaster")
+        .and_then(|m| m.get("blendShapeGroups"))
+        .and_then(JsonValue::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(groups.len());
+    for (idx, group) in groups.iter().enumerate() {
+        let name = group
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("expr_{idx}"));
+        let preset = group
+            .get("presetName")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty() && *s != "unknown")
+            .map(ToOwned::to_owned);
+        let is_binary = group
+            .get("isBinary")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let mut binds = Vec::new();
+        if let Some(raw_binds) = group.get("binds").and_then(JsonValue::as_array) {
+            for bind in raw_binds {
+                let (Some(mesh_index), Some(morph_target_index)) = (
+                    bind.get("mesh").and_then(JsonValue::as_usize),
+                    bind.get("index").and_then(JsonValue::as_usize),
+                ) else {
+                    continue;
+                };
+                let weight = (bind.get("weight").and_then(JsonValue::as_f32).unwrap_or(100.0)
+                    / 100.0)
+                    .clamp(0.0, 1.0);
+                binds.push(MorphTargetBind {
+                    mesh_index,
+                    morph_target_index,
+                    weight,
+                });
+            }
+        }
+        out.push(VrmExpression {
+            name,
+            preset,
+            binds,
+            is_binary,
+        });
+    }
+    out
+}
+
+fn parse_vrm1_expressions(vrmc: &JsonValue, root: &JsonValue) -> Vec<VrmExpression> {
+    let Some(exprs) = vrmc.get("expressions") else {
+        return Vec::new();
+    };
+    let json_nodes = root.get("nodes").and_then(JsonValue::as_array);
+    let parse_one = |name: String, preset: Option<String>, obj: &JsonValue| -> VrmExpression {
+        let is_binary = obj
+            .get("isBinary")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let mut binds = Vec::new();
+        if let Some(raw_binds) = obj.get("morphTargetBinds").and_then(JsonValue::as_array) {
+            for bind in raw_binds {
+                let (Some(node_idx), Some(morph_target_index)) = (
+                    bind.get("node").and_then(JsonValue::as_usize),
+                    bind.get("index").and_then(JsonValue::as_usize),
+                ) else {
+                    continue;
+                };
+                let Some(mesh_index) = json_nodes
+                    .and_then(|arr| arr.get(node_idx))
+                    .and_then(|n| n.get("mesh"))
+                    .and_then(JsonValue::as_usize)
+                else {
+                    continue;
+                };
+                let weight = bind
+                    .get("weight")
+                    .and_then(JsonValue::as_f32)
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0);
+                binds.push(MorphTargetBind {
+                    mesh_index,
+                    morph_target_index,
+                    weight,
+                });
+            }
+        }
+        VrmExpression {
+            name,
+            preset,
+            binds,
+            is_binary,
+        }
+    };
+
+    let mut out = Vec::new();
+    if let Some(preset_map) = exprs.get("preset").and_then(JsonValue::as_object) {
+        for (key, obj) in preset_map {
+            out.push(parse_one(key.clone(), Some(key.clone()), obj));
+        }
+    }
+    if let Some(custom_map) = exprs.get("custom").and_then(JsonValue::as_object) {
+        for (key, obj) in custom_map {
+            out.push(parse_one(key.clone(), None, obj));
+        }
     }
     out
 }
@@ -1086,9 +1641,9 @@ fn parse_vrm0_spring_bones(
     }
 }
 
-struct GltfReader<'a> {
-    root: &'a JsonValue,
-    bin: &'a [u8],
+pub(crate) struct GltfReader<'a> {
+    pub(crate) root: &'a JsonValue,
+    pub(crate) bin: &'a [u8],
 }
 
 struct AccessorInfo<'a> {
@@ -1160,6 +1715,21 @@ impl<'a> GltfReader<'a> {
         })
     }
 
+    pub(crate) fn read_scalar_f32_accessor(&self, acc_idx: usize) -> Option<Vec<f32>> {
+        let info = self.accessor_info(acc_idx)?;
+        let mut out = Vec::with_capacity(info.count);
+        for i in 0..info.count {
+            let base = i * info.stride;
+            out.push(read_component_f32(
+                info.data,
+                base,
+                info.component_type,
+                info.normalized,
+            )?);
+        }
+        Some(out)
+    }
+
     fn read_vec2_accessor(&self, acc_idx: usize) -> Option<Vec<[f32; 2]>> {
         let info = self.accessor_info(acc_idx)?;
         let mut out = Vec::with_capacity(info.count);
@@ -1173,18 +1743,77 @@ impl<'a> GltfReader<'a> {
         Some(out)
     }
 
-    fn read_vec3_accessor(&self, acc_idx: usize) -> Option<Vec<[f32; 3]>> {
+    pub(crate) fn read_vec3_accessor(&self, acc_idx: usize) -> Option<Vec<[f32; 3]>> {
         let info = self.accessor_info(acc_idx)?;
-        if info.component_type != 5126 {
-            return None;
-        }
         let mut out = Vec::with_capacity(info.count);
-        for i in 0..info.count {
-            let base = i * info.stride;
-            let x = read_f32(info.data, base)?;
-            let y = read_f32(info.data, base + 4)?;
-            let z = read_f32(info.data, base + 8)?;
-            out.push([x, y, z]);
+        if info.component_type == 5126 {
+            for i in 0..info.count {
+                let base = i * info.stride;
+                let x = read_f32(info.data, base)?;
+                let y = read_f32(info.data, base + 4)?;
+                let z = read_f32(info.data, base + 8)?;
+                out.push([x, y, z]);
+            }
+        } else {
+            let step = component_size(info.component_type);
+            for i in 0..info.count {
+                let base = i * info.stride;
+                let x = read_component_f32(info.data, base, info.component_type, info.normalized)?;
+                let y = read_component_f32(
+                    info.data,
+                    base + step,
+                    info.component_type,
+                    info.normalized,
+                )?;
+                let z = read_component_f32(
+                    info.data,
+                    base + step * 2,
+                    info.component_type,
+                    info.normalized,
+                )?;
+                out.push([x, y, z]);
+            }
+        }
+        Some(out)
+    }
+
+    pub(crate) fn read_vec4_accessor(&self, acc_idx: usize) -> Option<Vec<[f32; 4]>> {
+        let info = self.accessor_info(acc_idx)?;
+        let mut out = Vec::with_capacity(info.count);
+        if info.component_type == 5126 {
+            for i in 0..info.count {
+                let base = i * info.stride;
+                let x = read_f32(info.data, base)?;
+                let y = read_f32(info.data, base + 4)?;
+                let z = read_f32(info.data, base + 8)?;
+                let w = read_f32(info.data, base + 12)?;
+                out.push([x, y, z, w]);
+            }
+        } else {
+            let step = component_size(info.component_type);
+            for i in 0..info.count {
+                let base = i * info.stride;
+                let x = read_component_f32(info.data, base, info.component_type, info.normalized)?;
+                let y = read_component_f32(
+                    info.data,
+                    base + step,
+                    info.component_type,
+                    info.normalized,
+                )?;
+                let z = read_component_f32(
+                    info.data,
+                    base + step * 2,
+                    info.component_type,
+                    info.normalized,
+                )?;
+                let w = read_component_f32(
+                    info.data,
+                    base + step * 3,
+                    info.component_type,
+                    info.normalized,
+                )?;
+                out.push([x, y, z, w]);
+            }
         }
         Some(out)
     }
@@ -1284,9 +1913,18 @@ fn read_component_u32(data: &[u8], off: usize, component_type: u64) -> Option<u3
 fn read_component_f32(data: &[u8], off: usize, component_type: u64, normalized: bool) -> Option<f32> {
     match component_type {
         5126 => read_f32(data, off),
+        5120 => {
+            let v = *data.get(off)? as i8 as f32;
+            Some(if normalized { (v / 127.0).max(-1.0) } else { v })
+        }
         5121 => {
             let v = f32::from(*data.get(off)?);
             Some(if normalized { v / 255.0 } else { v })
+        }
+        5122 => {
+            let b = data.get(off..off + 2)?;
+            let v = i16::from_le_bytes([b[0], b[1]]) as f32;
+            Some(if normalized { (v / 32767.0).max(-1.0) } else { v })
         }
         5123 => {
             let b = data.get(off..off + 2)?;
@@ -1416,13 +2054,21 @@ pub fn build_procedural_test_avatar() -> VrmModel {
         inverse_bind_matrices: ibm,
     }];
 
-    // Build simple colored materials (textures 0..5)
+    // Build simple colored materials (textures 0..5) with subtle outlines
+    let outline_defaults = VrmMaterial {
+        outline_width_mode: 1,
+        outline_width: 0.0022,
+        outline_color_mode: 1,
+        outline_color: [0.22, 0.16, 0.24, 1.0],
+        outline_lighting_mix: 1.0,
+        ..Default::default()
+    };
     let materials = vec![
-        VrmMaterial { base_color_factor: [1.0, 0.87, 0.78, 1.0], ..Default::default() }, // 0 skin
-        VrmMaterial { base_color_factor: [0.95, 0.96, 1.0, 1.0], ..Default::default() }, // 1 blouse
-        VrmMaterial { base_color_factor: [0.22, 0.36, 0.68, 1.0], ..Default::default() }, // 2 skirt / ribbon
-        VrmMaterial { base_color_factor: [0.28, 0.20, 0.42, 1.0], ..Default::default() }, // 3 hair
-        VrmMaterial { base_color_factor: [0.16, 0.16, 0.20, 1.0], ..Default::default() }, // 4 boots
+        VrmMaterial { name: "skin".to_owned(), base_color_factor: [1.0, 0.87, 0.78, 1.0], ..outline_defaults.clone() }, // 0 skin
+        VrmMaterial { name: "blouse_cloth".to_owned(), base_color_factor: [0.95, 0.96, 1.0, 1.0], ..outline_defaults.clone() }, // 1 blouse
+        VrmMaterial { name: "skirt_cloth".to_owned(), base_color_factor: [0.22, 0.36, 0.68, 1.0], ..outline_defaults.clone() }, // 2 skirt / ribbon
+        VrmMaterial { name: "hair".to_owned(), base_color_factor: [0.28, 0.20, 0.42, 1.0], ..outline_defaults.clone() }, // 3 hair
+        VrmMaterial { name: "boots_shoe".to_owned(), base_color_factor: [0.16, 0.16, 0.20, 1.0], ..outline_defaults }, // 4 boots
     ];
 
     let mut meshes = Vec::new();
@@ -1544,7 +2190,26 @@ pub fn build_procedural_test_avatar() -> VrmModel {
         });
     }
 
-    VrmModel {
+    let mut humanoid_map = std::collections::BTreeMap::new();
+    for (k, v) in [
+        ("hips", hips),
+        ("spine", spine),
+        ("chest", chest),
+        ("neck", neck),
+        ("head", head),
+        ("leftUpperArm", l_uarm),
+        ("leftLowerArm", l_larm),
+        ("rightUpperArm", r_uarm),
+        ("rightLowerArm", r_larm),
+        ("leftUpperLeg", l_uleg),
+        ("leftLowerLeg", l_lleg),
+        ("rightUpperLeg", r_uleg),
+        ("rightLowerLeg", r_lleg),
+    ] {
+        humanoid_map.insert(k.to_owned(), v);
+    }
+
+    let mut model = VrmModel {
         name: "procedural_test_avatar".to_owned(),
         version: VrmVersion::Vrm1,
         nodes,
@@ -1554,10 +2219,315 @@ pub fn build_procedural_test_avatar() -> VrmModel {
         materials,
         textures: vec![VrmTexture::white_1x1()],
         humanoid,
+        humanoid_map,
+        animations: Vec::new(),
+        anim_overrides: None,
         spring_colliders,
         spring_chains,
+        expressions: Vec::new(),
         height_meters: 1.72,
         min_y: 0.0,
+    };
+    preprocess_mesh_normals(&mut model);
+    model
+}
+
+fn orthogonal_fallback_tangent(n: Vec3) -> Vec3 {
+    let ref_axis = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+    let t = ref_axis.cross(n).normalize_or_zero();
+    if t.length_sq() > 1e-6 { t } else { Vec3::X }
+}
+
+fn compute_mesh_tangents(vertices: &mut [GpuVertex], indices: &[u32]) {
+    let vcount = vertices.len();
+    let mut tan1 = vec![Vec3::ZERO; vcount];
+    let mut tan2 = vec![Vec3::ZERO; vcount];
+
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= vcount || i1 >= vcount || i2 >= vcount {
+            continue;
+        }
+        let p0 = Vec3::from_array(vertices[i0].pos);
+        let p1 = Vec3::from_array(vertices[i1].pos);
+        let p2 = Vec3::from_array(vertices[i2].pos);
+        let uv0 = vertices[i0].uv;
+        let uv1 = vertices[i1].uv;
+        let uv2 = vertices[i2].uv;
+
+        let dp1 = p1 - p0;
+        let dp2 = p2 - p0;
+        let du1 = uv1[0] - uv0[0];
+        let dv1 = uv1[1] - uv0[1];
+        let du2 = uv2[0] - uv0[0];
+        let dv2 = uv2[1] - uv0[1];
+        let det = du1 * dv2 - du2 * dv1;
+        if det.abs() <= 1e-10 {
+            continue;
+        }
+        let inv_det = (1.0 / det).clamp(-1e4, 1e4);
+        let t = (dp1 * dv2 - dp2 * dv1) * inv_det;
+        let b = (dp2 * du1 - dp1 * du2) * inv_det;
+        if !t.is_finite() || !b.is_finite() {
+            continue;
+        }
+        tan1[i0] += t;
+        tan1[i1] += t;
+        tan1[i2] += t;
+        tan2[i0] += b;
+        tan2[i1] += b;
+        tan2[i2] += b;
+    }
+
+    for i in 0..vcount {
+        let n = Vec3::from_array(vertices[i].normal).normalize_or_zero();
+        let n = if n.length_sq() > 1e-6 { n } else { Vec3::Y };
+        let t_raw = tan1[i];
+        let mut t_ortho = (t_raw - n * n.dot(t_raw)).normalize_or_zero();
+        if t_ortho.length_sq() < 1e-6 {
+            t_ortho = orthogonal_fallback_tangent(n);
+        }
+        // In glTF/OpenGL normal maps (+G = up in image = -V), B = cross(N, T) * w must align with -tan2.
+        let w = if n.cross(t_ortho).dot(tan2[i]) > 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        vertices[i].tangent = [t_ortho.x, t_ortho.y, t_ortho.z, w];
+    }
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0;
+    if denom.abs() < 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Post-`unify_skins` geometry preprocessing:
+/// - Pass A: position-welded smooth geometric normals stored in `smooth_normal_face[0..3]`
+///   for seamless inverted-hull outline extrusion across UV seams.
+/// - Pass B: ellipsoidal soft face normals blended into `v.normal` + `face_factor` stored
+///   in `smooth_normal_face[3]` to suppress harsh anime nose/cheek shadows.
+fn preprocess_mesh_normals(model: &mut VrmModel) {
+    // Pass A: welded smooth geometric normals per mesh (before any face normal blending)
+    for mesh in &mut model.meshes {
+        let mut buckets: std::collections::HashMap<(i32, i32, i32), Vec3> =
+            std::collections::HashMap::with_capacity(mesh.vertices.len());
+        for v in &mesh.vertices {
+            let key = (
+                (v.pos[0] * 10000.0).round() as i32,
+                (v.pos[1] * 10000.0).round() as i32,
+                (v.pos[2] * 10000.0).round() as i32,
+            );
+            let n = Vec3::from_array(v.normal).normalize_or_zero();
+            *buckets.entry(key).or_insert(Vec3::ZERO) += n;
+        }
+        for v in &mut mesh.vertices {
+            let key = (
+                (v.pos[0] * 10000.0).round() as i32,
+                (v.pos[1] * 10000.0).round() as i32,
+                (v.pos[2] * 10000.0).round() as i32,
+            );
+            let sn = buckets
+                .get(&key)
+                .copied()
+                .unwrap_or(Vec3::ZERO)
+                .normalize_or_zero();
+            let out_n = if sn.length_sq() > 1e-6 {
+                sn
+            } else {
+                Vec3::from_array(v.normal).normalize_or_zero()
+            };
+            let out_n = if out_n.length_sq() > 1e-6 {
+                out_n
+            } else {
+                Vec3::Y
+            };
+            v.smooth_normal_face = [out_n.x, out_n.y, out_n.z, 0.0];
+        }
+    }
+
+    // Pass B: face soft normal anti-dark-shadow processing
+    let Some(head_node) = model.humanoid.head else {
+        return;
+    };
+    let n_nodes = model.nodes.len();
+    let mut world = vec![Mat4::IDENTITY; n_nodes];
+    for &idx in &model.topo_order {
+        let local = model.nodes[idx].rest_local_matrix();
+        world[idx] = match model.nodes[idx].parent {
+            Some(p) => world[p].mul(local),
+            None => local,
+        };
+    }
+
+    // Collect spring bone nodes so hair/accessory chains attached to head are never flagged.
+    let mut spring_nodes = std::collections::HashSet::new();
+    for chain in &model.spring_chains {
+        for j in &chain.joints {
+            spring_nodes.insert(j.node);
+        }
+    }
+
+    let mut head_nodes = std::collections::HashSet::new();
+    head_nodes.insert(head_node);
+    for &child in &model.nodes[head_node].children {
+        if child < n_nodes && !spring_nodes.contains(&child) {
+            head_nodes.insert(child);
+        }
+    }
+
+    let mut head_joint_slots = std::collections::HashSet::new();
+    if let Some(skin) = model.skins.first() {
+        for (slot, &node) in skin.joints.iter().enumerate() {
+            if head_nodes.contains(&node) {
+                head_joint_slots.insert(slot as u32);
+            }
+        }
+    }
+
+    let neck_y = model
+        .humanoid
+        .neck
+        .and_then(|n| world.get(n))
+        .map(|m| m.translation().y)
+        .unwrap_or_else(|| world[head_node].translation().y - 0.05);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MatFaceClass {
+        Excluded,
+        ExplicitFace,
+        SkinCandidate,
+    }
+
+    let mat_classes: Vec<MatFaceClass> = model
+        .materials
+        .iter()
+        .map(|m| {
+            let lower = m.name.to_ascii_lowercase();
+            let is_excluded = [
+                "hair", "glass", "cloth", "shoe", "top", "bottom", "onepiece", "skirt",
+                "accessory", "matcap", "metal", "belt", "hat", "ribbon", "cape", "coat", "boot",
+                "发", "髮", "髪", "衣", "服", "裙", "鞋", "帽", "尾", "饰", "飾", "镜", "鏡",
+                "袜", "襪", "裤", "褲",
+            ]
+            .iter()
+            .any(|k| lower.contains(k));
+            if is_excluded {
+                return MatFaceClass::Excluded;
+            }
+            let is_explicit_face = [
+                "face", "eye", "mouth", "brow", "lash", "cheek", "lip", "nose", "teeth", "tongue",
+                "脸", "臉", "顔", "眼", "目", "口", "嘴", "眉", "睫", "唇", "頬",
+            ]
+            .iter()
+            .any(|k| lower.contains(k));
+            if is_explicit_face {
+                return MatFaceClass::ExplicitFace;
+            }
+            let is_skin = ["skin", "body", "head", "肤", "膚", "肌", "身", "体", "體"]
+                .iter()
+                .any(|k| lower.contains(k));
+            if is_skin {
+                MatFaceClass::SkinCandidate
+            } else {
+                MatFaceClass::Excluded
+            }
+        })
+        .collect();
+
+    let head_weight_of = |v: &GpuVertex| -> f32 {
+        let mut sum = 0.0f32;
+        for k in 0..4 {
+            if head_joint_slots.contains(&v.joints[k]) {
+                sum += v.weights[k];
+            }
+        }
+        sum
+    };
+
+    let mut bb_min = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    let mut bb_max = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut face_vert_count = 0usize;
+
+    for mesh in &model.meshes {
+        let class = mat_classes
+            .get(mesh.material_index)
+            .copied()
+            .unwrap_or(MatFaceClass::Excluded);
+        if class == MatFaceClass::Excluded {
+            continue;
+        }
+        for v in &mesh.vertices {
+            let include = match class {
+                MatFaceClass::ExplicitFace => true,
+                MatFaceClass::SkinCandidate => {
+                    head_weight_of(v) >= 0.45 && v.pos[1] >= neck_y + 0.01
+                }
+                MatFaceClass::Excluded => false,
+            };
+            if include && v.pos[0].is_finite() && v.pos[1].is_finite() && v.pos[2].is_finite() {
+                bb_min.x = bb_min.x.min(v.pos[0]);
+                bb_min.y = bb_min.y.min(v.pos[1]);
+                bb_min.z = bb_min.z.min(v.pos[2]);
+                bb_max.x = bb_max.x.max(v.pos[0]);
+                bb_max.y = bb_max.y.max(v.pos[1]);
+                bb_max.z = bb_max.z.max(v.pos[2]);
+                face_vert_count += 1;
+            }
+        }
+    }
+
+    if face_vert_count < 16 {
+        return;
+    }
+    let face_center = (bb_min + bb_max) * 0.5;
+    if !face_center.is_finite() {
+        return;
+    }
+
+    for mesh in &mut model.meshes {
+        let class = mat_classes
+            .get(mesh.material_index)
+            .copied()
+            .unwrap_or(MatFaceClass::Excluded);
+        if class == MatFaceClass::Excluded {
+            continue;
+        }
+        for v in &mut mesh.vertices {
+            let face_factor = match class {
+                MatFaceClass::ExplicitFace => 1.0,
+                MatFaceClass::SkinCandidate => {
+                    head_weight_of(v).clamp(0.0, 1.0)
+                        * smoothstep(neck_y, neck_y + 0.06, v.pos[1])
+                }
+                MatFaceClass::Excluded => 0.0,
+            };
+            if face_factor <= 0.01 {
+                continue;
+            }
+            let d = Vec3::from_array(v.pos) - face_center;
+            let ellip = Vec3::new(d.x, d.y * 0.65, d.z).normalize_or_zero();
+            if ellip.length_sq() > 1e-4 {
+                let n0 = Vec3::from_array(v.normal).normalize_or_zero();
+                let blend = 0.72 * face_factor;
+                let blended = (n0 * (1.0 - blend) + ellip * blend).normalize_or_zero();
+                if blended.length_sq() > 1e-6 {
+                    v.normal = blended.to_array();
+                    // Re-orthogonalize tangent against updated face normal while preserving sign.
+                    let t_raw = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+                    let mut t_ortho = (t_raw - blended * blended.dot(t_raw)).normalize_or_zero();
+                    if t_ortho.length_sq() < 1e-6 {
+                        t_ortho = orthogonal_fallback_tangent(blended);
+                    }
+                    v.tangent = [t_ortho.x, t_ortho.y, t_ortho.z, v.tangent[3]];
+                }
+            }
+            v.smooth_normal_face[3] = face_factor;
+        }
     }
 }
 
@@ -1582,10 +2552,13 @@ fn make_box_geometry(center: Vec3, h: Vec3, joint: u32) -> (Vec<GpuVertex>, Vec<
                 uv: *uv,
                 joints: [joint, 0, 0, 0],
                 weights: [1.0, 0.0, 0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                smooth_normal_face: [n[0], n[1], n[2], 0.0],
             });
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
+    compute_mesh_tangents(&mut verts, &indices);
     (verts, indices)
 }
 
@@ -1650,5 +2623,338 @@ mod tests {
         assert!((mats1[0].shade_color_factor[1] - 0.65).abs() < 1e-5);
         assert!((mats1[0].shade_color_factor[2] - 0.60).abs() < 1e-5);
         assert_eq!(mats1[0].shade_color_factor[3], 1.0);
+    }
+
+    #[test]
+    fn parse_render_queue_vrm0_and_vrm1() {
+        let vrm0_json = JsonValue::parse(
+            r#"{
+                "materials": [
+                    { "alphaMode": "OPAQUE" },
+                    { "alphaMode": "MASK" },
+                    { "alphaMode": "BLEND" },
+                    { "alphaMode": "BLEND" },
+                    { "alphaMode": "BLEND" },
+                    { "alphaMode": "BLEND" },
+                    { "alphaMode": "MASK" }
+                ],
+                "extensions": {
+                    "VRM": {
+                        "materialProperties": [
+                            {},
+                            { "renderQueue": 2450 },
+                            { "renderQueue": 3000 },
+                            { "renderQueue": 3500 },
+                            { "renderQueue": 4500 },
+                            { "renderQueue": 5000 },
+                            {}
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mats0 = parse_materials(&vrm0_json);
+        assert_eq!(mats0[0].render_queue, 2000);
+        assert_eq!(mats0[1].render_queue, 2450);
+        assert_eq!(mats0[2].render_queue, 3000);
+        assert_eq!(mats0[3].render_queue, 3500);
+        assert_eq!(mats0[4].render_queue, 4500);
+        assert_eq!(mats0[5].render_queue, 5000);
+        assert_eq!(mats0[6].render_queue, 2450);
+
+        let vrm1_json = JsonValue::parse(
+            r#"{
+                "materials": [
+                    {
+                        "alphaMode": "BLEND",
+                        "extensions": {
+                            "VRMC_materials_mtoon": { "renderQueueOffsetNumber": 3 }
+                        }
+                    },
+                    {
+                        "alphaMode": "BLEND",
+                        "extensions": {
+                            "VRMC_materials_mtoon": { "renderQueueOffsetNumber": -2 }
+                        }
+                    },
+                    {
+                        "alphaMode": "OPAQUE",
+                        "extensions": {
+                            "VRMC_materials_mtoon": { "renderQueueOffsetNumber": 1 }
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mats1 = parse_materials(&vrm1_json);
+        assert_eq!(mats1[0].render_queue, 3003);
+        assert_eq!(mats1[1].render_queue, 2998);
+        assert_eq!(mats1[2].render_queue, 2001);
+    }
+
+    #[test]
+    fn parse_expressions_vrm0_and_blink_detection() {
+        let vrm0 = JsonValue::parse(
+            r#"{
+                "blendShapeMaster": {
+                    "blendShapeGroups": [
+                        {
+                            "name": "Neutral",
+                            "presetName": "neutral",
+                            "isBinary": false,
+                            "binds": [{ "mesh": 0, "index": 0, "weight": 100 }]
+                        },
+                        {
+                            "name": "Blink",
+                            "presetName": "blink",
+                            "isBinary": false,
+                            "binds": [{ "mesh": 0, "index": 13, "weight": 75 }]
+                        },
+                        {
+                            "name": "Surprised",
+                            "presetName": "unknown",
+                            "isBinary": true,
+                            "binds": [{ "mesh": 0, "index": 20, "weight": 100 }]
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        let exprs = parse_vrm0_expressions(&vrm0);
+        assert_eq!(exprs.len(), 3);
+        assert_eq!(exprs[1].preset.as_deref(), Some("blink"));
+        assert!((exprs[1].binds[0].weight - 0.75).abs() < 1e-5);
+        assert_eq!(exprs[2].preset, None);
+        assert!(exprs[2].is_binary);
+
+        let mut model = build_procedural_test_avatar();
+        assert!(!model.has_blink());
+        model.expressions = exprs;
+        assert!(model.has_blink());
+
+        // Empty-bind blink must not count
+        model.expressions = vec![VrmExpression {
+            name: "Blink".to_owned(),
+            preset: Some("blink".to_owned()),
+            binds: Vec::new(),
+            is_binary: false,
+        }];
+        assert!(!model.has_blink());
+
+        // Separate left + right blink counts as having blink
+        model.expressions = vec![
+            VrmExpression {
+                name: "Blink_L".to_owned(),
+                preset: Some("blink_l".to_owned()),
+                binds: vec![MorphTargetBind {
+                    mesh_index: 0,
+                    morph_target_index: 15,
+                    weight: 1.0,
+                }],
+                is_binary: false,
+            },
+            VrmExpression {
+                name: "Blink_R".to_owned(),
+                preset: Some("blink_r".to_owned()),
+                binds: vec![MorphTargetBind {
+                    mesh_index: 0,
+                    morph_target_index: 16,
+                    weight: 1.0,
+                }],
+                is_binary: false,
+            },
+        ];
+        assert!(model.has_blink());
+    }
+
+    #[test]
+    fn parse_expressions_vrm1_resolves_node_to_mesh() {
+        let root = JsonValue::parse(
+            r#"{
+                "nodes": [
+                    { "name": "Root" },
+                    { "name": "Face", "mesh": 2 }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let vrmc = JsonValue::parse(
+            r#"{
+                "expressions": {
+                    "preset": {
+                        "blinkLeft": {
+                            "isBinary": false,
+                            "morphTargetBinds": [{ "node": 1, "index": 4, "weight": 0.9 }]
+                        },
+                        "blinkRight": {
+                            "isBinary": false,
+                            "morphTargetBinds": [{ "node": 1, "index": 5, "weight": 1.0 }]
+                        }
+                    },
+                    "custom": {
+                        "wink": {
+                            "isBinary": true,
+                            "morphTargetBinds": [{ "node": 1, "index": 6, "weight": 1.0 }]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let exprs = parse_vrm1_expressions(&vrmc, &root);
+        assert_eq!(exprs.len(), 3);
+        let bl = exprs.iter().find(|e| e.name == "blinkLeft").unwrap();
+        assert_eq!(bl.preset.as_deref(), Some("blinkLeft"));
+        assert_eq!(bl.binds.len(), 1);
+        assert_eq!(bl.binds[0].mesh_index, 2);
+        assert_eq!(bl.binds[0].morph_target_index, 4);
+        assert!((bl.binds[0].weight - 0.9).abs() < 1e-5);
+        let custom = exprs.iter().find(|e| e.name == "wink").unwrap();
+        assert_eq!(custom.preset, None);
+        assert!(custom.is_binary);
+
+        let mut model = build_procedural_test_avatar();
+        model.expressions = exprs;
+        assert!(model.has_blink());
+    }
+
+    #[test]
+    fn gpu_vertex_is_96_bytes_and_tangents_valid() {
+        assert_eq!(std::mem::size_of::<GpuVertex>(), 96);
+        let (verts, idxs) = make_box_geometry(Vec3::ZERO, Vec3::new(0.5, 0.5, 0.5), 0);
+        assert_eq!(verts.len(), 24);
+        assert_eq!(idxs.len(), 36);
+        for v in &verts {
+            let t = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+            let n = Vec3::from_array(v.normal);
+            assert!((t.length() - 1.0).abs() < 1e-3);
+            assert!(t.dot(n).abs() < 1e-3);
+            assert!(v.tangent[3].abs() == 1.0);
+        }
+    }
+
+    #[test]
+    fn parse_full_mtoon_channels_vrm0_and_vrm1() {
+        let vrm0_json = JsonValue::parse(
+            r#"{
+                "materials": [
+                    {
+                        "name": "FaceMat",
+                        "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } }
+                    }
+                ],
+                "extensions": {
+                    "VRM": {
+                        "materialProperties": [
+                            {
+                                "textureProperties": {
+                                    "_ShadeTexture": 1,
+                                    "_BumpMap": 2,
+                                    "_SphereAdd": 3,
+                                    "_EmissionMap": 4,
+                                    "_RimTexture": 5,
+                                    "_OutlineWidthTexture": 6
+                                },
+                                "vectorProperties": {
+                                    "_ShadeColor": [0.96, 0.81, 0.86, 1.0],
+                                    "_EmissionColor": [0.5, 0.25, 0.1, 1.0],
+                                    "_RimColor": [1.0, 0.5, 0.5, 1.0],
+                                    "_OutlineColor": [0.27, 0.09, 0.12, 1.0]
+                                },
+                                "floatProperties": {
+                                    "_BumpScale": 0.75,
+                                    "_ShadeShift": -0.8,
+                                    "_ShadeToony": 0.9,
+                                    "_RimFresnelPower": 12.0,
+                                    "_RimLift": 0.15,
+                                    "_RimLightingMix": 0.4,
+                                    "_OutlineWidthMode": 1,
+                                    "_OutlineWidth": 0.08,
+                                    "_OutlineColorMode": 0,
+                                    "_OutlineLightingMix": 0.8
+                                },
+                                "keywordMap": {
+                                    "_NORMALMAP": true
+                                }
+                            }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mats0 = parse_materials(&vrm0_json);
+        let m0 = &mats0[0];
+        assert_eq!(m0.name, "FaceMat");
+        assert_eq!(m0.shade_texture, Some(1));
+        assert_eq!(m0.normal_texture, Some(2));
+        assert!((m0.normal_scale - 0.75).abs() < 1e-5);
+        assert_eq!(m0.matcap_texture, Some(3));
+        assert_eq!(m0.emission_texture, Some(4));
+        assert!((m0.emission_factor[0] - 0.5).abs() < 1e-5);
+        assert_eq!(m0.rim_texture, Some(5));
+        assert!((m0.rim_fresnel_power - 12.0).abs() < 1e-5);
+        assert!((m0.rim_lift - 0.15).abs() < 1e-5);
+        assert!((m0.rim_lighting_mix - 0.4).abs() < 1e-5);
+        assert_eq!(m0.outline_width_mode, 1);
+        assert!((m0.outline_width - 0.0008).abs() < 1e-6);
+        assert_eq!(m0.outline_width_texture, Some(6));
+        assert_eq!(m0.outline_color_mode, 0);
+        assert!((m0.outline_lighting_mix - 0.8).abs() < 1e-5);
+        // VRM 0.x shift=-0.8, toony=0.9 -> min=-0.8, max=-0.62, mid=-0.71, half=0.09
+        assert!((m0.shading_shift - 0.71).abs() < 1e-4);
+        assert!((m0.shading_toony - 0.91).abs() < 1e-4);
+
+        let vrm1_json = JsonValue::parse(
+            r#"{
+                "materials": [
+                    {
+                        "name": "BodyVrm1",
+                        "normalTexture": { "index": 2, "scale": 1.2 },
+                        "emissiveTexture": { "index": 4 },
+                        "emissiveFactor": [0.2, 0.3, 0.4],
+                        "extensions": {
+                            "VRMC_materials_mtoon": {
+                                "shadeColorFactor": [0.7, 0.6, 0.65],
+                                "shadeMultiplyTexture": { "index": 1 },
+                                "shadingShiftFactor": -0.1,
+                                "shadingToonyFactor": 0.85,
+                                "matcapTexture": { "index": 3 },
+                                "matcapFactor": [0.8, 0.8, 0.9],
+                                "parametricRimColorFactor": [0.4, 0.5, 0.6],
+                                "rimMultiplyTexture": { "index": 5 },
+                                "parametricRimFresnelPowerFactor": 6.0,
+                                "parametricRimLiftFactor": 0.2,
+                                "rimLightingMixFactor": 0.7,
+                                "outlineWidthMode": "screenCoordinates",
+                                "outlineWidthFactor": 0.004,
+                                "outlineWidthMultiplyTexture": { "index": 6 },
+                                "outlineColorFactor": [0.1, 0.1, 0.15],
+                                "outlineLightingMixFactor": 0.5
+                            }
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mats1 = parse_materials(&vrm1_json);
+        let m1 = &mats1[0];
+        assert_eq!(m1.name, "BodyVrm1");
+        assert_eq!(m1.shade_texture, Some(1));
+        assert_eq!(m1.normal_texture, Some(2));
+        assert!((m1.normal_scale - 1.2).abs() < 1e-5);
+        assert_eq!(m1.matcap_texture, Some(3));
+        assert_eq!(m1.emission_texture, Some(4));
+        assert_eq!(m1.rim_texture, Some(5));
+        assert!((m1.shading_shift - (-0.1)).abs() < 1e-5);
+        assert!((m1.shading_toony - 0.85).abs() < 1e-5);
+        assert_eq!(m1.outline_width_mode, 2);
+        assert!((m1.outline_width - 0.004).abs() < 1e-5);
+        assert_eq!(m1.outline_width_texture, Some(6));
+        assert_eq!(m1.outline_color_mode, 1);
     }
 }

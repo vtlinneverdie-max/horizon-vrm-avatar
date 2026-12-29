@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use crate::anim::{PoseInput, evaluate_avatar};
+use crate::anim::{GroundTracker, PoseInput, evaluate_avatar};
+use crate::gltf_anim::{AnimController, VrmaLibrary};
 use crate::math::{Mat4, Quat, Vec3};
 use crate::spring_bone::{SpringBoneState, SpringConfig};
 use crate::vrm::{
@@ -15,6 +16,7 @@ use crate::vrm::{
 };
 
 pub const AVATAR_DIR_REL: &str = r"Horizon\vrm-avatars";
+pub const ANIM_DIR_REL: &str = r"Horizon\vrm-animations";
 
 #[derive(Clone, Debug)]
 pub struct DrawTextureData {
@@ -27,10 +29,31 @@ pub struct DrawTextureData {
 pub struct DrawMaterialData {
     pub base_color_factor: [f32; 4],
     pub shade_color_factor: [f32; 4],
-    pub texture_index: usize,
+    pub emission_factor: [f32; 4],
+    pub matcap_factor: [f32; 4],
+    pub rim_color: [f32; 4],
+    pub outline_color: [f32; 4],
+    pub base_texture: Option<usize>,
+    pub shade_texture: Option<usize>,
+    pub normal_texture: Option<usize>,
+    pub normal_scale: f32,
+    pub matcap_texture: Option<usize>,
+    pub emission_texture: Option<usize>,
+    pub rim_texture: Option<usize>,
+    pub rim_fresnel_power: f32,
+    pub rim_lift: f32,
+    pub rim_lighting_mix: f32,
+    pub shading_shift: f32,
+    pub shading_toony: f32,
+    pub outline_width_mode: u32,
+    pub outline_width: f32,
+    pub outline_width_texture: Option<usize>,
+    pub outline_color_mode: u32,
+    pub outline_lighting_mix: f32,
     pub alpha_mode: u32, // 0=Opaque, 1=Mask, 2=Blend
     pub alpha_cutoff: f32,
     pub double_sided: bool,
+    pub render_queue: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -48,6 +71,13 @@ pub struct ModelUpload {
     pub meshes: Vec<DrawMeshData>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VanillaPoseSnapshot {
+    pub right_arm_rot: [f32; 3],
+    pub left_arm_rot: [f32; 3],
+    pub body_y_rot: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct FramePlayerState {
     pub world_pos: [f64; 3],
@@ -56,8 +86,14 @@ pub struct FramePlayerState {
     pub head_pitch_deg: f32,
     pub walk_position: f32,
     pub walk_speed: f32,
+    pub age_ticks: f32,
     pub crouching: bool,
     pub gliding: bool,
+    pub swimming: bool,
+    pub in_water: bool,
+    pub riding: bool,
+    pub hurt_time: i32,
+    pub death_time: i32,
     pub on_ground: bool,
     pub packed_light: u32,
 }
@@ -69,11 +105,14 @@ pub struct PreparedDraw {
     pub world_pos: [f64; 3],
     pub scale: f32,
     pub packed_light: u32,
+    pub hurt_flash: f32,
+    pub contact_shadow_strength: f32,
     pub joint_matrices: Vec<[f32; 16]>,
 }
 
 struct BridgeState {
     avatar_dir: PathBuf,
+    anim_dir: PathBuf,
     model: VrmModel,
     model_source: String,
     revision: u64,
@@ -82,11 +121,16 @@ struct BridgeState {
     scale_override: Option<f32>,
     head_scale: f32,
     spring_config: SpringConfig,
+    vrma_lib: VrmaLibrary,
+    anim_ctrl: AnimController,
     pending_player: Option<FramePlayerState>,
+    latest_vanilla_pose: Option<VanillaPoseSnapshot>,
+    ground_tracker: GroundTracker,
     springs: SpringBoneState,
     world_mats: Vec<Mat4>,
     local_rots: Vec<Quat>,
     local_trans: Vec<Vec3>,
+    local_scales: Vec<Vec3>,
     start_instant: Instant,
     last_frame_sec: f64,
 }
@@ -99,14 +143,28 @@ fn avatar_dir() -> PathBuf {
     }
 }
 
+fn anim_dir() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        PathBuf::from(appdata).join(ANIM_DIR_REL)
+    } else {
+        PathBuf::from("vrm-animations")
+    }
+}
+
 fn state() -> &'static Mutex<BridgeState> {
     static STATE: OnceLock<Mutex<BridgeState>> = OnceLock::new();
     STATE.get_or_init(|| {
         let dir = avatar_dir();
+        let a_dir = anim_dir();
         let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&a_dir);
         let (model, source) = load_initial_model(&dir);
+        let vrma_lib = VrmaLibrary::load_from_dir(&a_dir);
+        let mut anim_ctrl = AnimController::new();
+        anim_ctrl.rebuild(&model, &vrma_lib);
         Mutex::new(BridgeState {
             avatar_dir: dir,
+            anim_dir: a_dir,
             model,
             model_source: source,
             revision: 1,
@@ -115,11 +173,16 @@ fn state() -> &'static Mutex<BridgeState> {
             scale_override: None,
             head_scale: 1.0,
             spring_config: SpringConfig::default(),
+            vrma_lib,
+            anim_ctrl,
             pending_player: None,
+            latest_vanilla_pose: None,
+            ground_tracker: GroundTracker::default(),
             springs: SpringBoneState::default(),
             world_mats: Vec::new(),
             local_rots: Vec::new(),
             local_trans: Vec::new(),
+            local_scales: Vec::new(),
             start_instant: Instant::now(),
             last_frame_sec: 0.0,
         })
@@ -173,14 +236,35 @@ fn build_upload(model: &VrmModel, revision: u64) -> ModelUpload {
             },
         })
         .collect();
-    let tex_count = model.textures.len().max(1);
+    let tex_count = model.textures.len();
+    let clamp_tex = |opt: Option<usize>| opt.filter(|&i| i < tex_count);
     let materials = model
         .materials
         .iter()
         .map(|m| DrawMaterialData {
             base_color_factor: m.base_color_factor,
             shade_color_factor: m.shade_color_factor,
-            texture_index: m.base_color_texture.unwrap_or(0).min(tex_count - 1),
+            emission_factor: m.emission_factor,
+            matcap_factor: m.matcap_factor,
+            rim_color: m.rim_color,
+            outline_color: m.outline_color,
+            base_texture: clamp_tex(m.base_color_texture),
+            shade_texture: clamp_tex(m.shade_texture),
+            normal_texture: clamp_tex(m.normal_texture),
+            normal_scale: m.normal_scale,
+            matcap_texture: clamp_tex(m.matcap_texture),
+            emission_texture: clamp_tex(m.emission_texture),
+            rim_texture: clamp_tex(m.rim_texture),
+            rim_fresnel_power: m.rim_fresnel_power,
+            rim_lift: m.rim_lift,
+            rim_lighting_mix: m.rim_lighting_mix,
+            shading_shift: m.shading_shift,
+            shading_toony: m.shading_toony,
+            outline_width_mode: m.outline_width_mode,
+            outline_width: m.outline_width,
+            outline_width_texture: clamp_tex(m.outline_width_texture),
+            outline_color_mode: m.outline_color_mode,
+            outline_lighting_mix: m.outline_lighting_mix,
             alpha_mode: match m.alpha_mode {
                 AlphaMode::Opaque => 0,
                 AlphaMode::Mask => 1,
@@ -188,6 +272,7 @@ fn build_upload(model: &VrmModel, revision: u64) -> ModelUpload {
             },
             alpha_cutoff: m.alpha_cutoff,
             double_sided: m.double_sided,
+            render_queue: m.render_queue,
         })
         .collect();
     let mat_count = model.materials.len().max(1);
@@ -222,17 +307,43 @@ pub fn record_player_frame(player: FramePlayerState) {
     }
 }
 
+pub fn record_vanilla_pose(snapshot: VanillaPoseSnapshot) {
+    if let Ok(mut s) = state().lock() {
+        s.latest_vanilla_pose = Some(snapshot);
+    }
+}
+
 /// Called from `world_drawn` once per rendered world frame.
 pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw> {
     let mut s = state().lock().ok()?;
     let player = s.pending_player.take()?;
+    let vanilla_pose = s.latest_vanilla_pose.take();
     if !s.enabled {
         return None;
     }
 
     let now_sec = s.start_instant.elapsed().as_secs_f64();
-    let dt_sec = (now_sec - s.last_frame_sec).clamp(0.001, 0.05) as f32;
+    let raw_dt = now_sec - s.last_frame_sec;
+    if raw_dt > 0.25 {
+        s.ground_tracker.reset();
+    }
+    let dt_sec = raw_dt.clamp(0.001, 0.05) as f32;
     s.last_frame_sec = now_sec;
+    let on_ground = if player.riding || player.swimming {
+        s.ground_tracker.reset();
+        !player.swimming
+    } else {
+        s.ground_tracker
+            .update(player.world_pos[1], dt_sec, player.on_ground)
+    };
+
+    let hurt_flash = if player.hurt_time > 0 {
+        0.24 + ((player.hurt_time as f32 / 10.0).clamp(0.0, 1.0)) * 0.24
+    } else if player.death_time > 0 {
+        0.45
+    } else {
+        0.0
+    };
 
     let pose = PoseInput {
         world_pos: player.world_pos,
@@ -241,9 +352,16 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
         head_pitch_deg: player.head_pitch_deg,
         walk_position: player.walk_position,
         walk_speed: player.walk_speed,
+        age_ticks: player.age_ticks,
         crouching: player.crouching,
         gliding: player.gliding,
-        on_ground: player.on_ground,
+        swimming: player.swimming,
+        in_water: player.in_water,
+        riding: player.riding,
+        on_ground,
+        vanilla_right_arm: vanilla_pose.map(|v| v.right_arm_rot),
+        vanilla_left_arm: vanilla_pose.map(|v| v.left_arm_rot),
+        vanilla_body_y_rot: vanilla_pose.map_or(0.0, |v| v.body_y_rot),
         time_sec: now_sec,
         dt_sec,
         physics_enabled: s.physics_enabled,
@@ -257,14 +375,27 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
     // Split mutable borrows for evaluate_avatar
     let BridgeState {
         model,
+        anim_ctrl,
+        vrma_lib,
         springs,
         world_mats,
         local_rots,
         local_trans,
+        local_scales,
         revision,
         ..
     } = &mut *s;
-    let joint_matrices = evaluate_avatar(model, &pose, springs, world_mats, local_rots, local_trans);
+    let joint_matrices = evaluate_avatar(
+        model,
+        &pose,
+        anim_ctrl,
+        vrma_lib,
+        springs,
+        world_mats,
+        local_rots,
+        local_trans,
+        local_scales,
+    );
 
     let rev = *revision;
     let upload = if last_uploaded_revision != rev {
@@ -273,12 +404,24 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
         None
     };
 
+    let contact_shadow_strength = if player.swimming || player.gliding || player.riding {
+        0.0
+    } else if on_ground {
+        1.0
+    } else {
+        let h = (player.world_pos[1] - s.ground_tracker.ground_y()).max(0.0) as f32;
+        let t = (1.0 - h / 2.2).clamp(0.0, 1.0);
+        t * t
+    };
+
     Some(PreparedDraw {
         revision: rev,
         upload,
         world_pos: player.world_pos,
         scale,
         packed_light: player.packed_light,
+        hurt_flash,
+        contact_shadow_strength,
         joint_matrices,
     })
 }
@@ -290,6 +433,8 @@ pub fn toggle_enabled() -> bool {
     s.enabled = !s.enabled;
     if !s.enabled {
         s.pending_player = None;
+        s.latest_vanilla_pose = None;
+        s.ground_tracker.reset();
     }
     s.enabled
 }
@@ -342,7 +487,11 @@ pub fn set_spring_param(param: &str, value: f32) -> String {
             s.spring_config.gravity_scale = value;
             format!("已設定 SpringBone gravity 倍率為 {value:.2}")
         }
-        _ => "用法: /vrm spring stiffness|drag|gravity <0.0~3.0> 或 /vrm spring reset".to_owned(),
+        "wind" => {
+            s.spring_config.wind_scale = value;
+            format!("已設定 SpringBone wind 倍率為 {value:.2}")
+        }
+        _ => "用法: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> 或 /vrm spring reset".to_owned(),
     }
 }
 
@@ -352,7 +501,7 @@ pub fn reset_spring_config() -> String {
     };
     s.spring_config = SpringConfig::default();
     s.springs.reset();
-    "已重設 SpringBone 參數倍率 (stiffness/drag/gravity = 1.00)".to_owned()
+    "已重設 SpringBone 參數倍率 (stiffness/drag/gravity/wind = 1.00)".to_owned()
 }
 
 pub fn spring_status() -> String {
@@ -361,8 +510,8 @@ pub fn spring_status() -> String {
     };
     let cfg = s.spring_config;
     format!(
-        "SpringBone 倍率: stiffness={:.2} | drag={:.2} | gravity={:.2} (用法: /vrm spring stiffness|drag|gravity <0.0~3.0> | reset)",
-        cfg.stiffness_scale, cfg.drag_scale, cfg.gravity_scale
+        "SpringBone 倍率: stiffness={:.2} | drag={:.2} | gravity={:.2} | wind={:.2} (用法: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> | reset)",
+        cfg.stiffness_scale, cfg.drag_scale, cfg.gravity_scale, cfg.wind_scale
     )
 }
 
@@ -417,7 +566,11 @@ pub fn load_model(name: &str) -> Result<String, String> {
         s.model = build_procedural_test_avatar();
         s.model_source = "builtin:procedural".to_owned();
         s.revision = s.revision.wrapping_add(1);
+        s.latest_vanilla_pose = None;
+        s.ground_tracker.reset();
         s.springs.reset();
+        let BridgeState { model, vrma_lib, anim_ctrl, .. } = &mut *s;
+        anim_ctrl.rebuild(model, vrma_lib);
         return Ok("已切換回內建測試裙擺角色".to_owned());
     }
     // Prevent path traversal outside vrm-avatars/
@@ -427,16 +580,22 @@ pub fn load_model(name: &str) -> Result<String, String> {
     let path = s.avatar_dir.join(trimmed);
     let model = load_vrm_file(&path)?;
     let info = format!(
-        "已載入 {} ({:?}, {} 網格, {} SpringBone 鏈)",
+        "已載入 {} ({:?}, {} 網格, {} 內嵌動畫, {} SpringBone 鏈, {} 表情)",
         trimmed,
         model.version,
         model.meshes.len(),
-        model.spring_chains.len()
+        model.animations.len(),
+        model.spring_chains.len(),
+        model.expressions.len()
     );
     s.model = model;
     s.model_source = trimmed.to_owned();
     s.revision = s.revision.wrapping_add(1);
+    s.latest_vanilla_pose = None;
+    s.ground_tracker.reset();
     s.springs.reset();
+    let BridgeState { model, vrma_lib, anim_ctrl, .. } = &mut *s;
+    anim_ctrl.rebuild(model, vrma_lib);
     Ok(info)
 }
 
@@ -446,17 +605,82 @@ pub fn reload_model() -> Result<String, String> {
         .map_err(|_| "狀態鎖定失敗".to_owned())?
         .model_source
         .clone();
+    {
+        if let Ok(mut s) = state().lock() {
+            s.vrma_lib = VrmaLibrary::load_from_dir(&s.anim_dir);
+        }
+    }
     if current == "builtin:procedural" {
         let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
         let (model, source) = load_initial_model(&s.avatar_dir);
         s.model = model;
         s.model_source = source.clone();
         s.revision = s.revision.wrapping_add(1);
+        s.latest_vanilla_pose = None;
+        s.ground_tracker.reset();
         s.springs.reset();
+        let BridgeState { model, vrma_lib, anim_ctrl, .. } = &mut *s;
+        anim_ctrl.rebuild(model, vrma_lib);
         Ok(format!("已重新掃描並載入: {source}"))
     } else {
         load_model(&current)
     }
+}
+
+pub fn toggle_anim() -> bool {
+    let Ok(mut s) = state().lock() else {
+        return false;
+    };
+    let next = !s.anim_ctrl.is_enabled();
+    s.anim_ctrl.set_enabled(next);
+    next
+}
+
+pub fn reload_animations() -> String {
+    let Ok(mut s) = state().lock() else {
+        return "狀態鎖定失敗".to_owned();
+    };
+    let a_dir = s.anim_dir.clone();
+    s.vrma_lib = VrmaLibrary::load_from_dir(&a_dir);
+    let BridgeState { model, vrma_lib, anim_ctrl, .. } = &mut *s;
+    anim_ctrl.rebuild(model, vrma_lib);
+    format!(
+        "已重新載入動畫資料夾 ({} 個 .vrma, 目前模型內嵌 {} 個動畫)",
+        vrma_lib.clips.len(),
+        model.animations.len()
+    )
+}
+
+pub fn anim_info_lines() -> Vec<String> {
+    let Ok(s) = state().lock() else {
+        return vec!["狀態鎖定失敗".to_owned()];
+    };
+    let mut lines = s.anim_ctrl.binding_summary_lines(&s.model, &s.vrma_lib);
+    lines.push(format!("§7VRMA 資料夾: {}", s.anim_dir.display()));
+    if !s.model.animations.is_empty() {
+        let names: Vec<String> = s
+            .model
+            .animations
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("[{i}] {} ({:.2}s)", c.name, c.duration))
+            .collect();
+        lines.push(format!("§7內嵌軌道: {}", names.join(", ")));
+    }
+    if !s.vrma_lib.clips.is_empty() {
+        let names: Vec<String> = s
+            .vrma_lib
+            .clips
+            .iter()
+            .map(|c| format!("{} ({:.2}s)", c.file_name, c.clip.duration))
+            .collect();
+        lines.push(format!("§7VRMA 動作: {}", names.join(", ")));
+    }
+    if s.model.anim_overrides.is_some() {
+        lines.push("§7覆蓋設定: 已載入 .anim.json".to_owned());
+    }
+    lines.push("§7用法: /vrm anim [list|toggle|reload]".to_owned());
+    lines
 }
 
 pub fn info_lines() -> Vec<String> {
@@ -466,6 +690,12 @@ pub fn info_lines() -> Vec<String> {
     let scale = s
         .scale_override
         .unwrap_or_else(|| (1.8 / s.model.height_meters).clamp(0.3, 4.0));
+    let auto_cols = crate::spring_bone::auto_thigh_colliders(&s.model).len();
+    let auto_label = if auto_cols > 0 {
+        format!(" (+{auto_cols} 自動大腿)")
+    } else {
+        String::new()
+    };
     vec![
         format!("§b[VRM] 目前模型: §f{} ({:?})", s.model_source, s.model.version),
         format!(
@@ -476,18 +706,33 @@ pub fn info_lines() -> Vec<String> {
             s.head_scale
         ),
         format!(
-            "§b[VRM] SpringBone: §fstiffness={:.2} §7| §fdrag={:.2} §7| §fgravity={:.2}",
+            "§b[VRM] SpringBone: §fstiffness={:.2} §7| §fdrag={:.2} §7| §fgravity={:.2} §7| §fwind={:.2}",
             s.spring_config.stiffness_scale,
             s.spring_config.drag_scale,
-            s.spring_config.gravity_scale
+            s.spring_config.gravity_scale,
+            s.spring_config.wind_scale
         ),
         format!(
-            "§b[VRM] 幾何: §f{} 網格 / {} 節點 / {} SpringBone 鏈 / {} 碰撞體",
+            "§b[VRM] 幾何: §f{} 網格 / {} 節點 / {} SpringBone 鏈 / {} 碰撞體{}",
             s.model.meshes.len(),
             s.model.nodes.len(),
             s.model.spring_chains.len(),
-            s.model.spring_colliders.len()
+            s.model.spring_colliders.len(),
+            auto_label
         ),
-        "§7指令: /vrm list | load <檔名|builtin> | reload | toggle | physics | scale <數值|auto> | headscale <倍率|reset> | spring [stiffness|drag|gravity <倍率>|reset]".to_owned(),
+        format!(
+            "§b[VRM] 表情: §f{} 個 §7| §fBlink 眨眼={}",
+            s.model.expressions.len(),
+            if s.model.has_blink() { "有" } else { "無" }
+        ),
+        format!(
+            "§b[VRM] 動畫: §f{} §7| §f內嵌={} §7| §fVRMA={} §7| §f目前={} ({})",
+            if s.anim_ctrl.is_enabled() { "開" } else { "關" },
+            s.model.animations.len(),
+            s.vrma_lib.clips.len(),
+            s.anim_ctrl.current_state().as_key(),
+            s.anim_ctrl.current_source_label()
+        ),
+        "§7指令: /vrm list | load <檔名|builtin> | reload | toggle | physics | anim [list|toggle|reload] | scale <數值|auto> | headscale <倍率|reset> | spring [stiffness|drag|gravity|wind <倍率>|reset]".to_owned(),
     ]
 }

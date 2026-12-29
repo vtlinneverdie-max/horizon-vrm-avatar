@@ -5,6 +5,7 @@
 //! CPU Verlet SpringBone physics (skirt, hair, ribbons).
 
 pub mod anim;
+pub mod gltf_anim;
 pub mod json;
 pub mod math;
 pub mod render_bridge;
@@ -12,10 +13,10 @@ pub mod spring_bone;
 pub mod vrm;
 
 use mod_api::{
-    ClientHost, ClientSetupEvent, Command, CommandEvent, Flow, Hooks, RegisterClientCommandsEvent,
-    RenderPlayerPreEvent, Text,
+    ClientHost, ClientSetupEvent, Command, CommandEvent, Flow, Hooks, HumanoidPart,
+    RegisterClientCommandsEvent, RenderPlayerPreEvent, SetPlayerPoseEvent, Text,
 };
-use render_bridge::FramePlayerState;
+use render_bridge::{FramePlayerState, VanillaPoseSnapshot};
 
 #[derive(Default)]
 pub struct VrmAvatarMod;
@@ -37,6 +38,10 @@ impl Hooks for VrmAvatarMod {
         event.commands.push(Command::new("vrm toggle"));
         event.commands.push(Command::new("vrm physics"));
         event.commands.push(Command::new("vrm reload"));
+        event.commands.push(Command::new("vrm anim"));
+        event.commands.push(Command::new("vrm anim list"));
+        event.commands.push(Command::new("vrm anim toggle"));
+        event.commands.push(Command::new("vrm anim reload"));
         event.commands.push(Command::new("vrm scale <value:word>"));
         event.commands.push(Command::new("vrm headscale <value:word>"));
         event.commands.push(Command::new("vrm spring"));
@@ -99,6 +104,31 @@ impl Hooks for VrmAvatarMod {
                     let _ = host.chat_line(Text::literal(format!("§c[VRM] 重載失敗: {err}")));
                 }
             },
+            "anim" => match arg.to_ascii_lowercase().as_str() {
+                "" | "list" => {
+                    for line in render_bridge::anim_info_lines() {
+                        let _ = host.chat_line(Text::literal(line));
+                    }
+                }
+                "toggle" => {
+                    let on = render_bridge::toggle_anim();
+                    let msg = if on {
+                        "§a[VRM] 已開啟 glTF/VRMA 關鍵幀動畫 (無動畫時自動退回程序姿勢)"
+                    } else {
+                        "§e[VRM] 已關閉 glTF/VRMA 關鍵幀動畫 (強制使用程序姿勢)"
+                    };
+                    let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
+                }
+                "reload" => {
+                    let msg = render_bridge::reload_animations();
+                    let _ = host.chat_line(Text::literal(format!("§a[VRM] {msg}")));
+                }
+                _ => {
+                    let _ = host.chat_line(Text::literal(
+                        "§e[VRM] 用法: /vrm anim [list|toggle|reload]",
+                    ));
+                }
+            },
             "scale" => {
                 let msg = if arg.eq_ignore_ascii_case("auto") {
                     render_bridge::reset_scale()
@@ -131,7 +161,7 @@ impl Hooks for VrmAvatarMod {
                         "請輸入有效數字，例如 /vrm spring stiffness 0.8".to_owned()
                     }
                 } else {
-                    "用法: /vrm spring stiffness|drag|gravity <0.0~3.0> 或 /vrm spring reset"
+                    "用法: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> 或 /vrm spring reset"
                         .to_owned()
                 };
                 let _ = host.chat_line_tagged("vrm_status", Text::literal(format!("§b[VRM] {msg}")));
@@ -152,6 +182,22 @@ impl Hooks for VrmAvatarMod {
         }
 
         Flow::Cancel
+    }
+
+    fn set_player_pose(&self, _host: &dyn ClientHost, event: &mut SetPlayerPoseEvent<'_>) {
+        if !event.who.local || !render_bridge::is_enabled() {
+            return;
+        }
+        let right = event.pose.vanilla(HumanoidPart::RightArm);
+        let left = event.pose.vanilla(HumanoidPart::LeftArm);
+        let body = event.pose.vanilla(HumanoidPart::Body);
+        if let (Some(r), Some(l)) = (right, left) {
+            render_bridge::record_vanilla_pose(VanillaPoseSnapshot {
+                right_arm_rot: [r.x_rot, r.y_rot, r.z_rot],
+                left_arm_rot: [l.x_rot, l.y_rot, l.z_rot],
+                body_y_rot: body.map_or(0.0, |b| b.y_rot),
+            });
+        }
     }
 
     fn render_player_pre(
@@ -176,6 +222,10 @@ impl Hooks for VrmAvatarMod {
 
         let crouching = entity.is_crouching(host).unwrap_or(false);
         let gliding = host.local_is_fall_flying();
+        let pose_str = entity.pose(host);
+        let swimming = host.local_is_swimming() || pose_str == Some("swimming");
+        let in_water = entity.is_in_water(host).unwrap_or(false);
+        let riding = entity.is_passenger(host).unwrap_or(false) || entity.vehicle(host).is_some();
         let packed_light = event.draw.light();
 
         render_bridge::record_player_frame(FramePlayerState {
@@ -185,8 +235,14 @@ impl Hooks for VrmAvatarMod {
             head_pitch_deg: event.player.pitch,
             walk_position: event.player.walk_position,
             walk_speed: event.player.walk_speed,
+            age_ticks: event.player.age,
             crouching,
             gliding,
+            swimming,
+            in_water,
+            riding,
+            hurt_time: event.player.hurt_time,
+            death_time: event.player.death_time,
             on_ground: event.player.on_ground,
             packed_light,
         });

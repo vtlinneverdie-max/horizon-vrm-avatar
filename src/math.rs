@@ -93,6 +93,11 @@ impl Vec3 {
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
+
+    pub fn lerp(self, rhs: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        self + (rhs - self) * t
+    }
 }
 
 impl Add for Vec3 {
@@ -267,6 +272,44 @@ impl Quat {
             self.w * rhs.z + self.x * rhs.y - self.y * rhs.x + self.z * rhs.w,
             self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z,
         )
+    }
+
+    pub fn dot(self, rhs: Self) -> f32 {
+        self.x * rhs.x + self.y * rhs.y + self.z * rhs.z + self.w * rhs.w
+    }
+
+    pub fn slerp(self, mut rhs: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let mut dot = self.dot(rhs);
+        if dot < 0.0 {
+            rhs = Self::from_xyzw(-rhs.x, -rhs.y, -rhs.z, -rhs.w);
+            dot = -dot;
+        }
+        if dot > 0.9995 {
+            return Self::from_xyzw(
+                self.x + (rhs.x - self.x) * t,
+                self.y + (rhs.y - self.y) * t,
+                self.z + (rhs.z - self.z) * t,
+                self.w + (rhs.w - self.w) * t,
+            )
+            .normalize();
+        }
+        let theta_0 = dot.clamp(-1.0, 1.0).acos();
+        let sin_theta_0 = theta_0.sin();
+        if sin_theta_0.abs() < 1e-6 {
+            return self.normalize();
+        }
+        let theta = theta_0 * t;
+        let sin_theta = theta.sin();
+        let s0 = theta.cos() - dot * sin_theta / sin_theta_0;
+        let s1 = sin_theta / sin_theta_0;
+        Self::from_xyzw(
+            self.x * s0 + rhs.x * s1,
+            self.y * s0 + rhs.y * s1,
+            self.z * s0 + rhs.z * s1,
+            self.w * s0 + rhs.w * s1,
+        )
+        .normalize()
     }
 
     pub fn rotate_vec3(self, v: Vec3) -> Vec3 {
@@ -478,5 +521,32 @@ mod tests {
         let q = Quat::from_rotation_arc(a, b);
         let rotated = q.rotate_vec3(a);
         assert!((rotated - b).length() < 1e-4);
+    }
+
+    #[test]
+    fn vec3_lerp_clamps_and_interpolates() {
+        let a = Vec3::new(0.0, 2.0, -4.0);
+        let b = Vec3::new(10.0, 6.0, 4.0);
+        assert_eq!(a.lerp(b, -0.5), a);
+        assert_eq!(a.lerp(b, 1.5), b);
+        let mid = a.lerp(b, 0.25);
+        assert!((mid - Vec3::new(2.5, 3.0, -2.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn quat_slerp_shortest_arc() {
+        let q0 = Quat::from_axis_angle(Vec3::Y, 0.2);
+        let q1 = Quat::from_axis_angle(Vec3::Y, 1.0);
+        // Negated quaternion represents the same orientation in the opposite hemisphere.
+        let q1_neg = Quat::from_xyzw(-q1.x, -q1.y, -q1.z, -q1.w);
+        let mid_pos = q0.slerp(q1, 0.5);
+        let mid_neg = q0.slerp(q1_neg, 0.5);
+        let expected = Quat::from_axis_angle(Vec3::Y, 0.6);
+        assert!(mid_pos.dot(expected).abs() > 0.9999);
+        assert!(mid_neg.dot(expected).abs() > 0.9999);
+        // Very close quaternions use linear fallback cleanly.
+        let q_near = Quat::from_axis_angle(Vec3::Y, 0.2005);
+        let near_mid = q0.slerp(q_near, 0.5);
+        assert!((near_mid.length_sq() - 1.0).abs() < 1e-5);
     }
 }
