@@ -1,0 +1,27 @@
+id = "horizon_vrm_avatar"
+name = "Horizon VRM Avatar"
+version = "0.1.0"
+description = "Client-side VRM (.vrm / .glb) 3D character renderer with GPU skinning and SpringBone physics."
+authors = ["yeti"]
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.4.1"
+horizon = "a397caeaceaf33013856fcc42e439022effa5edb"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"
+
+[[native.mixin]]
+id = "render_needs"
+target = "horizon_mod_render::render::render_needs"
+kind = "HEAD"
+helper = "src/mixins/render_needs.rs"
+bindings = [{ name = "needs", ty = "&mut RenderNeeds", value = "needs" }]
+
+[[native.mixin]]
+id = "world_drawn"
+target = "horizon_mod_render::render::world_drawn"
+kind = "HEAD"
+helper = "src/mixins/world_drawn.rs"
+bindings = [{ name = "world", ty = "&mut WorldDrawn<'_>", value = "world" }]

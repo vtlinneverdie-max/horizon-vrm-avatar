@@ -1,0 +1,8 @@
+/target/
+/.horizon/
+*.vrm
+*.glb
+*.hmod
+*.log
+.DS_Store
+Thumbs.db
