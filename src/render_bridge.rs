@@ -63,6 +63,7 @@ pub struct DrawMeshData {
     pub vertices: Vec<GpuVertex>,
     pub indices: Vec<u32>,
     pub material_index: usize,
+    pub bounds_center: [f32; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +123,12 @@ pub struct PreparedDraw {
     pub contact_shadow_strength: f32,
     pub head_forward: [f32; 3],
     pub head_right: [f32; 3],
+    /// World-space offset from `world_pos` to left foot bone (fallback `[0, 0, 0]`).
+    pub left_foot_world: [f32; 3],
+    /// World-space offset from `world_pos` to right foot bone (fallback `[0, 0, 0]`).
+    pub right_foot_world: [f32; 3],
+    /// Character root transform matrix (`translate(0, -min_y, 0) * root_rot`) for mesh sorting.
+    pub root_mat: [f32; 16],
     pub joint_matrices: Vec<[f32; 16]>,
 }
 
@@ -456,6 +463,7 @@ fn build_upload(model: &VrmModel, revision: u64) -> ModelUpload {
             vertices: mesh.vertices.clone(),
             indices: mesh.indices.clone(),
             material_index: mesh.material_index.min(mat_count - 1),
+            bounds_center: mesh.bounds_center,
         })
         .collect();
     ModelUpload {
@@ -623,6 +631,17 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
         t * t
     };
 
+    let left_foot_world = [
+        evaluated.left_foot_local[0] * scale,
+        evaluated.left_foot_local[1] * scale,
+        evaluated.left_foot_local[2] * scale,
+    ];
+    let right_foot_world = [
+        evaluated.right_foot_local[0] * scale,
+        evaluated.right_foot_local[1] * scale,
+        evaluated.right_foot_local[2] * scale,
+    ];
+
     Some(PreparedDraw {
         revision: rev,
         upload,
@@ -634,6 +653,9 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
         contact_shadow_strength,
         head_forward: evaluated.head_forward,
         head_right: evaluated.head_right,
+        left_foot_world,
+        right_foot_world,
+        root_mat: evaluated.root_mat,
         joint_matrices: evaluated.joint_matrices,
     })
 }

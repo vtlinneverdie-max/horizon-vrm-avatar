@@ -8,6 +8,7 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         index_buffer: wgpu::Buffer,
         index_count: u32,
         material_index: usize,
+        bounds_center: [f32; 3],
     }
 
     struct GpuMaterial {
@@ -21,6 +22,7 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
 
     struct OffscreenTargets {
         size: [u32; 2],
+        bloom_size: [u32; 2],
         _msaa_color: wgpu::Texture,
         msaa_color_view: wgpu::TextureView,
         _resolve_color: wgpu::Texture,
@@ -31,6 +33,12 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         hair_depth_view: wgpu::TextureView,
         _avatar_depth: wgpu::Texture,
         avatar_depth_view: wgpu::TextureView,
+        _bloom_a: wgpu::Texture,
+        bloom_a_view: wgpu::TextureView,
+        _bloom_b: wgpu::Texture,
+        bloom_b_view: wgpu::TextureView,
+        bloom_h_bg: wgpu::BindGroup,
+        bloom_v_bg: wgpu::BindGroup,
         composite_bg: wgpu::BindGroup,
     }
 
@@ -40,6 +48,7 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         frame_bgl: wgpu::BindGroupLayout,
         prepass_frame_bgl: wgpu::BindGroupLayout,
         mat_bgl: wgpu::BindGroupLayout,
+        bloom_bgl: wgpu::BindGroupLayout,
         composite_bgl: wgpu::BindGroupLayout,
         pipeline_layout: wgpu::PipelineLayout,
         prepass_opaque_pipeline_layout: wgpu::PipelineLayout,
@@ -53,12 +62,15 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         fallback_flat_normal: wgpu::TextureView,
         fallback_white_linear: wgpu::TextureView,
         frame_uniform_buf: wgpu::Buffer,
+        post_uniform_buf: wgpu::Buffer,
         joint_buf: wgpu::Buffer,
         pipelines: ::std::collections::HashMap<(u32, bool), wgpu::RenderPipeline>,
         hair_depth_pipelines: ::std::collections::HashMap<(bool, bool), wgpu::RenderPipeline>,
         avatar_depth_pipelines: ::std::collections::HashMap<(bool, bool), wgpu::RenderPipeline>,
         outline_pipeline: ::core::option::Option<wgpu::RenderPipeline>,
         contact_shadow_pipeline: ::core::option::Option<wgpu::RenderPipeline>,
+        bloom_h_pipeline: wgpu::RenderPipeline,
+        bloom_v_pipeline: wgpu::RenderPipeline,
         composite_pipelines: ::std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
         offscreen: ::core::option::Option<OffscreenTargets>,
         meshes: ::std::vec::Vec<GpuMesh>,
@@ -69,6 +81,14 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         hair_opaque_order: ::std::vec::Vec<usize>,
         hair_mask_order: ::std::vec::Vec<usize>,
         uploaded_revision: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PostUniform {
+        texel_size: [f32; 2], // 1.0 / bloom_w, 1.0 / bloom_h
+        apply_tonemap: f32,   // 1.0 for SDR, 0.0 for HDR (Rgba16Float)
+        bloom_strength: f32,  // 0.24
     }
 
     #[repr(C)]
@@ -88,6 +108,8 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         fog_params: [f32; 4],         // x = env_start, y = env_end, z = rd_end, w = night_vision (0..1)
         head_forward_pad: [f32; 4],   // xyz = unified world-space head forward unit axis
         head_right_pad: [f32; 4],     // xyz = unified world-space head right unit axis
+        foot_l_rel: [f32; 4],         // xyz = left foot position relative to camera
+        foot_r_rel: [f32; 4],         // xyz = right foot position relative to camera
     }
 
     #[repr(C)]
@@ -398,6 +420,8 @@ struct FrameUniform {
     fog_params: vec4<f32>,
     head_forward_pad: vec4<f32>,
     head_right_pad: vec4<f32>,
+    foot_l_rel: vec4<f32>,
+    foot_r_rel: vec4<f32>,
 };
 
 struct MaterialUniform {
@@ -577,7 +601,8 @@ fn vs_contact_shadow(@builtin(vertex_index) vid: u32) -> ShadowVsOut {
     );
     let r = max(frame.viewport_shadow.w, 0.12);
     let p = cube_pos[vid];
-    let local = vec3<f32>(p.x * r, mix(-0.55, 0.20, p.y), p.z * r);
+    let box_r = r * 1.45;
+    let local = vec3<f32>(p.x * box_r, mix(-0.55, 0.25, p.y), p.z * box_r);
     let rel_pos = frame.model_offset_scale.xyz + local;
     var out: ShadowVsOut;
     out.clip_pos = frame.view_proj * vec4<f32>(rel_pos, 1.0);
@@ -1180,34 +1205,79 @@ fn fs_outline(in: OutlineVsOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_contact_shadow(in: ShadowVsOut) -> @location(0) vec4<f32> {
-    if (frame.depth_params.z < 0.0 || frame.viewport_shadow.z <= 0.001) {
-        discard;
-    }
-    let max_coord = frame.depth_params.zw;
+    let valid_depth = frame.depth_params.z >= 0.0 && frame.viewport_shadow.z > 0.001;
+    let max_coord = max(frame.depth_params.zw, vec2<f32>(0.0));
     let coord = clamp(floor(in.clip_pos.xy * frame.depth_params.xy), vec2<f32>(0.0), max_coord);
     let world_z = textureLoad(world_depth, vec2<i32>(coord), 0);
-    if (world_z <= 1e-6) {
+    let ndc_x = (in.clip_pos.x / max(frame.viewport_shadow.x, 1.0)) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (in.clip_pos.y / max(frame.viewport_shadow.y, 1.0)) * 2.0;
+    let p_rel4 = frame.inv_view_proj * vec4<f32>(ndc_x, ndc_y, max(world_z, 1e-5), 1.0);
+    let safe_w = select(p_rel4.w, 1.0, abs(p_rel4.w) < 1e-6);
+    let surf_rel = p_rel4.xyz / safe_w;
+
+    // Screen-space surface normal MUST be evaluated before any non-uniform discard.
+    let dpdx_s = dpdx(surf_rel);
+    let dpdy_s = dpdy(surf_rel);
+    let cross_n = cross(dpdx_s, dpdy_s);
+    let n_len = length(cross_n);
+    let surf_n = select(vec3<f32>(0.0, 1.0, 0.0), cross_n / max(n_len, 1e-6), n_len > 1e-6);
+
+    if (!valid_depth || world_z <= 1e-6 || abs(p_rel4.w) < 1e-6) {
         discard;
     }
-    let ndc_x = (in.clip_pos.x / frame.viewport_shadow.x) * 2.0 - 1.0;
-    let ndc_y = 1.0 - (in.clip_pos.y / frame.viewport_shadow.y) * 2.0;
-    let p_rel4 = frame.inv_view_proj * vec4<f32>(ndc_x, ndc_y, world_z, 1.0);
-    if (abs(p_rel4.w) < 1e-6) {
-        discard;
-    }
-    let surf_rel = p_rel4.xyz / p_rel4.w;
-    let d = surf_rel - frame.model_offset_scale.xyz;
+
     let r = max(frame.viewport_shadow.w, 0.12);
-    let dist_sq = (d.x * d.x + d.z * d.z) / (r * r);
-    if (dist_sq > 1.0) {
+
+    // Reject foreground occluders (walls/blocks closer to the camera than the avatar).
+    if (length(surf_rel) < length(frame.model_offset_scale.xyz) - r * 1.15) {
         discard;
     }
-    let dist = sqrt(dist_sq);
-    let radial = exp(-dist_sq * 3.0) * (1.0 - smoothstep(0.45, 1.0, dist));
-    let vert = smoothstep(-0.48, -0.03, d.y) * (1.0 - smoothstep(0.05, 0.15, d.y));
+
+    // Only project contact shadow onto mostly horizontal floor/step top surfaces, never vertical walls.
+    let abs_ny = abs(surf_n.y);
+    if (abs_ny <= 0.55) {
+        discard;
+    }
+    let flat_mask = smoothstep(0.55, 0.78, abs_ny);
+
+    // 1. Soft body-center ambient anchor shadow
+    let d_c = surf_rel - frame.model_offset_scale.xyz;
+    let dist_c_sq = (d_c.x * d_c.x + d_c.z * d_c.z) / (r * r);
+    let dist_c = sqrt(dist_c_sq);
+    let vert_c = smoothstep(-0.48, -0.03, d_c.y) * (1.0 - smoothstep(0.05, 0.15, d_c.y));
+    let s_center = select(
+        0.0,
+        exp(-dist_c_sq * 2.8) * (1.0 - smoothstep(0.50, 1.0, dist_c)) * vert_c * 0.55,
+        dist_c_sq < 1.0,
+    );
+
+    // 2. Left & right foot tracking contact ellipses
+    let r_f = r * 0.52;
+    let inv_rf_sq = 1.0 / (r_f * r_f);
+
+    let d_l = surf_rel - frame.foot_l_rel.xyz;
+    let dist_l_sq = (d_l.x * d_l.x + d_l.z * d_l.z) * inv_rf_sq;
+    let vert_l = smoothstep(-0.55, -0.04, d_l.y) * (1.0 - smoothstep(0.04, 0.14, d_l.y));
+    let s_left = select(
+        0.0,
+        exp(-dist_l_sq * 2.6) * (1.0 - smoothstep(0.45, 1.0, sqrt(dist_l_sq))) * vert_l,
+        dist_l_sq < 1.0,
+    );
+
+    let d_r = surf_rel - frame.foot_r_rel.xyz;
+    let dist_r_sq = (d_r.x * d_r.x + d_r.z * d_r.z) * inv_rf_sq;
+    let vert_r = smoothstep(-0.55, -0.04, d_r.y) * (1.0 - smoothstep(0.04, 0.14, d_r.y));
+    let s_right = select(
+        0.0,
+        exp(-dist_r_sq * 2.6) * (1.0 - smoothstep(0.45, 1.0, sqrt(dist_r_sq))) * vert_r,
+        dist_r_sq < 1.0,
+    );
+
+    let foot_union = 1.0 - (1.0 - s_left * 0.72) * (1.0 - s_right * 0.72);
+    let combined = 1.0 - (1.0 - s_center) * (1.0 - foot_union);
     let shadow_lit = max(frame.sky_light_tint.w, frame.block_light_info.w);
     let light_fade = mix(0.45, 1.0, clamp(shadow_lit, 0.0, 1.0));
-    let alpha = clamp(radial * vert * frame.viewport_shadow.z * 0.44 * light_fade, 0.0, 0.55);
+    let alpha = clamp(combined * flat_mask * frame.viewport_shadow.z * 0.48 * light_fade, 0.0, 0.56);
     if (alpha <= 0.002) {
         discard;
     }
@@ -1216,33 +1286,143 @@ fn fs_contact_shadow(in: ShadowVsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-    const COMPOSITE_WGSL: &str = r#"
-@group(0) @binding(0) var resolved_tex: texture_2d<f32>;
+    const BLOOM_WGSL: &str = r#"
+struct PostUniform {
+    texel_size: vec2<f32>,
+    apply_tonemap: f32,
+    bloom_strength: f32,
+};
+
+@group(0) @binding(0) var<uniform> post_u: PostUniform;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var linear_smp: sampler;
+
+struct PostVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
 
 @vertex
-fn vs_composite(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+fn vs_post(@builtin(vertex_index) vid: u32) -> PostVsOut {
     var pos = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>(3.0, -1.0),
         vec2<f32>(-1.0, 3.0)
     );
-    return vec4<f32>(pos[vid], 0.0, 1.0);
+    let p = pos[vid];
+    var out: PostVsOut;
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+fn extract_bright(c: vec4<f32>) -> vec3<f32> {
+    let rgb = max(c.rgb, vec3<f32>(0.0));
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let excess = max(luma - 0.92, 0.0);
+    let scale = excess / max(luma, 1e-4);
+    return min(rgb * scale, vec3<f32>(3.0));
 }
 
 @fragment
-fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    return textureLoad(resolved_tex, vec2<i32>(pos.xy), 0);
+fn fs_bloom_extract_h(in: PostVsOut) -> @location(0) vec4<f32> {
+    let dx = vec2<f32>(post_u.texel_size.x, 0.0);
+    var sum = extract_bright(textureSample(src_tex, linear_smp, in.uv)) * 0.2941176;
+    sum = sum + extract_bright(textureSample(src_tex, linear_smp, in.uv + dx * 1.25)) * 0.2352941;
+    sum = sum + extract_bright(textureSample(src_tex, linear_smp, in.uv - dx * 1.25)) * 0.2352941;
+    sum = sum + extract_bright(textureSample(src_tex, linear_smp, in.uv + dx * 2.5)) * 0.1176471;
+    sum = sum + extract_bright(textureSample(src_tex, linear_smp, in.uv - dx * 2.5)) * 0.1176471;
+    return vec4<f32>(sum, 1.0);
+}
+
+@fragment
+fn fs_bloom_v(in: PostVsOut) -> @location(0) vec4<f32> {
+    let dy = vec2<f32>(0.0, post_u.texel_size.y);
+    var sum = textureSample(src_tex, linear_smp, in.uv).rgb * 0.2941176;
+    sum = sum + textureSample(src_tex, linear_smp, in.uv + dy * 1.25).rgb * 0.2352941;
+    sum = sum + textureSample(src_tex, linear_smp, in.uv - dy * 1.25).rgb * 0.2352941;
+    sum = sum + textureSample(src_tex, linear_smp, in.uv + dy * 2.5).rgb * 0.1176471;
+    sum = sum + textureSample(src_tex, linear_smp, in.uv - dy * 2.5).rgb * 0.1176471;
+    return vec4<f32>(sum, 1.0);
+}
+"#;
+
+    const COMPOSITE_WGSL: &str = r#"
+struct PostUniform {
+    texel_size: vec2<f32>,
+    apply_tonemap: f32,
+    bloom_strength: f32,
+};
+
+@group(0) @binding(0) var resolved_tex: texture_2d<f32>;
+@group(0) @binding(1) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(2) var bloom_smp: sampler;
+@group(0) @binding(3) var<uniform> post_u: PostUniform;
+
+struct PostVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_composite(@builtin(vertex_index) vid: u32) -> PostVsOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    let p = pos[vid];
+    var out: PostVsOut;
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    let v = max(x, vec3<f32>(0.0));
+    return clamp(
+        (v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+}
+
+@fragment
+fn fs_composite(in: PostVsOut) -> @location(0) vec4<f32> {
+    let base = textureLoad(resolved_tex, vec2<i32>(in.clip_pos.xy), 0);
+    let bloom = max(textureSample(bloom_tex, bloom_smp, in.uv).rgb, vec3<f32>(0.0)) * post_u.bloom_strength;
+    let a = clamp(base.a, 0.0, 1.0);
+    var out_rgb = vec3<f32>(0.0);
+    if (a > 1e-4) {
+        var unpremul = max(base.rgb / a, vec3<f32>(0.0)) + bloom;
+        if (post_u.apply_tonemap > 0.5) {
+            unpremul = aces_filmic(unpremul);
+        }
+        out_rgb = unpremul * a;
+    }
+    let halo = bloom * (1.0 - a);
+    let halo_out = select(halo, aces_filmic(halo), post_u.apply_tonemap > 0.5);
+    return vec4<f32>(out_rgb + halo_out, a);
 }
 "#;
 
     fn create_offscreen_targets(
         device: &wgpu::Device,
+        bloom_bgl: &wgpu::BindGroupLayout,
         composite_bgl: &wgpu::BindGroupLayout,
+        bloom_sampler: &wgpu::Sampler,
+        post_uniform_buf: &wgpu::Buffer,
         size: [u32; 2],
     ) -> OffscreenTargets {
         let extent = wgpu::Extent3d {
             width: size[0],
             height: size[1],
+            depth_or_array_layers: 1,
+        };
+        let bloom_size = [(size[0] / 4).max(1), (size[1] / 4).max(1)];
+        let bloom_extent = wgpu::Extent3d {
+            width: bloom_size[0],
+            height: bloom_size[1],
             depth_or_array_layers: 1,
         };
         let msaa_color = device.create_texture(&wgpu::TextureDescriptor {
@@ -1310,17 +1490,96 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         });
         let avatar_depth_view = avatar_depth.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let bloom_a = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vrm_bloom_a"),
+            size: bloom_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let bloom_a_view = bloom_a.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bloom_b = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vrm_bloom_b"),
+            size: bloom_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let bloom_b_view = bloom_b.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bloom_h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vrm_bloom_h_bg"),
+            layout: bloom_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: post_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&resolve_color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(bloom_sampler),
+                },
+            ],
+        });
+
+        let bloom_v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vrm_bloom_v_bg"),
+            layout: bloom_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: post_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&bloom_a_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(bloom_sampler),
+                },
+            ],
+        });
+
         let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vrm_composite_bg"),
             layout: composite_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&resolve_color_view),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&resolve_color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&bloom_b_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(bloom_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: post_uniform_buf.as_entire_binding(),
+                },
+            ],
         });
 
         OffscreenTargets {
             size,
+            bloom_size,
             _msaa_color: msaa_color,
             msaa_color_view,
             _resolve_color: resolve_color,
@@ -1331,6 +1590,12 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             hair_depth_view,
             _avatar_depth: avatar_depth,
             avatar_depth_view,
+            _bloom_a: bloom_a,
+            bloom_a_view,
+            _bloom_b: bloom_b,
+            bloom_b_view,
+            bloom_h_bg,
+            bloom_v_bg,
             composite_bg,
         }
     }
@@ -1339,6 +1604,11 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vrm_avatar_shader"),
             source: wgpu::ShaderSource::Wgsl(::std::borrow::Cow::Borrowed(WGSL)),
+        });
+
+        let bloom_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vrm_bloom_shader"),
+            source: wgpu::ShaderSource::Wgsl(::std::borrow::Cow::Borrowed(BLOOM_WGSL)),
         });
 
         let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1484,18 +1754,78 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             ],
         });
 
+        let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vrm_bloom_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
         let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vrm_composite_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    multisampled: false,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1524,6 +1854,47 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 bind_group_layouts: &[Some(&frame_bgl)],
                 immediate_size: 0,
             });
+
+        let bloom_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vrm_bloom_pipeline_layout"),
+                bind_group_layouts: &[Some(&bloom_bgl)],
+                immediate_size: 0,
+            });
+
+        let make_bloom_pipe = |label: &str, fs_entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&bloom_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &bloom_shader,
+                    entry_point: Some("vs_post"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &bloom_shader,
+                    entry_point: Some(fs_entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let bloom_h_pipeline = make_bloom_pipe("vrm_bloom_h_pipeline", "fs_bloom_extract_h");
+        let bloom_v_pipeline = make_bloom_pipe("vrm_bloom_v_pipeline", "fs_bloom_v");
 
         let composite_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1572,6 +1943,13 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             mapped_at_creation: false,
         });
 
+        let post_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vrm_post_uniform"),
+            size: ::core::mem::size_of::<PostUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let joint_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vrm_joint_palette"),
             size: (horizon_vrm_avatar::vrm::MAX_JOINTS * 64) as u64,
@@ -1585,6 +1963,7 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             frame_bgl,
             prepass_frame_bgl,
             mat_bgl,
+            bloom_bgl,
             composite_bgl,
             pipeline_layout,
             prepass_opaque_pipeline_layout,
@@ -1598,12 +1977,15 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             fallback_flat_normal,
             fallback_white_linear,
             frame_uniform_buf,
+            post_uniform_buf,
             joint_buf,
             pipelines: ::std::collections::HashMap::new(),
             hair_depth_pipelines: ::std::collections::HashMap::new(),
             avatar_depth_pipelines: ::std::collections::HashMap::new(),
             outline_pipeline: None,
             contact_shadow_pipeline: None,
+            bloom_h_pipeline,
+            bloom_v_pipeline,
             composite_pipelines: ::std::collections::HashMap::new(),
             offscreen: None,
             meshes: ::std::vec::Vec::new(),
@@ -2200,6 +2582,7 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 index_buffer: ibuf,
                 index_count: mesh.indices.len() as u32,
                 material_index: mesh.material_index,
+                bounds_center: mesh.bounds_center,
             });
         }
 
@@ -2404,6 +2787,18 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             prepared.head_right[2],
             0.0,
         ],
+        foot_l_rel: [
+            rel_x + prepared.left_foot_world[0],
+            rel_y + prepared.left_foot_world[1],
+            rel_z + prepared.left_foot_world[2],
+            0.0,
+        ],
+        foot_r_rel: [
+            rel_x + prepared.right_foot_world[0],
+            rel_y + prepared.right_foot_world[1],
+            rel_z + prepared.right_foot_world[2],
+            0.0,
+        ],
     };
 
     world
@@ -2412,10 +2807,45 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let joint_bytes = slice_as_bytes(&prepared.joint_matrices);
     world.queue.write_buffer(&renderer.joint_buf, 0, joint_bytes);
 
-    // Ensure offscreen 4x MSAA + single-sample hair depth targets match current color target size.
+    // Ensure offscreen 4x MSAA + single-sample depth + 1/4-res Bloom targets match current color target size.
     if renderer.offscreen.as_ref().map(|t| t.size) != Some(world.size) {
-        let targets = create_offscreen_targets(world.device, &renderer.composite_bgl, world.size);
+        let targets = create_offscreen_targets(
+            world.device,
+            &renderer.bloom_bgl,
+            &renderer.composite_bgl,
+            &renderer.matcap_sampler,
+            &renderer.post_uniform_buf,
+            world.size,
+        );
         renderer.offscreen = Some(targets);
+    }
+
+    // Per-frame back-to-front camera-distance sort for BLEND meshes sharing the same render_queue.
+    if renderer.blend_order.len() > 1 {
+        let GpuAvatarRenderer {
+            meshes,
+            materials,
+            blend_order,
+            ..
+        } = &mut *renderer;
+        let mat_count = materials.len();
+        let rm = prepared.root_mat;
+        let sc = prepared.scale;
+        let dist_sq_of = |mesh_idx: usize| -> f32 {
+            let c = meshes[mesh_idx].bounds_center;
+            let wx = (rm[0] * c[0] + rm[4] * c[1] + rm[8] * c[2] + rm[12]) * sc + rel_x;
+            let wy = (rm[1] * c[0] + rm[5] * c[1] + rm[9] * c[2] + rm[13]) * sc + rel_y;
+            let wz = (rm[2] * c[0] + rm[6] * c[1] + rm[10] * c[2] + rm[14]) * sc + rel_z;
+            wx * wx + wy * wy + wz * wz
+        };
+        blend_order.sort_by(|&a, &b| {
+            let rq_a = materials[meshes[a].material_index.min(mat_count - 1)].render_queue;
+            let rq_b = materials[meshes[b].material_index.min(mat_count - 1)].render_queue;
+            match rq_a.cmp(&rq_b) {
+                ::core::cmp::Ordering::Equal => dist_sq_of(b).total_cmp(&dist_sq_of(a)),
+                other => other,
+            }
+        });
     }
 
     // Pre-build any missing pipelines before opening the render passes.
@@ -2439,6 +2869,24 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let Some(offscreen) = renderer.offscreen.as_ref() else {
         return;
     };
+
+    // Update PostUniform (SDR vs HDR auto-detection for ACES Filmic Tone Mapping + 1/4-res Bloom).
+    let apply_tonemap = if color_format == wgpu::TextureFormat::Rgba16Float {
+        0.0f32
+    } else {
+        1.0f32
+    };
+    let post_u = PostUniform {
+        texel_size: [
+            1.0 / (offscreen.bloom_size[0].max(1) as f32),
+            1.0 / (offscreen.bloom_size[1].max(1) as f32),
+        ],
+        apply_tonemap,
+        bloom_strength: 0.24,
+    };
+    world
+        .queue
+        .write_buffer(&renderer.post_uniform_buf, 0, as_bytes(&post_u));
 
     let prepass_frame_bg = world.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("vrm_prepass_frame_bg"),
@@ -2666,7 +3114,49 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
 
-    // Pass 2: composite premultiplied resolved avatar onto world.color_view.
+    // Pass 2a: 1/4-resolution Bloom extract + 5-tap horizontal Gaussian blur -> bloom_a.
+    {
+        let mut pass = world.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vrm_bloom_extract_h_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &offscreen.bloom_a_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(&renderer.bloom_h_pipeline);
+        pass.set_bind_group(0, &offscreen.bloom_h_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    // Pass 2b: 1/4-resolution 5-tap vertical Gaussian blur -> bloom_b.
+    {
+        let mut pass = world.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vrm_bloom_v_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &offscreen.bloom_b_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(&renderer.bloom_v_pipeline);
+        pass.set_bind_group(0, &offscreen.bloom_v_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    // Pass 3: composite premultiplied resolved avatar + subtle Bloom + SDR ACES Filmic Tone Mapping onto world.color_view.
     if let Some(composite_pipeline) = renderer.composite_pipelines.get(&color_format) {
         let mut pass = world.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("vrm_avatar_composite_pass"),

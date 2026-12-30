@@ -709,6 +709,12 @@ pub struct EvaluatedAvatar {
     pub joint_matrices: Vec<[f32; 16]>,
     pub head_forward: [f32; 3],
     pub head_right: [f32; 3],
+    /// Left foot position in world-oriented unscaled character space (origin at player feet).
+    pub left_foot_local: [f32; 3],
+    /// Right foot position in world-oriented unscaled character space (origin at player feet).
+    pub right_foot_local: [f32; 3],
+    /// Root transform matrix (`translate(0, -min_y, 0) * root_rot`) for mesh bounds sorting.
+    pub root_mat: [f32; 16],
 }
 
 /// Evaluates node local transforms, runs the glTF/VRMA animation controller
@@ -840,10 +846,29 @@ pub fn evaluate_avatar(
         head_right = Vec3::new(-1.0, 0.0, 0.0);
     }
 
+    let foot_pos = |opt_node: Option<usize>| -> [f32; 3] {
+        opt_node
+            .and_then(|idx| world_mats.get(idx).copied())
+            .map(|wm| {
+                let p = root_mat.mul(wm).translation();
+                if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+                    p.to_array()
+                } else {
+                    [0.0, 0.0, 0.0]
+                }
+            })
+            .unwrap_or([0.0, 0.0, 0.0])
+    };
+    let left_foot_local = foot_pos(hb.left_foot);
+    let right_foot_local = foot_pos(hb.right_foot);
+
     EvaluatedAvatar {
         joint_matrices: palette,
         head_forward: head_forward.to_array(),
         head_right: head_right.to_array(),
+        left_foot_local,
+        right_foot_local,
+        root_mat: root_mat.to_cols_array(),
     }
 }
 

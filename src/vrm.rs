@@ -241,6 +241,37 @@ pub struct VrmMesh {
     pub gltf_mesh_index: usize,
     /// Morph targets for this primitive (empty if mesh has no morph targets).
     pub morph_targets: Vec<MorphTargetData>,
+    /// Local-space bounding box center for translucent back-to-front sorting.
+    pub bounds_center: [f32; 3],
+}
+
+pub fn compute_bounds_center(vertices: &[GpuVertex]) -> [f32; 3] {
+    if vertices.is_empty() {
+        return [0.0, 0.0, 0.0];
+    }
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    for v in vertices {
+        for i in 0..3 {
+            let c = v.pos[i];
+            if c.is_finite() {
+                if c < min_p[i] {
+                    min_p[i] = c;
+                }
+                if c > max_p[i] {
+                    max_p[i] = c;
+                }
+            }
+        }
+    }
+    if !min_p[0].is_finite() {
+        return [0.0, 0.0, 0.0];
+    }
+    [
+        (min_p[0] + max_p[0]) * 0.5,
+        (min_p[1] + max_p[1]) * 0.5,
+        (min_p[2] + max_p[2]) * 0.5,
+    ]
 }
 
 #[derive(Clone, Debug)]
@@ -1733,6 +1764,7 @@ fn parse_mesh_primitives(
             }
         }
 
+        let bounds_center = compute_bounds_center(&vertices);
         out.push(VrmMesh {
             vertices,
             indices,
@@ -1741,6 +1773,7 @@ fn parse_mesh_primitives(
             owner_node: Some(owner_node),
             gltf_mesh_index: mesh_idx,
             morph_targets,
+            bounds_center,
         });
     }
     out
@@ -2763,6 +2796,7 @@ pub fn build_procedural_test_avatar() -> VrmModel {
         let base = world[node_idx].translation();
         let (verts, idxs) = make_box_geometry(base + center, half, node_idx as u32);
         let gltf_mesh_index = meshes.len();
+        let bounds_center = compute_bounds_center(&verts);
         meshes.push(VrmMesh {
             vertices: verts,
             indices: idxs,
@@ -2771,6 +2805,7 @@ pub fn build_procedural_test_avatar() -> VrmModel {
             owner_node: None,
             gltf_mesh_index,
             morph_targets: Vec::new(),
+            bounds_center,
         });
     };
 
@@ -3815,6 +3850,7 @@ mod tests {
             owner_node: None,
             gltf_mesh_index,
             morph_targets: vec![MorphTargetData::default(); num_targets],
+            bounds_center: [0.0; 3],
         };
         let meshes = vec![
             make_mesh(0, 0),  // vrm_mesh 0: body (no morphs)
