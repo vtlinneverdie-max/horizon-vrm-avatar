@@ -6,7 +6,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::anim::{PoseInput, ProceduralDampState, detect_attack_swing, evaluate_procedural_pose};
+use crate::anim::{
+    PoseInput, ProceduralDampState, apply_distributed_look_at, detect_attack_swing,
+    evaluate_procedural_pose,
+};
+use crate::hand_pose::{
+    HandPoseController, hand_bones_contains, is_left_finger_bone_name, is_right_finger_bone_name,
+};
 use crate::json::JsonValue;
 use crate::math::{Mat4, Quat, Vec3};
 use crate::vrm::{GltfReader, VrmModel, VrmNode, VrmVersion, build_topo_order, extract_glb_chunks, parse_nodes};
@@ -965,11 +971,13 @@ impl TargetRigCache {
 
 /// Evaluates a `.vrma` clip onto a target humanoid `VrmModel` using canonical T-pose
 /// rotation retargeting and pelvis height ratio scaling.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_vrma_clip(
     vrma: &VrmaClip,
     model: &VrmModel,
     target_rig: &TargetRigCache,
     pose: &PoseInput,
+    effective_head_yaw_rel_deg: f32,
     time_sec: f32,
     looping: bool,
     local_trans: &mut [Vec3],
@@ -1112,16 +1120,19 @@ pub fn evaluate_vrma_clip(
         }
     }
 
-    // Step 5: Gentle additive head look-at so mouse look stays responsive during VRMA playback.
-    if let Some(head) = model.humanoid.head
-        && head < local_rots.len()
+    // Step 5: Gentle additive look-at distributed across chest/upper_chest/neck/head so mouse look
+    // stays responsive and natural during VRMA playback.
     {
         let sign = if is_vrm0 { -1.0 } else { 1.0 };
-        let hy = ((-pose.head_yaw_rel_deg).to_radians() * 0.75).clamp(-1.0, 1.0);
+        let hy = ((-effective_head_yaw_rel_deg).to_radians() * 0.85).clamp(-1.2, 1.2);
         let hp = (pose.head_pitch_deg.to_radians() * 0.75).clamp(-0.85, 0.85) * sign;
-        local_rots[head] = local_rots[head]
-            .mul(Quat::from_euler_yxz(hy, hp, 0.0))
-            .normalize();
+        apply_distributed_look_at(
+            model,
+            hy,
+            hp,
+            !pose.swimming && !pose.gliding,
+            local_rots,
+        );
     }
 }
 
@@ -1190,8 +1201,9 @@ pub struct AnimController {
     last_rots: Vec<Quat>,
     last_scales: Vec<Vec3>,
     scratch_world: Vec<Mat4>,
-    // Procedural critically damped posture weights
+    // Procedural critically damped posture weights & natural hand pose layer
     proc_damp: ProceduralDampState,
+    hand_ctrl: HandPoseController,
     // State machine hysteresis & landing timer
     prev_world_pos: Option<[f64; 3]>,
     smoothed_vy: f32,
@@ -1233,6 +1245,7 @@ impl AnimController {
             last_scales: Vec::new(),
             scratch_world: Vec::new(),
             proc_damp: ProceduralDampState::default(),
+            hand_ctrl: HandPoseController::default(),
             prev_world_pos: None,
             smoothed_vy: 0.0,
             smoothed_horiz_speed: 0.0,
@@ -1270,6 +1283,10 @@ impl AnimController {
         self.cross_fade_override.unwrap_or(DEFAULT_CROSS_FADE_SEC)
     }
 
+    pub fn smoothed_body_yaw_deg(&self) -> f32 {
+        self.proc_damp.smoothed_body_yaw_deg
+    }
+
     pub fn reset(&mut self) {
         self.current_state = AnimState::Idle;
         self.current_layer = ActiveLayer::Procedural(AnimState::Idle);
@@ -1277,6 +1294,7 @@ impl AnimController {
         self.has_last_pose = false;
         self.fade_elapsed = 0.0;
         self.proc_damp.reset();
+        self.hand_ctrl.reset();
         self.prev_world_pos = None;
         self.smoothed_vy = 0.0;
         self.smoothed_horiz_speed = 0.0;
@@ -1291,6 +1309,7 @@ impl AnimController {
     /// Recomputes target rig cache and state -> clip bindings for `model` and `vrma_lib`.
     pub fn rebuild(&mut self, model: &VrmModel, vrma_lib: &VrmaLibrary) {
         self.target_rig = TargetRigCache::build(model);
+        self.hand_ctrl.rebuild(model, &self.target_rig.rest_world_mats);
         self.cross_fade_override = model
             .anim_overrides
             .as_ref()
@@ -1656,6 +1675,7 @@ impl AnimController {
         let dt = pose.dt_sec.clamp(0.0, 0.1);
         self.update_kinematics(pose);
         self.proc_damp.update(pose, dt);
+        self.hand_ctrl.update(pose, dt);
 
         let mut sel = self.select_state(pose, dt);
         // Refine one-shot Attack completion using the actual clip duration.
@@ -1741,6 +1761,17 @@ impl AnimController {
             local_scales,
         );
 
+        // Apply independent Hand Layer on top of Base Pose whenever the active layer does not
+        // drive finger rotation tracks (always active in procedural mode).
+        let (clip_has_left_fingers, clip_has_right_fingers) =
+            layer_has_finger_rotation_tracks(self.current_layer, model, vrma_lib);
+        self.hand_ctrl.apply(
+            pose.time_sec,
+            !clip_has_left_fingers,
+            !clip_has_right_fingers,
+            local_rots,
+        );
+
         // Blend from full-skeleton Pose Snapshot using Cubic Ease-Out.
         if self.blend_active && self.fade_duration > 1e-4 && self.fade_elapsed < self.fade_duration {
             self.fade_elapsed += dt;
@@ -1796,6 +1827,72 @@ fn format_layer_label(layer: ActiveLayer, model: &VrmModel, vrma_lib: &VrmaLibra
                     .get(i)
                     .map_or("?", |c| c.file_name.as_str());
                 format!("vrma:{n}")
+            }
+        },
+    }
+}
+
+fn layer_has_finger_rotation_tracks(
+    layer: ActiveLayer,
+    model: &VrmModel,
+    vrma_lib: &VrmaLibrary,
+) -> (bool, bool) {
+    match layer {
+        ActiveLayer::Procedural(_) => (false, false),
+        ActiveLayer::Clip { binding, .. } => match binding.source {
+            ClipSource::Embedded(idx) => {
+                let Some(clip) = model.animations.get(idx) else {
+                    return (false, false);
+                };
+                let mut has_left = false;
+                let mut has_right = false;
+                for ch in &clip.channels {
+                    if !matches!(ch.values, TrackValues::Rotation(_)) {
+                        continue;
+                    }
+                    if !has_left && hand_bones_contains(model.humanoid.left_fingers, ch.target_node)
+                    {
+                        has_left = true;
+                    }
+                    if !has_right
+                        && hand_bones_contains(model.humanoid.right_fingers, ch.target_node)
+                    {
+                        has_right = true;
+                    }
+                    if has_left && has_right {
+                        break;
+                    }
+                }
+                (has_left, has_right)
+            }
+            ClipSource::Vrma(idx) => {
+                let Some(vrma) = vrma_lib.clips.get(idx) else {
+                    return (false, false);
+                };
+                let mut has_left = false;
+                let mut has_right = false;
+                for (name, &src_node) in &vrma.humanoid_nodes {
+                    let is_left = is_left_finger_bone_name(name);
+                    let is_right = !is_left && is_right_finger_bone_name(name);
+                    if (!is_left || has_left) && (!is_right || has_right) {
+                        continue;
+                    }
+                    let has_rot = vrma.clip.channels.iter().any(|ch| {
+                        ch.target_node == src_node
+                            && matches!(ch.values, TrackValues::Rotation(_))
+                    });
+                    if has_rot {
+                        if is_left {
+                            has_left = true;
+                        } else {
+                            has_right = true;
+                        }
+                    }
+                    if has_left && has_right {
+                        break;
+                    }
+                }
+                (has_left, has_right)
             }
         },
     }
@@ -1859,6 +1956,7 @@ fn evaluate_layer(
                             model,
                             target_rig,
                             pose,
+                            proc_damp.effective_head_yaw_rel_deg,
                             time,
                             binding.looping,
                             local_trans,
@@ -1998,7 +2096,18 @@ mod tests {
         let mut lr = vec![Quat::IDENTITY; n];
         let mut ls = vec![Vec3::new(1.0, 1.0, 1.0); n];
 
-        evaluate_vrma_clip(&vrma, &target, &target_rig, &pose, 0.5, true, &mut lt, &mut lr, &mut ls);
+        evaluate_vrma_clip(
+            &vrma,
+            &target,
+            &target_rig,
+            &pose,
+            pose.head_yaw_rel_deg,
+            0.5,
+            true,
+            &mut lt,
+            &mut lr,
+            &mut ls,
+        );
 
         // Pelvis Y delta (+0.05m) scaled 2x -> +0.10m on target hips (0.90 -> 1.00m).
         let hips = target.humanoid.hips.unwrap();
@@ -2013,7 +2122,18 @@ mod tests {
 
         // VRM 0.x flips X and Z of canonical delta quaternion.
         target.version = VrmVersion::Vrm0;
-        evaluate_vrma_clip(&vrma, &target, &target_rig, &pose, 0.5, true, &mut lt, &mut lr, &mut ls);
+        evaluate_vrma_clip(
+            &vrma,
+            &target,
+            &target_rig,
+            &pose,
+            pose.head_yaw_rel_deg,
+            0.5,
+            true,
+            &mut lt,
+            &mut lr,
+            &mut ls,
+        );
         let expected_vrm0 = Quat::from_xyzw(
             -expected_vrm1.x,
             expected_vrm1.y,

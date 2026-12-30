@@ -446,7 +446,39 @@ impl DampedScalar {
     }
 }
 
-/// Continuous damped posture weights for procedural pose evaluation.
+/// Shortest signed angular difference in degrees wrapped to `(-180.0, 180.0]`.
+pub(crate) fn wrap_deg(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let wrapped = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped == -180.0 { 180.0 } else { wrapped }
+}
+
+/// Critically damped spring angle tracker in degrees across the ±180° wrap seam.
+fn damp_angle_deg(
+    current: &mut f32,
+    velocity: &mut f32,
+    target: f32,
+    smooth_time: f32,
+    dt: f32,
+) -> f32 {
+    if !target.is_finite() {
+        return *current;
+    }
+    let diff = wrap_deg(target - *current);
+    let unwrapped_target = *current + diff;
+    let mut scalar = DampedScalar {
+        value: *current,
+        velocity: *velocity,
+    };
+    let next = scalar.update(unwrapped_target, smooth_time, dt);
+    *current = wrap_deg(next);
+    *velocity = scalar.velocity;
+    *current
+}
+
+/// Continuous damped posture weights and body yaw lag / turn-in-place state.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProceduralDampState {
     pub crouch_w: DampedScalar,
@@ -454,15 +486,37 @@ pub struct ProceduralDampState {
     pub sprint_w: DampedScalar,
     pub air_w: DampedScalar,
     pub rise_w: DampedScalar,
+    pub yaw_initialized: bool,
+    pub smoothed_body_yaw_deg: f32,
+    pub smoothed_body_yaw_vel: f32,
+    pub effective_head_yaw_rel_deg: f32,
+    /// `0.0..=1.0` progress of the current turn-in-place step.
+    pub turn_in_place_phase: f32,
+    /// `-1.0` = turning left, `+1.0` = turning right, `0.0` = not turning in place.
+    pub turn_in_place_dir: f32,
 }
 
 impl ProceduralDampState {
+    const TURN_TRIGGER_DEG: f32 = 48.0;
+    const TURN_CONTINUE_DEG: f32 = 24.0;
+    const TURN_SETTLE_DEG: f32 = 2.5;
+    const TURN_STEP_DURATION_SEC: f32 = 0.28;
+    const TURN_SMOOTH_TIME_SEC: f32 = 0.11;
+    const MOVE_YAW_SMOOTH_TIME_SEC: f32 = 0.08;
+    const IDLE_SPEED_THRESHOLD: f32 = 0.15;
+
     pub fn reset(&mut self) {
         self.crouch_w.reset(0.0);
         self.move_speed_w.reset(0.0);
         self.sprint_w.reset(0.0);
         self.air_w.reset(0.0);
         self.rise_w.reset(0.0);
+        self.yaw_initialized = false;
+        self.smoothed_body_yaw_deg = 0.0;
+        self.smoothed_body_yaw_vel = 0.0;
+        self.effective_head_yaw_rel_deg = 0.0;
+        self.turn_in_place_phase = 0.0;
+        self.turn_in_place_dir = 0.0;
     }
 
     pub fn update(&mut self, pose: &PoseInput, dt: f32) {
@@ -499,15 +553,95 @@ impl ProceduralDampState {
         self.sprint_w.update(sprint_target, 0.12, dt);
         self.air_w.update(air_target, 0.05, dt);
         self.rise_w.update(rise_target, 0.06, dt);
+
+        self.update_body_yaw(pose, dt, gliding || swimming || riding);
+    }
+
+    fn update_body_yaw(&mut self, pose: &PoseInput, dt: f32, special_locomotion: bool) {
+        let body_yaw = wrap_deg(pose.body_yaw_deg);
+        let target_look_yaw = wrap_deg(pose.body_yaw_deg + pose.head_yaw_rel_deg);
+
+        if !self.yaw_initialized {
+            self.smoothed_body_yaw_deg = body_yaw;
+            self.smoothed_body_yaw_vel = 0.0;
+            self.turn_in_place_phase = 0.0;
+            self.turn_in_place_dir = 0.0;
+            self.yaw_initialized = true;
+            self.effective_head_yaw_rel_deg = wrap_deg(target_look_yaw - self.smoothed_body_yaw_deg);
+            return;
+        }
+
+        let dt = dt.clamp(0.0, 0.1);
+        let is_idle_turn_eligible =
+            pose.horiz_speed < Self::IDLE_SPEED_THRESHOLD && !special_locomotion;
+
+        if is_idle_turn_eligible {
+            let yaw_diff = wrap_deg(target_look_yaw - self.smoothed_body_yaw_deg);
+            if self.turn_in_place_dir == 0.0 {
+                if yaw_diff.abs() > Self::TURN_TRIGGER_DEG {
+                    self.turn_in_place_dir = yaw_diff.signum();
+                    self.turn_in_place_phase = 0.0;
+                } else {
+                    // Feet stay planted while head/neck/chest track the camera.
+                    self.smoothed_body_yaw_vel = 0.0;
+                }
+            }
+
+            if self.turn_in_place_dir != 0.0 {
+                damp_angle_deg(
+                    &mut self.smoothed_body_yaw_deg,
+                    &mut self.smoothed_body_yaw_vel,
+                    target_look_yaw,
+                    Self::TURN_SMOOTH_TIME_SEC,
+                    dt,
+                );
+                let remaining = wrap_deg(target_look_yaw - self.smoothed_body_yaw_deg);
+                self.turn_in_place_phase += dt / Self::TURN_STEP_DURATION_SEC;
+
+                if self.turn_in_place_phase >= 1.0 {
+                    if remaining.abs() > Self::TURN_CONTINUE_DEG {
+                        // Player kept rotating: take another small step in the active direction.
+                        self.turn_in_place_phase %= 1.0;
+                        self.turn_in_place_dir = remaining.signum();
+                    } else if remaining.abs() <= Self::TURN_SETTLE_DEG {
+                        self.smoothed_body_yaw_deg = target_look_yaw;
+                        self.smoothed_body_yaw_vel = 0.0;
+                        self.turn_in_place_phase = 0.0;
+                        self.turn_in_place_dir = 0.0;
+                    } else {
+                        // Step foot back down while yaw finishes settling.
+                        self.turn_in_place_phase = 1.0;
+                    }
+                } else if remaining.abs() > Self::TURN_TRIGGER_DEG
+                    && remaining.signum() != self.turn_in_place_dir
+                {
+                    // Reversed look direction hard mid-turn.
+                    self.turn_in_place_dir = remaining.signum();
+                }
+            }
+        } else {
+            // Moving or swimming/gliding/riding: smoothly follow player body_yaw_deg.
+            damp_angle_deg(
+                &mut self.smoothed_body_yaw_deg,
+                &mut self.smoothed_body_yaw_vel,
+                body_yaw,
+                Self::MOVE_YAW_SMOOTH_TIME_SEC,
+                dt,
+            );
+            self.turn_in_place_phase = 0.0;
+            self.turn_in_place_dir = 0.0;
+        }
+
+        self.effective_head_yaw_rel_deg = wrap_deg(target_look_yaw - self.smoothed_body_yaw_deg);
     }
 }
 
-pub(crate) fn detect_attack_swing(pose: &PoseInput) -> bool {
+pub(crate) fn detect_arm_swings(pose: &PoseInput) -> (bool, bool) {
     if pose.gliding {
-        return false;
+        return (false, false);
     }
     if pose.swimming && pose.vanilla_body_y_rot.abs() <= 0.02 {
-        return false;
+        return (false, false);
     }
     let speed = pose.walk_speed.clamp(0.0, 1.5);
     let walk_phase = pose.walk_position * 0.6662;
@@ -532,7 +666,14 @@ pub(crate) fn detect_attack_swing(pose: &PoseInput) -> bool {
     );
     let mag_r = dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2];
     let mag_l = dl[0] * dl[0] + dl[1] * dl[1] + dl[2] * dl[2];
-    mag_r > 0.03 || mag_l > 0.03 || pose.vanilla_body_y_rot.abs() > 0.08
+    let left_swing = mag_l > 0.03;
+    let right_swing = mag_r > 0.03 || (!left_swing && pose.vanilla_body_y_rot.abs() > 0.08);
+    (left_swing, right_swing)
+}
+
+pub(crate) fn detect_attack_swing(pose: &PoseInput) -> bool {
+    let (l, r) = detect_arm_swings(pose);
+    l || r
 }
 
 /// Evaluates node local transforms, runs the glTF/VRMA animation controller
@@ -556,15 +697,16 @@ pub fn evaluate_avatar(
     local_trans.resize(n, Vec3::ZERO);
     local_scales.resize(n, Vec3::new(1.0, 1.0, 1.0));
 
+    // Evaluate glTF / VRMA animation state machine with cross-fade (procedural fallback).
+    // This also updates `ProceduralDampState`'s smoothed body yaw and turn-in-place state.
+    anim_ctrl.evaluate(model, vrma_lib, pose, local_trans, local_rots, local_scales);
+
     let facing_offset = match model.version {
         VrmVersion::Vrm0 => std::f32::consts::PI,
         VrmVersion::Vrm1 | VrmVersion::GenericGltf => 0.0,
     };
-    let root_yaw = (-pose.body_yaw_deg).to_radians() + facing_offset;
+    let root_yaw = (-anim_ctrl.smoothed_body_yaw_deg()).to_radians() + facing_offset;
     let root_rot = Quat::from_axis_angle(Vec3::Y, root_yaw);
-
-    // Evaluate glTF / VRMA animation state machine with 0.15s cross-fade (procedural fallback).
-    anim_ctrl.evaluate(model, vrma_lib, pose, local_trans, local_rots, local_scales);
 
     let hb = model.humanoid;
 
@@ -629,6 +771,75 @@ pub fn evaluate_avatar(
     palette
 }
 
+/// Distributes look-at yaw across `chest` (15%), `upper_chest` (15%), `neck` (25%), and `head`
+/// (45%) with renormalization when optional bones are absent, and pitch across `neck` (30%) and
+/// `head` (70%).
+pub(crate) fn apply_distributed_look_at(
+    model: &VrmModel,
+    yaw_rad: f32,
+    pitch_rad: f32,
+    include_chest: bool,
+    local_rots: &mut [Quat],
+) {
+    let hb = model.humanoid;
+    let chest = if include_chest {
+        hb.chest.filter(|&i| i < local_rots.len())
+    } else {
+        None
+    };
+    let upper_chest = if include_chest {
+        hb.upper_chest.filter(|&i| i < local_rots.len())
+    } else {
+        None
+    };
+    let neck = hb.neck.filter(|&i| i < local_rots.len());
+    let head = hb.head.filter(|&i| i < local_rots.len());
+
+    let w_chest = if chest.is_some() { 0.15 } else { 0.0 };
+    let w_upper = if upper_chest.is_some() { 0.15 } else { 0.0 };
+    let w_neck = if neck.is_some() { 0.25 } else { 0.0 };
+    let w_head = if head.is_some() { 0.45 } else { 0.0 };
+    let w_sum = w_chest + w_upper + w_neck + w_head;
+
+    if w_sum > 1e-4 {
+        let inv = 1.0 / w_sum;
+        if let Some(c) = chest {
+            let hy = yaw_rad * (w_chest * inv);
+            local_rots[c] = local_rots[c]
+                .mul(Quat::from_axis_angle(Vec3::Y, hy))
+                .normalize();
+        }
+        if let Some(uc) = upper_chest {
+            let hy = yaw_rad * (w_upper * inv);
+            local_rots[uc] = local_rots[uc]
+                .mul(Quat::from_axis_angle(Vec3::Y, hy))
+                .normalize();
+        }
+        if let Some(nk) = neck {
+            let hy = yaw_rad * (w_neck * inv);
+            let hp = if head.is_some() {
+                pitch_rad * 0.30
+            } else {
+                pitch_rad
+            };
+            local_rots[nk] = local_rots[nk]
+                .mul(Quat::from_euler_yxz(hy, hp, 0.0))
+                .normalize();
+        }
+        if let Some(hd) = head {
+            let hy = yaw_rad * (w_head * inv);
+            let hp = if neck.is_some() {
+                pitch_rad * 0.70
+            } else {
+                pitch_rad
+            };
+            local_rots[hd] = local_rots[hd]
+                .mul(Quat::from_euler_yxz(hy, hp, 0.0))
+                .normalize();
+        }
+    }
+}
+
 /// Procedural humanoid fallback pose mapping Minecraft player state directly to VRM bones.
 pub(crate) fn evaluate_procedural_pose(
     model: &VrmModel,
@@ -678,7 +889,20 @@ pub(crate) fn evaluate_procedural_pose(
         0.0
     };
     let walk_grounded = speed * grounded_w;
-    let pelvis_bob = (-(walk_phase * 2.0).cos() * 0.048 - 0.015) * walk_grounded.min(1.25);
+    let turn_step_wave = if damp.turn_in_place_dir.abs() > 0.5
+        && damp.turn_in_place_phase > 0.0
+        && damp.turn_in_place_phase < 1.0
+    {
+        (damp.turn_in_place_phase * std::f32::consts::PI).sin().max(0.0)
+    } else {
+        0.0
+    };
+    let turn_step_w = turn_step_wave
+        * grounded_w
+        * (1.0 - (pose.horiz_speed / 0.15).clamp(0.0, 1.0))
+        * (1.0 - 0.35 * crouch_w);
+    let pelvis_bob = (-(walk_phase * 2.0).cos() * 0.048 - 0.015) * walk_grounded.min(1.25)
+        + 0.015 * turn_step_w;
     // +Y yaw advances the right hip forward for both VRM 0.x and VRM 1.0 (do NOT multiply by `sign`).
     let pelvis_yaw = if walk_grounded > 1e-4 {
         swing * 0.16 * grounded_w
@@ -774,8 +998,21 @@ pub(crate) fn evaluate_procedural_pose(
                 .mul(Quat::from_axis_angle(Vec3::X, spine_pitch));
         }
     }
-    if let Some(head) = hb.head {
-        let base_hy = (-pose.head_yaw_rel_deg).to_radians().clamp(-1.2, 1.2);
+    // Detect horizontal T-pose arms in rest space before applying upper-body look-at yaw
+    // so large chest/upper_chest yaw rotations never trigger false T-pose arm popping.
+    compute_world_matrices(
+        model,
+        local_trans,
+        local_rots,
+        local_scales,
+        hb.head,
+        pose.head_scale,
+        world_mats,
+    );
+
+    // Distributed upper-body & head look-at using decoupled effective yaw (chest 15%, upper_chest 15%, neck 25%, head 45%).
+    {
+        let base_hy = (-damp.effective_head_yaw_rel_deg).to_radians().clamp(-1.35, 1.35);
         let base_hp = pose.head_pitch_deg.to_radians().clamp(-1.1, 1.1) * sign;
         let (hy, hp) = if swimming {
             (
@@ -787,20 +1024,8 @@ pub(crate) fn evaluate_procedural_pose(
         } else {
             (base_hy, (base_hp - 0.24 * crouch_w * sign).clamp(-1.1, 1.1))
         };
-        local_rots[head] = local_rots[head].mul(Quat::from_euler_yxz(hy, hp, 0.0));
+        apply_distributed_look_at(model, hy, hp, !swimming && !gliding, local_rots);
     }
-
-    // Detect horizontal T-pose arms in rest space and lower them naturally to the sides.
-    // Checking |d.x| > len * 0.75 is invariant to X-axis pitch (e.g. crouching/elytra glide).
-    compute_world_matrices(
-        model,
-        local_trans,
-        local_rots,
-        local_scales,
-        hb.head,
-        pose.head_scale,
-        world_mats,
-    );
     let arm_swing_scale = if gliding || swimming || riding {
         0.0
     } else if treading_water {
@@ -990,13 +1215,49 @@ pub(crate) fn evaluate_procedural_pose(
         let crouch_foot = (-0.48 * crouch_w - 0.14 * land_w) * sign;
         let stride_scale = 1.0 - 0.35 * crouch_w;
 
-        let g_left_thigh = crouch_thigh + leg_pitch * stride_scale;
-        let g_right_thigh = crouch_thigh - leg_pitch * stride_scale;
+        // Turn-in-place subtle footwork: outer leg lifts ~0.18 rad with knee bend, inner foot pads lightly.
+        let (turn_l_thigh, turn_r_thigh, turn_l_knee, turn_r_knee, turn_l_foot, turn_r_foot) =
+            if turn_step_w > 1e-4 {
+                let outer_thigh = -0.18 * turn_step_w * sign;
+                let outer_knee = 0.34 * turn_step_w;
+                let outer_foot = 0.10 * turn_step_w * sign;
+                let inner_thigh = -0.04 * turn_step_w * sign;
+                let inner_knee = 0.10 * turn_step_w;
+                let inner_foot = 0.12 * turn_step_w * sign;
+                if damp.turn_in_place_dir > 0.0 {
+                    // Right turn: left foot is outer, right foot is inner pivot.
+                    (
+                        outer_thigh,
+                        inner_thigh,
+                        outer_knee,
+                        inner_knee,
+                        outer_foot,
+                        inner_foot,
+                    )
+                } else {
+                    // Left turn: right foot is outer, left foot is inner pivot.
+                    (
+                        inner_thigh,
+                        outer_thigh,
+                        inner_knee,
+                        outer_knee,
+                        inner_foot,
+                        outer_foot,
+                    )
+                }
+            } else {
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            };
+
+        let g_left_thigh = crouch_thigh + leg_pitch * stride_scale + turn_l_thigh;
+        let g_right_thigh = crouch_thigh - leg_pitch * stride_scale + turn_r_thigh;
         let g_left_knee = (crouch_knee
-            + (walk_sin.max(0.0) * 0.85 + swing.max(0.0) * 0.45) * stride_scale)
+            + (walk_sin.max(0.0) * 0.85 + swing.max(0.0) * 0.45) * stride_scale
+            + turn_l_knee)
             .min(1.55);
         let g_right_knee = (crouch_knee
-            + ((-walk_sin).max(0.0) * 0.85 + (-swing).max(0.0) * 0.45) * stride_scale)
+            + ((-walk_sin).max(0.0) * 0.85 + (-swing).max(0.0) * 0.45) * stride_scale
+            + turn_r_knee)
             .min(1.55);
 
         // Airborne legs: JumpRise (mild tucked takeoff) vs FallLoop (slightly spread & bent for balance)
@@ -1028,14 +1289,17 @@ pub(crate) fn evaluate_procedural_pose(
             local_rots[rll] =
                 local_rots[rll].mul(Quat::from_axis_angle(Vec3::X, right_knee * sign));
         }
-        if crouch_foot.abs() > 1e-4 {
-            let foot_pitch = crouch_foot * (1.0 - air_w);
-            if let Some(lf) = hb.left_foot {
-                local_rots[lf] = local_rots[lf].mul(Quat::from_axis_angle(Vec3::X, foot_pitch));
-            }
-            if let Some(rf) = hb.right_foot {
-                local_rots[rf] = local_rots[rf].mul(Quat::from_axis_angle(Vec3::X, foot_pitch));
-            }
+        let left_foot_pitch = (crouch_foot + turn_l_foot) * (1.0 - air_w);
+        let right_foot_pitch = (crouch_foot + turn_r_foot) * (1.0 - air_w);
+        if left_foot_pitch.abs() > 1e-4
+            && let Some(lf) = hb.left_foot
+        {
+            local_rots[lf] = local_rots[lf].mul(Quat::from_axis_angle(Vec3::X, left_foot_pitch));
+        }
+        if right_foot_pitch.abs() > 1e-4
+            && let Some(rf) = hb.right_foot
+        {
+            local_rots[rf] = local_rots[rf].mul(Quat::from_axis_angle(Vec3::X, right_foot_pitch));
         }
     }
 }
@@ -1132,5 +1396,53 @@ mod tests {
             grounded = gt.update(10.0, dt, false);
         }
         assert!(grounded);
+    }
+
+    #[test]
+    fn body_yaw_lag_and_turn_in_place_behavior() {
+        assert!((wrap_deg(370.0) - 10.0).abs() < 1e-4);
+        assert!((wrap_deg(-190.0) - 170.0).abs() < 1e-4);
+
+        let mut damp = ProceduralDampState::default();
+        let mut pose = PoseInput {
+            body_yaw_deg: 0.0,
+            head_yaw_rel_deg: 0.0,
+            on_ground: true,
+            horiz_speed: 0.0,
+            ..PoseInput::default()
+        };
+        damp.update(&pose, 1.0 / 60.0);
+        assert!((damp.smoothed_body_yaw_deg - 0.0).abs() < 1e-4);
+
+        // Within ±48° while idle: feet stay planted, effective_head_yaw_rel reflects full delta.
+        pose.head_yaw_rel_deg = 42.0;
+        for _ in 0..15 {
+            damp.update(&pose, 1.0 / 60.0);
+        }
+        assert!((damp.smoothed_body_yaw_deg - 0.0).abs() < 1e-3);
+        assert_eq!(damp.turn_in_place_dir, 0.0);
+        assert!((damp.effective_head_yaw_rel_deg - 42.0).abs() < 1e-3);
+
+        // Exceeding 48° triggers right turn-in-place (+1.0) and catches up within ~0.35s.
+        pose.head_yaw_rel_deg = 60.0;
+        damp.update(&pose, 1.0 / 60.0);
+        assert_eq!(damp.turn_in_place_dir, 1.0);
+
+        for _ in 0..35 {
+            damp.update(&pose, 1.0 / 60.0);
+        }
+        assert!((damp.smoothed_body_yaw_deg - 60.0).abs() < 3.0);
+        assert_eq!(damp.turn_in_place_dir, 0.0);
+
+        // Moving smoothly follows body_yaw_deg across the ±180° seam.
+        pose.horiz_speed = 4.3;
+        pose.body_yaw_deg = 175.0;
+        pose.head_yaw_rel_deg = 0.0;
+        damp.smoothed_body_yaw_deg = -175.0;
+        for _ in 0..10 {
+            damp.update(&pose, 1.0 / 60.0);
+        }
+        // Should move across ±180° (staying near ±180°, never swinging through 0°).
+        assert!(damp.smoothed_body_yaw_deg.abs() > 170.0);
     }
 }

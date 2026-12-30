@@ -6,6 +6,7 @@
 
 pub mod anim;
 pub mod gltf_anim;
+pub mod hand_pose;
 pub mod json;
 pub mod math;
 pub mod render_bridge;
