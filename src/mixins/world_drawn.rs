@@ -65,10 +65,15 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         view_proj: [[f32; 4]; 4],
         inv_view_proj: [[f32; 4]; 4],
         model_offset_scale: [f32; 4], // xyz = player - camera, w = scale
-        sun_dir_light: [f32; 4],      // xyz = sun dir, w = packed light factor (0.42..1.0)
-        ambient_rgb: [f32; 4],        // xyz = ambient/sky tint, w = hurt flash intensity 0..1
+        sun_dir_light: [f32; 4],      // xyz = world key light dir (y >= 0.22), w = sky_light_factor (0..1)
+        ambient_rgb: [f32; 4],        // xyz = linear ambient_light_color, w = hurt flash intensity 0..1
         depth_params: [f32; 4],       // xy = depth_size / size, zw = depth_size - 1; z < 0 disables test
         viewport_shadow: [f32; 4],    // xy = viewport size, z = contact_shadow_strength, w = shadow radius
+        sky_light_tint: [f32; 4],     // rgb = linear sky_light_color, w = sky_l * sky_light_factor (0..1)
+        block_light_info: [f32; 4],   // rgb = block_light_tint (warm orange default), w = blk_l (0..1)
+        sunrise_nv: [f32; 4],         // rgb = linear sunrise_color, w = sunrise_color[3] (strength)
+        fog_color_water: [f32; 4],    // rgb = linear fog/water_fog color, w = underwater (1.0 or 0.0)
+        fog_params: [f32; 4],         // x = env_start, y = env_end, z = rd_end, w = night_vision (0..1)
     }
 
     #[repr(C)]
@@ -82,6 +87,7 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         matcap_color: [f32; 4],   // rgb = matcap factor, w = rim_lift
         params0: [f32; 4],        // x = alpha_cutoff, y = alpha_mode, z = shading_shift, w = shading_toony
         params1: [f32; 4],        // x = rim_lighting_mix, y = outline_width_mode, z = outline_color_mode, w = outline_lighting_mix
+        extra_params: [f32; 4],   // x = surface_kind (0..4), y = metallic (reserved), z = roughness (reserved), w = ao
     }
 
     fn as_bytes<T>(value: &T) -> &[u8] {
@@ -121,6 +127,15 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
 
     fn calc_mip_levels(w: u32, h: u32) -> u32 {
         (32 - w.max(h).leading_zeros()).max(1)
+    }
+
+    fn srgb_to_linear_f32(c: f32) -> f32 {
+        let s = c.clamp(0.0, 1.0);
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
     }
 
     fn build_srgb_lut() -> [f32; 256] {
@@ -362,6 +377,11 @@ struct FrameUniform {
     ambient_rgb: vec4<f32>,
     depth_params: vec4<f32>,
     viewport_shadow: vec4<f32>,
+    sky_light_tint: vec4<f32>,
+    block_light_info: vec4<f32>,
+    sunrise_nv: vec4<f32>,
+    fog_color_water: vec4<f32>,
+    fog_params: vec4<f32>,
 };
 
 struct MaterialUniform {
@@ -373,6 +393,7 @@ struct MaterialUniform {
     matcap_color: vec4<f32>,   // rgb = matcap factor, w = rim_lift
     params0: vec4<f32>,        // x = alpha_cutoff, y = alpha_mode, z = shading_shift, w = shading_toony
     params1: vec4<f32>,        // x = rim_lighting_mix, y = outline_width_mode, z = outline_color_mode, w = outline_lighting_mix
+    extra_params: vec4<f32>,   // x = surface_kind (0..4), y = metallic, z = roughness, w = ao
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniform;
@@ -413,6 +434,7 @@ struct OutlineVsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) width_mask: f32,
+    @location(2) rel_pos: vec3<f32>,
 };
 
 struct ShadowVsOut {
@@ -484,6 +506,7 @@ fn vs_outline(v: VsIn) -> OutlineVsOut {
     out.clip_pos = frame.view_proj * vec4<f32>(rel_pos, 1.0);
     out.uv = v.uv;
     out.width_mask = width_mask;
+    out.rel_pos = rel_pos;
     return out;
 }
 
@@ -552,6 +575,41 @@ fn apply_bump_normal(
     return select(n_geom, perturbed / max(p_len, 1e-5), p_len > 1e-5);
 }
 
+fn apply_world_fog(color: vec3<f32>, rel_pos: vec3<f32>) -> vec3<f32> {
+    let dist = length(rel_pos);
+    let fog_col = frame.fog_color_water.rgb;
+    let underwater = frame.fog_color_water.w;
+    let env_start = frame.fog_params.x;
+    let env_end = frame.fog_params.y;
+    let rd_end = frame.fog_params.z;
+
+    var res = color;
+    if (underwater > 0.5) {
+        let water_tint = mix(
+            vec3<f32>(0.24, 0.62, 0.72),
+            max(fog_col, vec3<f32>(0.04, 0.16, 0.24)),
+            0.55,
+        );
+        res = res * mix(vec3<f32>(1.0), water_tint * 1.15, 0.32);
+        let w_start = select(0.5, min(env_start, 2.0), env_end > env_start);
+        let w_end = select(18.0, min(env_end, 24.0), env_end > env_start);
+        let water_fog_t = smoothstep(w_start, max(w_end, w_start + 0.1), dist) * 0.85;
+        res = mix(res, fog_col, clamp(water_fog_t, 0.0, 0.88));
+    } else {
+        var f_start = env_start;
+        var f_end = env_end;
+        if (f_end <= f_start && rd_end > 1.0) {
+            f_start = rd_end * 0.75;
+            f_end = rd_end;
+        }
+        if (f_end > f_start) {
+            let fog_t = smoothstep(f_start, f_end, dist);
+            res = mix(res, fog_col, fog_t);
+        }
+    }
+    return res;
+}
+
 fn shade_mtoon_full(
     base_rgb: vec3<f32>,
     shade_rgb: vec3<f32>,
@@ -566,17 +624,25 @@ fn shade_mtoon_full(
 ) -> vec3<f32> {
     let n = apply_bump_normal(normal_in, tangent_in, nmap_sample, face_factor, is_front);
     let v = normalize(-rel_pos + vec3<f32>(0.0, 0.0, 1e-5));
-    let light_level = frame.sun_dir_light.w;
-    let day_t = clamp((light_level - 0.42) / 0.58, 0.0, 1.0);
-    let world_scale = mix(0.76, 1.04, day_t);
-    let tod_tint = mix(vec3<f32>(0.88, 0.92, 1.02), vec3<f32>(1.0, 1.0, 1.0), day_t);
 
-    // Blend Minecraft sun key with an upper-front camera-assisted fill so backlit/night poses stay luminous
+    let day_t = clamp(frame.sun_dir_light.w, 0.0, 1.0);
+    let sky_l = clamp(frame.sky_light_tint.w, 0.0, 1.0);
+    let blk_l = clamp(frame.block_light_info.w, 0.0, 1.0);
+    let nv = clamp(frame.fog_params.w, 0.0, 1.0);
+
+    // True world sun/moon key direction with minimal camera-assisted stabilization
     let sun_l = normalize(frame.sun_dir_light.xyz + vec3<f32>(0.0, 1e-4, 0.0));
     let cam_key = normalize(v + vec3<f32>(0.15, 0.45, 0.0));
-    let l = normalize(mix(sun_l, cam_key, mix(0.62, 0.28, day_t)));
+    let l = normalize(mix(sun_l, cam_key, mix(0.16, 0.05, day_t)));
     let ndotl = dot(n, l);
     let ndotv = clamp(dot(n, v), 0.0, 1.0);
+
+    // Per-material semantic surface classification
+    let surf_kind = mat.extra_params.x;
+    let is_eye = abs(surf_kind - 3.0) < 0.5;
+    let is_hair = abs(surf_kind - 2.0) < 0.5;
+    let is_metal = abs(surf_kind - 4.0) < 0.5;
+    let is_skin = !is_eye && !is_hair && !is_metal && ((abs(surf_kind - 1.0) < 0.5) || (face_factor > 0.3));
 
     // Per-material canonical MToon linearstep cel ramp
     let half_w = max(1.0 - mat.params0.w, 0.04);
@@ -584,28 +650,123 @@ fn shade_mtoon_full(
     var cel = clamp((ndotl + mat.params0.z + eff_half_w) / (2.0 * eff_half_w), 0.0, 1.0);
     // Gentle anti-black-shadow guard on face vertices (keeps face cohesive with body skin)
     cel = mix(cel, max(cel, 0.22), 0.25 * face_factor);
+    if (is_eye) {
+        // Keep sclera & iris clear and luminous under mild backlight
+        cel = max(cel, 0.45);
+    }
 
+    // Respect original material shade_color hue (floor 0.28 prevents crushed black without whitewashing)
     let lit_albedo = base_rgb * mat.base_color.rgb;
-    let raw_shade = mix(clamp(mat.shade_color.rgb, vec3<f32>(0.38), vec3<f32>(1.0)), vec3<f32>(1.0), 0.18);
+    let raw_shade = max(mat.shade_color.rgb, vec3<f32>(0.28));
     let shade_albedo = shade_rgb * raw_shade;
 
-    // Hemisphere ambient (sky from above + warm ground bounce from below)
+    // Normalized sky & ambient chromaticity (preserves real biome/dimension/time tint without double-darkening)
+    let raw_sky_col = frame.sky_light_tint.rgb;
+    let raw_sky_max = max(max(raw_sky_col.r, raw_sky_col.g), raw_sky_col.b);
+    let sky_hue = select(vec3<f32>(1.0), raw_sky_col / max(raw_sky_max, 1e-4), raw_sky_max > 1e-3);
+
+    let amb_raw = frame.ambient_rgb.rgb;
+    let amb_max = max(max(amb_raw.r, amb_raw.g), amb_raw.b);
+    let amb_hue = select(vec3<f32>(0.88, 0.92, 1.0), amb_raw / max(amb_max, 1e-4), amb_max > 1e-3);
+
+    // Sky color temperature: crisp moonlight at night -> warm-neutral sun by day -> golden-orange at sunrise/sunset
+    let day_sky_col = mix(vec3<f32>(1.0, 0.99, 0.96), sky_hue, 0.35);
+    var sky_dir_col = mix(vec3<f32>(0.78, 0.86, 1.0), day_sky_col, smoothstep(0.15, 0.75, day_t));
+    let sunrise_str = clamp(frame.sunrise_nv.w, 0.0, 1.0) * smoothstep(0.05, 0.35, sky_l);
+    let sunrise_tint = mix(vec3<f32>(1.0, 0.62, 0.34), max(frame.sunrise_nv.rgb, vec3<f32>(0.0)), 0.60);
+    sky_dir_col = mix(sky_dir_col, sunrise_tint, sunrise_str * 0.55);
+
+    // Layered world brightness: night/cave floor 0.52 (0.88 w/ night vision), daytime cap ~0.98
+    let sky_contrib = max(sky_l, 0.08);
+    let min_floor = mix(0.52, 0.88, nv);
+    let sky_scale = mix(min_floor, 0.98, clamp((sky_contrib - 0.08) / 0.92, 0.0, 1.0));
+
+    // Hemisphere ambient (sky hemisphere + warm ground bounce + gentle character fill)
     let hemi_t = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-    let sky_tint = clamp(frame.ambient_rgb.rgb, vec3<f32>(0.72, 0.74, 0.78), vec3<f32>(1.05, 1.05, 1.08));
-    let ground_bounce = vec3<f32>(0.78, 0.72, 0.68);
-    let hemi = mix(ground_bounce, sky_tint, hemi_t);
+    let sky_hemi = mix(sky_dir_col, amb_hue, 0.45);
+    let ground_bounce = mix(vec3<f32>(0.68, 0.62, 0.64), vec3<f32>(0.84, 0.74, 0.66), day_t);
+    let hemi = mix(ground_bounce, sky_hemi, hemi_t);
 
-    let cam_fill = 0.09 + 0.14 * ndotv;
-    let lit_light = mix(vec3<f32>(1.0, 1.0, 1.0), sky_tint, 0.14) + vec3<f32>(cam_fill * 0.08);
-    var shadow_light = mix(vec3<f32>(0.80, 0.78, 0.84), hemi * vec3<f32>(0.90, 0.88, 0.93), 0.55)
-        + vec3<f32>(cam_fill * 0.22);
-    shadow_light = mix(shadow_light, vec3<f32>(0.86, 0.83, 0.85), 0.08 * face_factor);
+    let char_fill = 0.16 * (0.55 + 0.45 * ndotv);
+    let lit_light = sky_dir_col * 0.96 + vec3<f32>(char_fill * 0.30);
+    var shadow_light = hemi * 0.96 + vec3<f32>(char_fill);
+    // Gentle backlit face lift so face stays luminous without turning grey
+    shadow_light = mix(shadow_light, max(shadow_light, vec3<f32>(0.84, 0.80, 0.82)), 0.32 * face_factor);
+    if (is_eye) {
+        shadow_light = max(shadow_light, vec3<f32>(0.88, 0.89, 0.92));
+    }
 
-    let diffuse = mix(
-        shade_albedo * min(shadow_light, vec3<f32>(0.96)),
-        lit_albedo * min(lit_light, vec3<f32>(1.08)),
+    let sky_diffuse = mix(
+        shade_albedo * min(shadow_light, vec3<f32>(0.98)),
+        lit_albedo * min(lit_light, vec3<f32>(1.02)),
         cel,
-    ) * world_scale * tod_tint;
+    ) * sky_scale;
+
+    // Omnidirectional warm torch / block light
+    let block_contrib = blk_l * blk_l;
+    let block_rgb = frame.block_light_info.rgb;
+    let torch_albedo = mix(shade_albedo, lit_albedo, 0.65 + 0.25 * ndotv);
+    let torch_diffuse = torch_albedo * block_rgb * block_contrib * mix(0.64, 0.18, sky_l);
+
+    var diffuse = min(
+        sky_diffuse + torch_diffuse,
+        max(lit_albedo, vec3<f32>(0.01)) * 1.08 + vec3<f32>(0.05),
+    );
+    let env_lum = clamp(sky_scale + block_contrib * 0.45, 0.25, 1.0);
+
+    // Shadow border SSS / chromatic terminator tint (scaled by env brightness so dark areas never glow)
+    let sss_band = exp(-pow((cel - 0.48) * 5.0, 2.0)) * (1.0 - abs(cel * 2.0 - 1.0) * 0.25);
+    let env_light_str = clamp(sky_scale + block_contrib * 0.45, 0.0, 1.02);
+    if (is_skin) {
+        let sss_col = lit_albedo * vec3<f32>(1.05, 0.52, 0.38) * sky_dir_col * env_light_str;
+        diffuse = mix(diffuse, sss_col, sss_band * 0.28);
+    } else if (is_hair) {
+        let luma = dot(lit_albedo, vec3<f32>(0.299, 0.587, 0.114));
+        let sat_hair = max(mix(vec3<f32>(luma), lit_albedo, 1.45), vec3<f32>(0.0))
+            * vec3<f32>(1.06, 0.94, 0.88)
+            * sky_dir_col
+            * env_light_str;
+        diffuse = mix(diffuse, sat_hair, sss_band * 0.14);
+    } else if (!is_eye && !is_metal) {
+        let luma = dot(lit_albedo, vec3<f32>(0.299, 0.587, 0.114));
+        let sat_cloth = max(mix(vec3<f32>(luma), lit_albedo, 1.40), vec3<f32>(0.0))
+            * sky_dir_col
+            * env_light_str;
+        diffuse = mix(diffuse, sat_cloth, sss_band * 0.10);
+    }
+
+    // Per-material stylized specular: Hair Kajiya-Kay Angel Ring, Eye catchlight, Metal hard-edge highlight
+    let h = normalize(l + v + vec3<f32>(0.0, 1e-5, 0.0));
+    let ndoth = clamp(dot(n, h), 0.0, 1.0);
+    var spec_total = vec3<f32>(0.0);
+    if (is_hair) {
+        let up_ref = vec3<f32>(0.0, 1.0, 0.0);
+        let up_proj = up_ref - n * dot(up_ref, n);
+        let up_len = length(up_proj);
+        let hair_dir = select(
+            normalize(vec3<f32>(0.0, 0.0, 1.0) - n * n.z + vec3<f32>(1e-5, 0.0, 0.0)),
+            up_proj / max(up_len, 1e-5),
+            up_len > 1e-3,
+        );
+        let t_shift = normalize(hair_dir + n * 0.22);
+        let dot_th = dot(t_shift, h);
+        let sin_th = sqrt(max(1.0 - dot_th * dot_th, 0.0));
+        let crown_fade = 1.0 - smoothstep(0.88, 0.98, abs(n.y));
+        let lit_mask = smoothstep(-0.15, 0.45, ndotl);
+        let ring_primary = smoothstep(0.935, 0.965, pow(sin_th, 28.0)) * lit_mask;
+        let ring_secondary = pow(sin_th, 9.0) * 0.18 * (0.35 + 0.65 * lit_mask);
+        let primary_col = mix(lit_albedo * 1.35 + vec3<f32>(0.22), vec3<f32>(1.0, 0.98, 0.95), 0.45) * sky_dir_col;
+        let secondary_col = (lit_albedo * 1.2 + vec3<f32>(0.08)) * sky_dir_col;
+        let hair_spec_scale = env_lum * mix(0.42, 0.92, day_t) * crown_fade;
+        spec_total = (primary_col * ring_primary * 0.42 + secondary_col * ring_secondary) * hair_spec_scale;
+    } else if (is_eye) {
+        let eye_spec = smoothstep(0.985, 0.995, ndoth) * 0.35;
+        spec_total = vec3<f32>(1.0, 0.99, 0.98) * eye_spec * env_lum;
+    } else if (is_metal) {
+        let metal_spec = smoothstep(0.88, 0.93, ndoth) * 0.45;
+        let metal_col = mix(vec3<f32>(1.0, 0.98, 0.94), lit_albedo * 1.35 + vec3<f32>(0.15), 0.45) * sky_dir_col;
+        spec_total = metal_col * metal_spec * env_lum;
+    }
 
     // MatCap (_SphereAdd)
     let cam_up_raw = vec3<f32>(frame.view_proj[0][1], frame.view_proj[1][1], frame.view_proj[2][1]);
@@ -620,28 +781,36 @@ fn shade_mtoon_full(
         0.5 - dot(view_up, n) * 0.495,
     );
     let matcap_sample = textureSample(matcap_tex, matcap_smp, matcap_uv).rgb;
-    let matcap = matcap_sample * mat.matcap_color.rgb * mix(0.35, 1.0, world_scale);
+    let matcap = matcap_sample * mat.matcap_color.rgb * mix(0.22, 0.95, env_lum);
 
     // Material MToon parametric rim light
     let mtoon_fresnel = pow(
         clamp(1.0 - ndotv + mat.matcap_color.w, 0.0, 1.0),
         clamp(mat.rim_color.w, 0.5, 100.0),
     );
+    let rim_env_light = lit_light * sky_scale + block_rgb * block_contrib * 0.50;
     let mtoon_rim = mtoon_fresnel
         * mat.rim_color.rgb
         * rim_tex_rgb
-        * mix(vec3<f32>(1.0), lit_light * world_scale, mat.params1.x);
+        * mix(vec3<f32>(1.0), rim_env_light, mat.params1.x);
 
     // Stylized anime directional Fresnel rim for crisp silhouette separation
     let anime_fresnel = pow(clamp(1.0 - ndotv, 0.0, 1.0), 3.6);
     let rim_dir = smoothstep(-0.25, 0.75, ndotl) * 0.65 + smoothstep(-0.10, 0.85, n.y) * 0.35;
-    let anime_rim_col = mix(sky_tint, vec3<f32>(1.0, 0.96, 0.91), 0.45);
-    let anime_rim = anime_fresnel * rim_dir * anime_rim_col * 0.22 * world_scale * mix(0.55, 1.0, day_t) * mix(1.0, 0.50, face_factor);
+    let anime_rim_col = mix(sky_dir_col, vec3<f32>(1.0, 0.96, 0.91), 0.35);
+    let anime_rim = anime_fresnel
+        * rim_dir
+        * anime_rim_col
+        * 0.20
+        * env_lum
+        * mix(0.35, 1.0, day_t)
+        * mix(1.0, 0.50, face_factor);
 
     // Emission (_EmissionMap) — unattenuated by world light
     let emission = emission_tex_rgb * mat.emission_color.rgb;
 
-    let lit_total = diffuse + matcap + mtoon_rim + anime_rim + emission;
+    var lit_total = diffuse + spec_total + matcap + mtoon_rim + anime_rim + emission;
+    lit_total = apply_world_fog(lit_total, rel_pos);
     let hurt = clamp(frame.ambient_rgb.w, 0.0, 0.85);
     return mix(lit_total, vec3<f32>(0.92, 0.08, 0.08), hurt);
 }
@@ -746,10 +915,21 @@ fn fs_outline(in: OutlineVsOut) -> @location(0) vec4<f32> {
     if (mat.params0.y > 0.5 && col_a < mat.params0.x) {
         discard;
     }
-    let light_level = frame.sun_dir_light.w;
-    let day_t = clamp((light_level - 0.42) / 0.58, 0.0, 1.0);
-    let world_scale = mix(0.76, 1.04, day_t);
-    let tod_tint = mix(vec3<f32>(0.88, 0.92, 1.02), vec3<f32>(1.0, 1.0, 1.0), day_t);
+    let day_t = clamp(frame.sun_dir_light.w, 0.0, 1.0);
+    let sky_l = clamp(frame.sky_light_tint.w, 0.0, 1.0);
+    let blk_l = clamp(frame.block_light_info.w, 0.0, 1.0);
+    let nv = clamp(frame.fog_params.w, 0.0, 1.0);
+    let sky_contrib = max(sky_l, 0.08);
+    let min_floor = mix(0.52, 0.88, nv);
+    let sky_scale = mix(min_floor, 0.98, clamp((sky_contrib - 0.08) / 0.92, 0.0, 1.0));
+    var sky_col = mix(vec3<f32>(0.78, 0.86, 1.0), vec3<f32>(1.0, 0.99, 0.96), smoothstep(0.15, 0.75, day_t));
+    let sunrise_str = clamp(frame.sunrise_nv.w, 0.0, 1.0) * smoothstep(0.05, 0.35, sky_l);
+    let sunrise_tint = mix(vec3<f32>(1.0, 0.62, 0.34), max(frame.sunrise_nv.rgb, vec3<f32>(0.0)), 0.60);
+    sky_col = mix(sky_col, sunrise_tint, sunrise_str * 0.55);
+    let env_col = min(
+        sky_col * sky_scale + frame.block_light_info.rgb * (blk_l * blk_l) * mix(0.64, 0.18, sky_l),
+        vec3<f32>(1.02),
+    );
     let albedo = base.rgb * mat.base_color.rgb;
     var out_col = mat.outline_color.rgb;
     if (mat.params1.z > 0.5) {
@@ -759,7 +939,8 @@ fn fs_outline(in: OutlineVsOut) -> @location(0) vec4<f32> {
         // Soften harsh pure-black fixed outline colors toward darkened surface albedo
         out_col = mix(out_col, max(out_col, albedo * 0.26), 0.55);
     }
-    out_col = out_col * world_scale * tod_tint;
+    out_col = out_col * env_col;
+    out_col = apply_world_fog(out_col, in.rel_pos);
     let hurt = clamp(frame.ambient_rgb.w, 0.0, 0.85);
     out_col = mix(out_col, vec3<f32>(0.72, 0.06, 0.06), hurt);
     return vec4<f32>(out_col, 1.0);
@@ -792,7 +973,8 @@ fn fs_contact_shadow(in: ShadowVsOut) -> @location(0) vec4<f32> {
     let dist = sqrt(dist_sq);
     let radial = exp(-dist_sq * 3.0) * (1.0 - smoothstep(0.45, 1.0, dist));
     let vert = smoothstep(-0.48, -0.03, d.y) * (1.0 - smoothstep(0.05, 0.15, d.y));
-    let light_fade = mix(0.65, 1.0, clamp((frame.sun_dir_light.w - 0.42) / 0.58, 0.0, 1.0));
+    let shadow_lit = max(frame.sky_light_tint.w, frame.block_light_info.w);
+    let light_fade = mix(0.45, 1.0, clamp(shadow_lit, 0.0, 1.0));
     let alpha = clamp(radial * vert * frame.viewport_shadow.z * 0.44 * light_fade, 0.0, 0.55);
     if (alpha <= 0.002) {
         discard;
@@ -1447,6 +1629,7 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     m.outline_color_mode as f32,
                     m.outline_lighting_mix,
                 ],
+                extra_params: [m.surface_kind as f32, 0.0, 0.5, 1.0],
             };
             let mbuf = make_buffer(
                 world.device,
@@ -1580,30 +1763,83 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
 
-    // Compute camera-relative light factor from packed MC light (sky=bits 0..8, block=bits 8..16, 16x fixed-point)
-    let sky_l = ((prepared.packed_light & 0xFF) as f32 / 240.0).clamp(0.0, 1.0);
+    // Unpack MC light (sky=bits 0..8, block=bits 8..16, 16x fixed-point)
+    let sky_l_raw = ((prepared.packed_light & 0xFF) as f32 / 240.0).clamp(0.0, 1.0);
     let blk_l = (((prepared.packed_light >> 8) & 0xFF) as f32 / 240.0).clamp(0.0, 1.0);
-    let light_level = (sky_l * world.look.sky_light_factor.max(0.32))
-        .max(blk_l)
-        .clamp(0.42, 1.0);
+    let sky_factor = world.look.sky_light_factor.clamp(0.0, 1.0);
+    let sky_l_eff = (sky_l_raw * sky_factor).clamp(0.0, 1.0);
 
-    // Key light elevation protection: blend smoothly toward a soft overhead-front key direction
-    // when the sun is low or below the horizon.
-    let raw_lx = world.look.light_direction.x;
-    let raw_ly = world.look.light_direction.y;
-    let raw_lz = world.look.light_direction.z;
-    let raw_len = (raw_lx * raw_lx + raw_ly * raw_ly + raw_lz * raw_lz).sqrt();
+    // True world sun/moon key direction with low-angle elevation protection (y >= 0.22)
+    let l_dir = world.look.light_direction;
+    let l_len_sq = l_dir.x * l_dir.x + l_dir.y * l_dir.y + l_dir.z * l_dir.z;
+    let raw_l = if l_len_sq > 1e-4 {
+        l_dir
+    } else if world.look.sun_direction.y >= world.look.moon_direction.y {
+        world.look.sun_direction
+    } else {
+        world.look.moon_direction
+    };
+    let raw_len = (raw_l.x * raw_l.x + raw_l.y * raw_l.y + raw_l.z * raw_l.z).sqrt();
     let (sx, sy, sz) = if raw_len > 1e-4 {
-        (raw_lx / raw_len, raw_ly / raw_len, raw_lz / raw_len)
+        (raw_l.x / raw_len, raw_l.y / raw_len, raw_l.z / raw_len)
     } else {
         (0.35, 0.80, 0.48)
     };
-    let elev_blend = ((0.25 - sy) / 0.55).clamp(0.0, 1.0);
-    let lifted_y = sy.max(0.35);
-    let kx = sx * (1.0 - elev_blend) + 0.32 * elev_blend;
-    let ky = lifted_y * (1.0 - elev_blend) + 0.82 * elev_blend;
-    let kz = sz * (1.0 - elev_blend) + 0.48 * elev_blend;
-    let klen = (kx * kx + ky * ky + kz * kz).sqrt().max(1e-4);
+    let clamped_y = sy.max(0.22);
+    let klen = (sx * sx + clamped_y * clamped_y + sz * sz).sqrt().max(1e-4);
+    let (kx, ky, kz) = (sx / klen, clamped_y / klen, sz / klen);
+
+    // Linearize world sky/ambient/block/sunrise/fog colors
+    let sky_c = world.look.sky_light_color;
+    let sky_lin = [
+        srgb_to_linear_f32(sky_c[0]),
+        srgb_to_linear_f32(sky_c[1]),
+        srgb_to_linear_f32(sky_c[2]),
+    ];
+    let amb_c = world.look.ambient_light_color;
+    let amb_lin = [
+        srgb_to_linear_f32(amb_c[0]),
+        srgb_to_linear_f32(amb_c[1]),
+        srgb_to_linear_f32(amb_c[2]),
+    ];
+    let bl_raw = world.look.block_light_tint;
+    let bl_rgb = if bl_raw[0] + bl_raw[1] + bl_raw[2] > 1e-3 {
+        let r = srgb_to_linear_f32(bl_raw[0]);
+        let g = srgb_to_linear_f32(bl_raw[1]);
+        let b = srgb_to_linear_f32(bl_raw[2]);
+        let m = r.max(g).max(b).max(1e-4);
+        [r / m, g / m, b / m]
+    } else {
+        [1.0, 0.76, 0.48]
+    };
+    let sr = world.look.sunrise_color;
+    let sunrise_nv = [
+        srgb_to_linear_f32(sr[0]),
+        srgb_to_linear_f32(sr[1]),
+        srgb_to_linear_f32(sr[2]),
+        sr[3].clamp(0.0, 1.0),
+    ];
+    let fog_src = if world.look.underwater {
+        world.look.water_fog_color
+    } else {
+        [
+            world.look.fog_color[0],
+            world.look.fog_color[1],
+            world.look.fog_color[2],
+        ]
+    };
+    let fog_color_water = [
+        srgb_to_linear_f32(fog_src[0]),
+        srgb_to_linear_f32(fog_src[1]),
+        srgb_to_linear_f32(fog_src[2]),
+        if world.look.underwater { 1.0 } else { 0.0 },
+    ];
+    let fog_params = [
+        world.look.fog[0],
+        world.look.fog[1],
+        world.look.fog[3],
+        world.look.night_vision.clamp(0.0, 1.0),
+    ];
 
     let rel_x = (prepared.world_pos[0] - world.camera.x) as f32;
     let rel_y = (prepared.world_pos[1] - world.camera.y) as f32;
@@ -1643,11 +1879,11 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         view_proj: world.view_proj.to_cols_array_2d(),
         inv_view_proj,
         model_offset_scale: [rel_x, rel_y, rel_z, prepared.scale],
-        sun_dir_light: [kx / klen, ky / klen, kz / klen, light_level],
+        sun_dir_light: [kx, ky, kz, sky_factor],
         ambient_rgb: [
-            world.look.ambient_light_color[0].clamp(0.55, 1.1),
-            world.look.ambient_light_color[1].clamp(0.55, 1.1),
-            world.look.ambient_light_color[2].clamp(0.60, 1.1),
+            amb_lin[0],
+            amb_lin[1],
+            amb_lin[2],
             prepared.hurt_flash.clamp(0.0, 0.85),
         ],
         depth_params,
@@ -1657,6 +1893,11 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             shadow_strength,
             0.46 * prepared.scale,
         ],
+        sky_light_tint: [sky_lin[0], sky_lin[1], sky_lin[2], sky_l_eff],
+        block_light_info: [bl_rgb[0], bl_rgb[1], bl_rgb[2], blk_l],
+        sunrise_nv,
+        fog_color_water,
+        fog_params,
     };
 
     world

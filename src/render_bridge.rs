@@ -55,6 +55,7 @@ pub struct DrawMaterialData {
     pub alpha_cutoff: f32,
     pub double_sided: bool,
     pub render_queue: i32,
+    pub surface_kind: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -442,6 +443,7 @@ fn build_upload(model: &VrmModel, revision: u64) -> ModelUpload {
             alpha_cutoff: m.alpha_cutoff,
             double_sided: m.double_sided,
             render_queue: m.render_queue,
+            surface_kind: m.surface_kind.as_u32(),
         })
         .collect();
     let mat_count = model.materials.len().max(1);

@@ -54,9 +54,98 @@ impl VrmTexture {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SurfaceKind {
+    Cloth = 0,
+    FaceSkin = 1,
+    Hair = 2,
+    Eye = 3,
+    Metal = 4,
+}
+
+impl SurfaceKind {
+    pub fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+pub fn classify_surface_kind(name: &str) -> SurfaceKind {
+    let lower = name.to_ascii_lowercase();
+
+    // 1. Eye (exclude eyelashes / eyebrows)
+    let is_lash_or_brow = lower.contains("eyelash")
+        || lower.contains("eyebrow")
+        || lower.contains("lash")
+        || lower.contains("brow")
+        || name.contains('睫')
+        || name.contains('眉');
+    if !is_lash_or_brow
+        && (lower.contains("eyehighlight")
+            || lower.contains("iris")
+            || lower.contains("pupil")
+            || lower.contains("eye")
+            || name.contains('瞳')
+            || name.contains('眼')
+            || name.contains('目'))
+    {
+        return SurfaceKind::Eye;
+    }
+
+    // 2. Hair (CJK "头"/"頭" commonly names hair in converted anime/MMD models)
+    if lower.contains("hair")
+        || lower.contains("bang")
+        || lower.contains("ponytail")
+        || name.contains('髪')
+        || name.contains('发')
+        || name.contains('髮')
+        || name.contains('头')
+        || name.contains('頭')
+    {
+        return SurfaceKind::Hair;
+    }
+
+    // Check leather/metal before Skin so "皮靴"/"皮革" isn't misclassified by '皮'
+    let is_metal_or_glossy = lower.contains("metal")
+        || lower.contains("gold")
+        || lower.contains("silver")
+        || lower.contains("armor")
+        || lower.contains("gem")
+        || lower.contains("glass")
+        || lower.contains("leather")
+        || name.contains("金属")
+        || name.contains("金屬")
+        || name.contains("皮靴")
+        || name.contains("皮革");
+
+    // 3. Face / Skin
+    if !is_metal_or_glossy
+        && (lower.contains("face")
+            || lower.contains("skin")
+            || lower.contains("body")
+            || lower.contains("head")
+            || name.contains('脸')
+            || name.contains('臉')
+            || name.contains('肌')
+            || name.contains('皮')
+            || name.contains('体')
+            || name.contains('體'))
+    {
+        return SurfaceKind::FaceSkin;
+    }
+
+    // 4. Metal / Glossy
+    if is_metal_or_glossy {
+        return SurfaceKind::Metal;
+    }
+
+    SurfaceKind::Cloth
+}
+
 #[derive(Clone, Debug)]
 pub struct VrmMaterial {
     pub name: String,
+    pub surface_kind: SurfaceKind,
     pub base_color_factor: [f32; 4],
     pub shade_color_factor: [f32; 4],
     pub base_color_texture: Option<usize>,
@@ -96,6 +185,7 @@ impl Default for VrmMaterial {
     fn default() -> Self {
         Self {
             name: String::new(),
+            surface_kind: SurfaceKind::Cloth,
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             shade_color_factor: [0.86, 0.78, 0.76, 1.0],
             base_color_texture: None,
@@ -1495,6 +1585,7 @@ fn parse_materials(root: &JsonValue) -> Vec<VrmMaterial> {
         if mat.shade_texture.is_none() {
             mat.shade_texture = mat.base_color_texture;
         }
+        mat.surface_kind = classify_surface_kind(&mat.name);
         out.push(mat);
     }
     out
@@ -2660,11 +2751,11 @@ pub fn build_procedural_test_avatar() -> VrmModel {
         ..Default::default()
     };
     let materials = vec![
-        VrmMaterial { name: "skin".to_owned(), base_color_factor: [1.0, 0.87, 0.78, 1.0], ..outline_defaults.clone() }, // 0 skin
-        VrmMaterial { name: "blouse_cloth".to_owned(), base_color_factor: [0.95, 0.96, 1.0, 1.0], ..outline_defaults.clone() }, // 1 blouse
-        VrmMaterial { name: "skirt_cloth".to_owned(), base_color_factor: [0.22, 0.36, 0.68, 1.0], ..outline_defaults.clone() }, // 2 skirt / ribbon
-        VrmMaterial { name: "hair".to_owned(), base_color_factor: [0.28, 0.20, 0.42, 1.0], ..outline_defaults.clone() }, // 3 hair
-        VrmMaterial { name: "boots_shoe".to_owned(), base_color_factor: [0.16, 0.16, 0.20, 1.0], ..outline_defaults }, // 4 boots
+        VrmMaterial { name: "skin".to_owned(), surface_kind: SurfaceKind::FaceSkin, base_color_factor: [1.0, 0.87, 0.78, 1.0], ..outline_defaults.clone() }, // 0 skin
+        VrmMaterial { name: "blouse_cloth".to_owned(), surface_kind: SurfaceKind::Cloth, base_color_factor: [0.95, 0.96, 1.0, 1.0], ..outline_defaults.clone() }, // 1 blouse
+        VrmMaterial { name: "skirt_cloth".to_owned(), surface_kind: SurfaceKind::Cloth, base_color_factor: [0.22, 0.36, 0.68, 1.0], ..outline_defaults.clone() }, // 2 skirt / ribbon
+        VrmMaterial { name: "hair".to_owned(), surface_kind: SurfaceKind::Hair, base_color_factor: [0.28, 0.20, 0.42, 1.0], ..outline_defaults.clone() }, // 3 hair
+        VrmMaterial { name: "boots_shoe".to_owned(), surface_kind: SurfaceKind::Cloth, base_color_factor: [0.16, 0.16, 0.20, 1.0], ..outline_defaults }, // 4 boots
     ];
 
     let mut meshes = Vec::new();
