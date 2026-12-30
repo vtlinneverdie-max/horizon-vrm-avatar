@@ -64,6 +64,7 @@ impl XorShift32 {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct ResolvedExpressions {
+    neutral: Option<usize>,
     blink: Option<usize>,
     blink_left: Option<usize>,
     blink_right: Option<usize>,
@@ -73,6 +74,9 @@ struct ResolvedExpressions {
     sad: Option<usize>,
     surprised: Option<usize>,
     aa: Option<usize>,
+    ih: Option<usize>,
+    ou: Option<usize>,
+    ee: Option<usize>,
     oh: Option<usize>,
     look_left: Option<usize>,
     look_right: Option<usize>,
@@ -83,6 +87,7 @@ struct ResolvedExpressions {
 impl ResolvedExpressions {
     fn resolve(model: &VrmModel) -> Self {
         Self {
+            neutral: model.find_expression_index(StandardExpression::Neutral),
             blink: model.find_expression_index(StandardExpression::Blink),
             blink_left: model.find_expression_index(StandardExpression::BlinkLeft),
             blink_right: model.find_expression_index(StandardExpression::BlinkRight),
@@ -92,11 +97,37 @@ impl ResolvedExpressions {
             sad: model.find_expression_index(StandardExpression::Sad),
             surprised: model.find_expression_index(StandardExpression::Surprised),
             aa: model.find_expression_index(StandardExpression::Aa),
+            ih: model.find_expression_index(StandardExpression::Ih),
+            ou: model.find_expression_index(StandardExpression::Ou),
+            ee: model.find_expression_index(StandardExpression::Ee),
             oh: model.find_expression_index(StandardExpression::Oh),
             look_left: model.find_expression_index(StandardExpression::LookLeft),
             look_right: model.find_expression_index(StandardExpression::LookRight),
             look_up: model.find_expression_index(StandardExpression::LookUp),
             look_down: model.find_expression_index(StandardExpression::LookDown),
+        }
+    }
+
+    fn index_of(&self, kind: StandardExpression) -> Option<usize> {
+        match kind {
+            StandardExpression::Neutral => self.neutral,
+            StandardExpression::Blink => self.blink,
+            StandardExpression::BlinkLeft => self.blink_left,
+            StandardExpression::BlinkRight => self.blink_right,
+            StandardExpression::Happy => self.happy,
+            StandardExpression::Angry => self.angry,
+            StandardExpression::Sad => self.sad,
+            StandardExpression::Relaxed => self.relaxed,
+            StandardExpression::Surprised => self.surprised,
+            StandardExpression::Aa => self.aa,
+            StandardExpression::Ih => self.ih,
+            StandardExpression::Ou => self.ou,
+            StandardExpression::Ee => self.ee,
+            StandardExpression::Oh => self.oh,
+            StandardExpression::LookUp => self.look_up,
+            StandardExpression::LookDown => self.look_down,
+            StandardExpression::LookLeft => self.look_left,
+            StandardExpression::LookRight => self.look_right,
         }
     }
 }
@@ -152,6 +183,8 @@ pub struct ExpressionController {
 
     // Mode-B blendshape eye look-at weights (used when model lacks eye bones)
     eye_look: EyeLookWeights,
+    // Expression weights sampled from active .vrma / .glb animation clip
+    clip_expr_weights: Vec<(StandardExpression, f32)>,
 
     // Per-expression manual overrides and final output weights
     manual_overrides: Vec<Option<ManualOverride>>,
@@ -186,6 +219,7 @@ impl ExpressionController {
             prev_attack_swing: false,
             attack_pulse_elapsed: None,
             eye_look: EyeLookWeights::ZERO,
+            clip_expr_weights: Vec::new(),
             manual_overrides: Vec::new(),
             weights: Vec::new(),
         }
@@ -218,6 +252,7 @@ impl ExpressionController {
         self.prev_attack_swing = false;
         self.attack_pulse_elapsed = None;
         self.eye_look = EyeLookWeights::ZERO;
+        self.clip_expr_weights.clear();
 
         self.weights.fill(0.0);
     }
@@ -265,6 +300,14 @@ impl ExpressionController {
     /// Sets Mode-B blendshape eye look-at weights (called when `!model.humanoid.has_eyes()`).
     pub fn set_eye_look(&mut self, weights: EyeLookWeights) {
         self.eye_look = weights;
+    }
+
+    /// Sets expression weights sampled from the active `.vrma` / `.glb` clip for fusion.
+    pub fn set_clip_expressions(&mut self, weights: &[(StandardExpression, f32)]) {
+        self.clip_expr_weights.clear();
+        if !weights.is_empty() {
+            self.clip_expr_weights.extend_from_slice(weights);
+        }
     }
 
     /// Returns the most recently evaluated blink weight (`0.0..=1.0`).
@@ -465,7 +508,31 @@ impl ExpressionController {
             self.attack_pulse_elapsed = None;
         }
 
-        // 3. Apply manual overrides for all non-blink slots (takes priority over auto for that slot).
+        // 2b. Fuse expression weights from active .vrma / .glb clip (max-blend with auto layer).
+        let mut clip_blink = 0.0_f32;
+        let mut clip_blink_l = 0.0_f32;
+        let mut clip_blink_r = 0.0_f32;
+        if !self.clip_expr_weights.is_empty() {
+            for i in 0..self.clip_expr_weights.len() {
+                let (kind, raw_w) = self.clip_expr_weights[i];
+                let w = raw_w.clamp(0.0, 1.0);
+                if w <= 1e-4 {
+                    continue;
+                }
+                match kind {
+                    StandardExpression::Blink => clip_blink = clip_blink.max(w),
+                    StandardExpression::BlinkLeft => clip_blink_l = clip_blink_l.max(w),
+                    StandardExpression::BlinkRight => clip_blink_r = clip_blink_r.max(w),
+                    other => {
+                        if let Some(idx) = self.resolved.index_of(other) {
+                            self.accumulate_weight(idx, w);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Apply manual overrides for all non-blink slots (takes priority over auto & clip for that slot).
         let blink_idx = self.resolved.blink;
         let blink_l_idx = self.resolved.blink_left;
         let blink_r_idx = self.resolved.blink_right;
@@ -492,7 +559,10 @@ impl ExpressionController {
         let surprised_w = self.resolved.surprised.map_or(0.0, |i| self.weights[i]);
         let eye_override = (happy_w + relaxed_w + sad_w * 0.5 + surprised_w * 0.6).clamp(0.0, 1.0);
         let effective_auto_blink = raw_blink * (1.0 - eye_override * 0.85);
-        let auto_blink_total = effective_auto_blink.max(hurt_blink).max(death_blink);
+        let auto_blink_total = effective_auto_blink
+            .max(hurt_blink)
+            .max(death_blink)
+            .max(clip_blink);
 
         // 5. Write final blink weight(s), honoring manual blink overrides if present.
         if let Some(bi) = blink_idx {
@@ -502,25 +572,32 @@ impl ExpressionController {
                 None => auto_blink_total,
             };
             self.weights[bi] = final_w.clamp(0.0, 1.0);
-            // Also honor independent manual BlinkLeft / BlinkRight if user set them.
+            // Also honor independent manual or clip BlinkLeft / BlinkRight.
             if let Some(li) = blink_l_idx {
-                if let Some(m) = self.manual_overrides[li] {
-                    self.weights[li] = m.effective_weight().clamp(0.0, 1.0);
-                }
+                let w = match self.manual_overrides[li] {
+                    Some(m) if m.fade_elapsed.is_none() => m.effective_weight(),
+                    Some(m) => clip_blink_l.max(m.effective_weight()),
+                    None => clip_blink_l,
+                };
+                self.weights[li] = w.clamp(0.0, 1.0);
             }
             if let Some(ri) = blink_r_idx {
-                if let Some(m) = self.manual_overrides[ri] {
-                    self.weights[ri] = m.effective_weight().clamp(0.0, 1.0);
-                }
+                let w = match self.manual_overrides[ri] {
+                    Some(m) if m.fade_elapsed.is_none() => m.effective_weight(),
+                    Some(m) => clip_blink_r.max(m.effective_weight()),
+                    None => clip_blink_r,
+                };
+                self.weights[ri] = w.clamp(0.0, 1.0);
             }
         } else {
             // Fallback for models that only define BlinkLeft + BlinkRight without Blink.
-            for opt_i in [blink_l_idx, blink_r_idx] {
+            for (opt_i, clip_side) in [(blink_l_idx, clip_blink_l), (blink_r_idx, clip_blink_r)] {
                 if let Some(idx) = opt_i {
+                    let base = auto_blink_total.max(clip_side);
                     let final_w = match self.manual_overrides[idx] {
                         Some(m) if m.fade_elapsed.is_none() => m.effective_weight(),
-                        Some(m) => auto_blink_total.max(m.effective_weight()),
-                        None => auto_blink_total,
+                        Some(m) => base.max(m.effective_weight()),
+                        None => base,
                     };
                     self.weights[idx] = final_w.clamp(0.0, 1.0);
                 }

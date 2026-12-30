@@ -567,6 +567,10 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
         is_falling: s.kinematics.is_falling,
         landing_impulse: s.kinematics.landing_impulse,
         horiz_speed,
+        local_vel: [s.kinematics.local_vel.x, s.kinematics.local_vel.y],
+        local_accel: [s.kinematics.local_accel.x, s.kinematics.local_accel.y],
+        body_yaw_vel: s.kinematics.body_yaw_vel,
+        distance_traveled: s.kinematics.distance_traveled,
         sdk_velocity,
         vanilla_right_arm: vanilla_pose.map(|v| v.right_arm_rot),
         vanilla_left_arm: vanilla_pose.map(|v| v.left_arm_rot),
@@ -618,6 +622,7 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
         None
     };
     expr_ctrl.set_eye_look(anim_ctrl.eye_look_expressions(model));
+    expr_ctrl.set_clip_expressions(anim_ctrl.clip_expr_weights());
     let expr_weights = expr_ctrl.update(model, &pose, kinematics, dt_sec);
     let morph_uploads = morph_state.evaluate_morphs(model, expr_weights, needs_full_upload);
 

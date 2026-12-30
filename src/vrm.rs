@@ -544,6 +544,38 @@ pub enum StandardExpression {
 }
 
 impl StandardExpression {
+    pub const ALL: [Self; 18] = [
+        Self::Neutral,
+        Self::Blink,
+        Self::BlinkLeft,
+        Self::BlinkRight,
+        Self::Happy,
+        Self::Angry,
+        Self::Sad,
+        Self::Relaxed,
+        Self::Surprised,
+        Self::Aa,
+        Self::Ih,
+        Self::Ou,
+        Self::Ee,
+        Self::Oh,
+        Self::LookUp,
+        Self::LookDown,
+        Self::LookLeft,
+        Self::LookRight,
+    ];
+
+    /// Parses a VRM 0.x / 1.0 / VRMA preset expression name into a `StandardExpression`.
+    pub fn from_preset_name(name: &str) -> Option<Self> {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.canonical_keys().iter().any(|&k| k == lower))
+    }
+
     fn canonical_keys(self) -> &'static [&'static str] {
         match self {
             Self::Neutral => &["neutral"],

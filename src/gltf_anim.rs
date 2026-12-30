@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::anim::{
     PoseInput, ProceduralDampState, apply_breathing_overlay, apply_distributed_look_at,
-    detect_attack_swing, evaluate_procedural_pose,
+    apply_inertia_and_impact_overlay, detect_attack_swing, evaluate_procedural_pose,
 };
 use crate::hand_pose::{
     HandPoseController, hand_bones_contains, is_left_finger_bone_name, is_right_finger_bone_name,
@@ -16,7 +16,10 @@ use crate::hand_pose::{
 use crate::look_at::{EyeLookController, EyeLookWeights};
 use crate::json::JsonValue;
 use crate::math::{Mat4, Quat, Vec3};
-use crate::vrm::{GltfReader, VrmModel, VrmNode, VrmVersion, build_topo_order, extract_glb_chunks, parse_nodes};
+use crate::vrm::{
+    GltfReader, StandardExpression, VrmModel, VrmNode, VrmVersion, build_topo_order,
+    extract_glb_chunks, parse_nodes,
+};
 
 pub const DEFAULT_CROSS_FADE_SEC: f32 = 0.15;
 
@@ -32,6 +35,10 @@ pub enum TrackValues {
     Translation(Vec<Vec3>),
     Rotation(Vec<Quat>),
     Scale(Vec<Vec3>),
+    Weights {
+        values: Vec<f32>,
+        target_count: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -50,7 +57,7 @@ pub struct GltfClip {
 }
 
 /// Parses `animations[]` from a glTF 2.0 JSON + BIN chunk pair.
-/// Only `translation`, `rotation`, and `scale` tracks are loaded (`weights` are skipped).
+/// Loads `translation`, `rotation`, `scale`, and morph-target `weights` tracks.
 pub fn parse_gltf_animations(gltf: &GltfReader<'_>, node_count: usize) -> Vec<GltfClip> {
     let Some(anims) = gltf.root.get("animations").and_then(JsonValue::as_array) else {
         return Vec::new();
@@ -93,7 +100,7 @@ pub fn parse_gltf_animations(gltf: &GltfReader<'_>, node_count: usize) -> Vec<Gl
             let Some(path) = target.get("path").and_then(JsonValue::as_str) else {
                 continue;
             };
-            if !matches!(path, "translation" | "rotation" | "scale") {
+            if !matches!(path, "translation" | "rotation" | "scale" | "weights") {
                 continue;
             }
 
@@ -179,6 +186,26 @@ pub fn parse_gltf_animations(gltf: &GltfReader<'_>, node_count: usize) -> Vec<Gl
                         })
                         .collect();
                     TrackValues::Rotation(quats)
+                }
+                "weights" => {
+                    let Some(raw) = gltf.read_scalar_f32_accessor(out_acc) else {
+                        continue;
+                    };
+                    if raw.is_empty() || raw.len() % min_values != 0 {
+                        continue;
+                    }
+                    let target_count = raw.len() / min_values;
+                    if target_count == 0 {
+                        continue;
+                    }
+                    let vals: Vec<f32> = raw
+                        .into_iter()
+                        .map(|w| if w.is_finite() { w } else { 0.0 })
+                        .collect();
+                    TrackValues::Weights {
+                        values: vals,
+                        target_count,
+                    }
                 }
                 _ => continue,
             };
@@ -298,6 +325,67 @@ fn sample_quat(times: &[f32], values: &[Quat], interpolation: Interpolation, t: 
                 h00 * p0.w + h10 * dt * out0.w + h01 * sign * p1.w + h11 * dt * sign * in1.w,
             )
             .normalize()
+        }
+    }
+}
+
+fn sample_weights(
+    times: &[f32],
+    values: &[f32],
+    target_count: usize,
+    interpolation: Interpolation,
+    t: f32,
+    out: &mut Vec<f32>,
+) {
+    out.clear();
+    if times.is_empty() || values.is_empty() || target_count == 0 {
+        return;
+    }
+    let (i0, i1, u, dt) = find_keyframe_span(times, t);
+    out.resize(target_count, 0.0);
+    match interpolation {
+        Interpolation::Step => {
+            let base = i0 * target_count;
+            if base + target_count <= values.len() {
+                out.copy_from_slice(&values[base..base + target_count]);
+            }
+        }
+        Interpolation::Linear => {
+            let base0 = i0 * target_count;
+            let base1 = i1 * target_count;
+            if base0 + target_count <= values.len() && base1 + target_count <= values.len() {
+                if i0 == i1 {
+                    out.copy_from_slice(&values[base0..base0 + target_count]);
+                } else {
+                    for k in 0..target_count {
+                        let a = values[base0 + k];
+                        let b = values[base1 + k];
+                        out[k] = a + (b - a) * u;
+                    }
+                }
+            }
+        }
+        Interpolation::CubicSpline => {
+            let v0 = (i0 * 3 + 1) * target_count;
+            if i0 == i1 {
+                if v0 + target_count <= values.len() {
+                    out.copy_from_slice(&values[v0..v0 + target_count]);
+                }
+                return;
+            }
+            let out0 = (i0 * 3 + 2) * target_count;
+            let in1 = (i1 * 3) * target_count;
+            let v1 = (i1 * 3 + 1) * target_count;
+            if v1 + target_count <= values.len() {
+                let (h00, h10, h01, h11) = hermite_basis(u);
+                for k in 0..target_count {
+                    let p0 = values[v0 + k];
+                    let m0 = values[out0 + k] * dt;
+                    let p1 = values[v1 + k];
+                    let m1 = values[in1 + k] * dt;
+                    out[k] = p0 * h00 + m0 * h10 + p1 * h01 + m1 * h11;
+                }
+            }
         }
     }
 }
@@ -705,6 +793,8 @@ pub struct VrmaClip {
     pub clip: GltfClip,
     /// Canonical VRM 1.0 bone name -> VRMA node index.
     pub humanoid_nodes: BTreeMap<String, usize>,
+    /// `VRMC_vrm_animation.expressions.preset` -> `(StandardExpression, node_index)`.
+    pub expression_nodes: Vec<(StandardExpression, usize)>,
     pub rest_local_rots: Vec<Quat>,
     pub parent_rest_world_rots: Vec<Quat>,
     pub hips_node: Option<usize>,
@@ -791,6 +881,24 @@ pub fn parse_vrma_bytes(bytes: &[u8], file_name: String) -> Result<Vec<VrmaClip>
         return Err("VRMA missing VRMC_vrm_animation.humanoid.humanBones".to_owned());
     }
 
+    let mut expression_nodes = Vec::new();
+    if let Some(presets) = root
+        .get("extensions")
+        .and_then(|e| e.get("VRMC_vrm_animation"))
+        .and_then(|a| a.get("expressions"))
+        .and_then(|ex| ex.get("preset"))
+        .and_then(JsonValue::as_object)
+    {
+        for (expr_name, val) in presets {
+            if let Some(std_expr) = StandardExpression::from_preset_name(expr_name)
+                && let Some(node) = val.get("node").and_then(JsonValue::as_usize)
+                && node < nodes.len()
+            {
+                expression_nodes.push((std_expr, node));
+            }
+        }
+    }
+
     let (rest_world_mats, parent_rest_world_rots) = compute_nodes_rest_world(&nodes, &topo_order);
     let rest_local_rots: Vec<Quat> = nodes.iter().map(|n| n.rest_rotation.normalize()).collect();
 
@@ -843,6 +951,7 @@ pub fn parse_vrma_bytes(bytes: &[u8], file_name: String) -> Result<Vec<VrmaClip>
             file_name: file_name.clone(),
             clip,
             humanoid_nodes: humanoid_nodes.clone(),
+            expression_nodes: expression_nodes.clone(),
             rest_local_rots: rest_local_rots.clone(),
             parent_rest_world_rots: parent_rest_world_rots.clone(),
             hips_node,
@@ -1207,6 +1316,9 @@ pub struct AnimController {
     hand_ctrl: HandPoseController,
     eye_ctrl: EyeLookController,
     eye_is_blinking: bool,
+    // Sampled expression weights from active .vrma / .glb clip (empty when none present)
+    clip_expr_weights: Vec<(StandardExpression, f32)>,
+    scratch_weights: Vec<f32>,
     // State machine hysteresis & landing timer
     prev_world_pos: Option<[f64; 3]>,
     smoothed_vy: f32,
@@ -1251,6 +1363,8 @@ impl AnimController {
             hand_ctrl: HandPoseController::default(),
             eye_ctrl: EyeLookController::new(),
             eye_is_blinking: false,
+            clip_expr_weights: Vec::new(),
+            scratch_weights: Vec::new(),
             prev_world_pos: None,
             smoothed_vy: 0.0,
             smoothed_horiz_speed: 0.0,
@@ -1306,6 +1420,11 @@ impl AnimController {
         }
     }
 
+    /// Returns expression weights sampled from the active `.vrma` or `.glb` clip (empty when none).
+    pub fn clip_expr_weights(&self) -> &[(StandardExpression, f32)] {
+        &self.clip_expr_weights
+    }
+
     pub fn reset(&mut self) {
         self.current_state = AnimState::Idle;
         self.current_layer = ActiveLayer::Procedural(AnimState::Idle);
@@ -1316,6 +1435,7 @@ impl AnimController {
         self.hand_ctrl.reset();
         self.eye_ctrl.reset();
         self.eye_is_blinking = false;
+        self.clip_expr_weights.clear();
         self.prev_world_pos = None;
         self.smoothed_vy = 0.0;
         self.smoothed_horiz_speed = 0.0;
@@ -1695,7 +1815,7 @@ impl AnimController {
 
         let dt = pose.dt_sec.clamp(0.0, 0.1);
         self.update_kinematics(pose);
-        self.proc_damp.update(pose, dt);
+        self.proc_damp.update(pose, model.rest_leg_length, dt);
         self.hand_ctrl.update(pose, dt);
         if pose.death_time > 0 {
             self.eye_ctrl.update(0.0, 0.0, 0.0, true, dt);
@@ -1778,7 +1898,7 @@ impl AnimController {
             *time += dt * binding.speed;
         }
 
-        // Evaluate active layer.
+        // === Layer 1 (Base Layer): Evaluate Procedural / .vrma / embedded .glb ===
         self.last_source_label = format_layer_label(self.current_layer, model, vrma_lib);
         evaluate_layer(
             self.current_layer,
@@ -1793,8 +1913,16 @@ impl AnimController {
             local_scales,
         );
 
-        // Apply multi-segment additive breathing & post-sprint panting overlay
-        // (full strength in procedural mode, attenuated to 0.65x during .vrma / embedded clips).
+        // Sample optional expression weight tracks from the active .vrma / .glb clip.
+        sample_clip_expressions(
+            self.current_layer,
+            model,
+            vrma_lib,
+            &mut self.scratch_weights,
+            &mut self.clip_expr_weights,
+        );
+
+        // === Layer 2 (Additive Micro-Motion Layer): Breathing + Inertia / Impact Overlay ===
         let breath_scale = match self.current_layer {
             ActiveLayer::Procedural(_) => {
                 if pose.gliding {
@@ -1809,8 +1937,20 @@ impl AnimController {
         };
         apply_breathing_overlay(model, &self.proc_damp, breath_scale, local_rots);
 
-        // Apply independent Hand Layer on top of Base Pose whenever the active layer does not
-        // drive finger rotation tracks (always active in procedural mode).
+        let inertia_scale = match self.current_layer {
+            ActiveLayer::Procedural(_) => 1.0,
+            ActiveLayer::Clip { .. } => 0.72,
+        };
+        apply_inertia_and_impact_overlay(
+            model,
+            &self.proc_damp,
+            pose,
+            inertia_scale,
+            local_rots,
+            local_trans,
+        );
+
+        // === Layer 3 (Hand & Eye Layer): Independent Hand Pose + Cross-Fade + Eye Look-At ===
         let (clip_has_left_fingers, clip_has_right_fingers) =
             layer_has_finger_rotation_tracks(self.current_layer, model, vrma_lib);
         self.hand_ctrl.apply(
@@ -1849,6 +1989,116 @@ impl AnimController {
         // contaminating the cross-fade snapshot.
         if model.humanoid.has_eyes() {
             self.eye_ctrl.apply_bones(model, local_rots);
+        }
+    }
+}
+
+fn push_or_max_expr(out: &mut Vec<(StandardExpression, f32)>, kind: StandardExpression, w: f32) {
+    let w = w.clamp(0.0, 1.0);
+    if w <= 1e-4 {
+        return;
+    }
+    if let Some((_, existing)) = out.iter_mut().find(|(k, _)| *k == kind) {
+        *existing = existing.max(w);
+    } else {
+        out.push((kind, w));
+    }
+}
+
+/// Samples expression weight tracks from an active `.vrma` (`VRMC_vrm_animation.expressions`)
+/// or embedded `.glb` (`weights` channel). Leaves `out` empty with zero allocation when absent.
+fn sample_clip_expressions(
+    layer: ActiveLayer,
+    model: &VrmModel,
+    vrma_lib: &VrmaLibrary,
+    scratch_weights: &mut Vec<f32>,
+    out: &mut Vec<(StandardExpression, f32)>,
+) {
+    out.clear();
+    let ActiveLayer::Clip { binding, time, .. } = layer else {
+        return;
+    };
+    match binding.source {
+        ClipSource::Vrma(idx) => {
+            let Some(vrma) = vrma_lib.clips.get(idx) else {
+                return;
+            };
+            if vrma.expression_nodes.is_empty() {
+                return;
+            }
+            let t = wrap_clip_time(time, vrma.clip.duration, binding.looping);
+            for &(std_expr, node_idx) in &vrma.expression_nodes {
+                for ch in &vrma.clip.channels {
+                    if ch.target_node != node_idx {
+                        continue;
+                    }
+                    match &ch.values {
+                        TrackValues::Translation(vals) => {
+                            let w = sample_vec3(&ch.times, vals, ch.interpolation, t).x;
+                            push_or_max_expr(out, std_expr, w);
+                        }
+                        TrackValues::Weights {
+                            values,
+                            target_count,
+                        } => {
+                            sample_weights(
+                                &ch.times,
+                                values,
+                                *target_count,
+                                ch.interpolation,
+                                t,
+                                scratch_weights,
+                            );
+                            if let Some(&w) = scratch_weights.first() {
+                                push_or_max_expr(out, std_expr, w);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        ClipSource::Embedded(idx) => {
+            let Some(clip) = model.animations.get(idx) else {
+                return;
+            };
+            let has_weights = clip
+                .channels
+                .iter()
+                .any(|ch| matches!(ch.values, TrackValues::Weights { .. }));
+            if !has_weights || model.expressions.is_empty() {
+                return;
+            }
+            let t = wrap_clip_time(time, clip.duration, binding.looping);
+            for ch in &clip.channels {
+                let TrackValues::Weights {
+                    values,
+                    target_count,
+                } = &ch.values
+                else {
+                    continue;
+                };
+                sample_weights(
+                    &ch.times,
+                    values,
+                    *target_count,
+                    ch.interpolation,
+                    t,
+                    scratch_weights,
+                );
+                for (t_idx, &w) in scratch_weights.iter().enumerate() {
+                    if w <= 1e-4 {
+                        continue;
+                    }
+                    for expr in &model.expressions {
+                        if expr.binds.iter().any(|b| b.morph_target_index == t_idx)
+                            && let Some(std_expr) = StandardExpression::from_preset_name(&expr.name)
+                        {
+                            push_or_max_expr(out, std_expr, w);
+                        }
+                    }
+                }
+            }
         }
     }
 }
