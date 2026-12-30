@@ -510,6 +510,14 @@ pub struct ProceduralDampState {
     pub sprint_w: DampedScalar,
     pub air_w: DampedScalar,
     pub rise_w: DampedScalar,
+    /// Weight (`0.0..=1.0`) for rhythmic sprint-jumping / running-jump (vs vertical jump or deep fall).
+    pub sprint_jump_w: DampedScalar,
+    /// Smoothed normalized vertical velocity (`-1.0..=1.0`) driving continuous jump arc poses.
+    pub air_vy_norm: DampedScalar,
+    /// Alternates lead leg (`true` = left knee up, `false` = right knee up) across consecutive jumps.
+    pub jump_lead_left: bool,
+    prev_on_ground_for_jump: bool,
+    air_time_sec: f32,
     /// Forward lean on acceleration/sprint & backward recoil on sudden braking (`smooth_time = 0.11s`).
     pub lean_fwd: DampedScalar,
     /// Inward lateral roll when banking through a fast turn (`smooth_time = 0.10s`).
@@ -566,6 +574,11 @@ impl ProceduralDampState {
         self.sprint_w.reset(0.0);
         self.air_w.reset(0.0);
         self.rise_w.reset(0.0);
+        self.sprint_jump_w.reset(0.0);
+        self.air_vy_norm.reset(0.0);
+        self.jump_lead_left = true;
+        self.prev_on_ground_for_jump = true;
+        self.air_time_sec = 0.0;
         self.lean_fwd.reset(0.0);
         self.bank_roll.reset(0.0);
         self.land_squash.reset(0.0);
@@ -602,8 +615,16 @@ impl ProceduralDampState {
         } else {
             0.0
         };
-        let move_target = pose.walk_speed.clamp(0.0, 1.5);
-        let sprint_target = if pose.sprinting && move_target > 0.1 && crouch_target < 0.5 {
+        let move_target = if special_locomotion {
+            0.0
+        } else {
+            pose.walk_speed.clamp(0.0, 1.5)
+        };
+        let sprint_target = if !special_locomotion
+            && pose.sprinting
+            && move_target > 0.1
+            && crouch_target < 0.5
+        {
             1.0
         } else {
             0.0
@@ -626,6 +647,43 @@ impl ProceduralDampState {
         self.sprint_w.update(sprint_target, 0.12, dt_clamped);
         self.air_w.update(air_target, 0.05, dt_clamped);
         self.rise_w.update(rise_target, 0.06, dt_clamped);
+
+        // Sprint-jump detection & alternating lead leg:
+        // Active during airborne running hops (non-cliff fall, vy > -9.5 m/s, air_time < 0.72s).
+        let vy = pose
+            .sdk_velocity
+            .map(|v| v[1])
+            .filter(|v| v.is_finite())
+            .unwrap_or(if pose.is_rising {
+                6.0
+            } else if pose.is_falling {
+                -6.0
+            } else {
+                0.0
+            });
+        let airborne_normal = !pose.on_ground && !special_locomotion && !treading_water;
+        if airborne_normal {
+            if self.prev_on_ground_for_jump && (pose.is_rising || vy > 1.0) {
+                self.jump_lead_left = !self.jump_lead_left;
+            }
+            self.air_time_sec = (self.air_time_sec + dt_clamped).min(5.0);
+        } else {
+            self.air_time_sec = 0.0;
+        }
+        self.prev_on_ground_for_jump = pose.on_ground || special_locomotion || treading_water;
+
+        let is_running_hop = airborne_normal
+            && (pose.sprinting || pose.horiz_speed > 3.4)
+            && vy > -9.5
+            && self.air_time_sec < 0.72;
+        self.sprint_jump_w
+            .update(if is_running_hop { 1.0 } else { 0.0 }, 0.06, dt_clamped);
+        let vy_target = if airborne_normal {
+            (vy / 8.0).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self.air_vy_norm.update(vy_target, 0.055, dt_clamped);
 
         // Directional locomotion weights from local_vel = [strafe, forward]
         let strafe_v = pose.local_vel[0];
@@ -683,7 +741,7 @@ impl ProceduralDampState {
             0.0
         } else {
             let brake_suppress = ((-pose.local_accel[1] - 2.0) / 8.0).clamp(0.0, 1.0);
-            let sprint_bias = self.sprint_w.value.clamp(0.0, 1.0) * 0.17 * (1.0 - brake_suppress);
+            let sprint_bias = self.sprint_w.value.clamp(0.0, 1.0) * 0.11 * (1.0 - brake_suppress);
             (sprint_bias + pose.local_accel[1] * 0.022).clamp(-0.20, 0.28)
         };
         let lean_st = if target_lean < self.lean_fwd.value { 0.085 } else { 0.11 };
@@ -698,7 +756,13 @@ impl ProceduralDampState {
 
         if pose.on_ground && !special_locomotion && !treading_water {
             if pose.landing_impulse > 0.08 {
-                let incoming = (pose.landing_impulse * 1.15).clamp(0.0, 1.0);
+                // Keep continuous sprint-jump landings light and springy rather than heavy crouching.
+                let hop_atten = if pose.sprinting || pose.horiz_speed > 4.2 {
+                    0.55
+                } else {
+                    1.0
+                };
+                let incoming = (pose.landing_impulse * 1.15 * hop_atten).clamp(0.0, 1.0);
                 if incoming > self.land_squash_peak {
                     self.land_squash_peak = incoming;
                     self.land_squash_hold = Self::LAND_SQUASH_HOLD_SEC;
@@ -1398,7 +1462,7 @@ pub(crate) fn apply_inertia_and_impact_overlay(
 
     // 3. Head: gaze stabilization against lean & banking, slight landing nod, and crisp hurt recoil.
     if let Some(hd) = hb.head.filter(|&i| i < local_rots.len()) {
-        let head_pitch = (-eff_lean * 0.70 + 0.06 * squash - 0.07 * flinch) * sign;
+        let head_pitch = (-eff_lean * 0.75 + 0.06 * squash - 0.07 * flinch) * sign;
         let head_roll = -bank_z * 0.35 - flinch_dir * 0.06 * flinch * sign;
         let head_yaw = -flinch_dir * 0.07 * flinch;
         if head_pitch.abs() > 1e-5 || head_roll.abs() > 1e-5 || head_yaw.abs() > 1e-5 {
@@ -1464,6 +1528,115 @@ pub(crate) fn apply_inertia_and_impact_overlay(
     }
 }
 
+/// Pure-math 2D sagittal-plane 2-Bone Analytic Leg IK solver.
+///
+/// - `target_z_fwd`: foot horizontal offset forward from hip (`+` forward, `-` backward).
+/// - `target_y_from_hip`: foot vertical offset from hip (`< 0` below hip).
+/// - `l1`, `l2`: thigh and shin lengths (`l1 + l2 = leg_len`).
+///
+/// Returns `(thigh_pitch, knee_bend)` in un-signed coordinates (`thigh_pitch > 0` = backward,
+/// `< 0` = forward; `knee_bend >= 0` = shin bends backward). Multiply both by `sign` for VRM 0.x/1.0.
+fn solve_leg_ik_2d(target_z_fwd: f32, target_y_from_hip: f32, l1: f32, l2: f32) -> (f32, f32) {
+    let l1 = l1.max(0.05);
+    let l2 = l2.max(0.05);
+    let leg_len = l1 + l2;
+    let raw_d = target_z_fwd.hypot(target_y_from_hip);
+    // Upper clamp `0.992 * leg_len` preserves a natural slight knee flexion and prevents 0° locked legs.
+    let d = raw_d.clamp(0.15 * leg_len, 0.992 * leg_len);
+    let alpha = if raw_d > 1e-5 {
+        target_z_fwd.atan2(-target_y_from_hip)
+    } else {
+        0.0
+    };
+    let cos_knee = ((d * d - l1 * l1 - l2 * l2) / (2.0 * l1 * l2)).clamp(-1.0, 1.0);
+    let knee_bend = cos_knee.acos();
+    let cos_beta = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0);
+    let beta = cos_beta.acos();
+    let thigh_pitch = -(alpha + beta);
+    (thigh_pitch, knee_bend)
+}
+
+#[inline]
+fn smoothstep01(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Evaluates a single leg's biomechanical D-shaped gait trajectory, 2-Bone IK joint angles,
+/// world-level ankle compensation, and realistic heel-strike / flat-stance / toe-off foot roll.
+///
+/// Returns `(thigh_pitch, knee_bend, ankle_pitch, toe_pitch)` in un-signed coordinates.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_leg_gait_ik(
+    u: f32,
+    stance_ratio: f32,
+    stride_front: f32,
+    stride_back: f32,
+    lift_peak: f32,
+    push_lift: f32,
+    hip_height: f32,
+    l1: f32,
+    l2: f32,
+    sprint_w: f32,
+    roll_scale: f32,
+) -> (f32, f32, f32, f32) {
+    let push_amp = 0.32 + 0.13 * sprint_w;
+    let (z_fwd, y_lift, foot_roll_offset, toe_pitch) = if u < stance_ratio {
+        // Stance phase: foot sweeps smoothly backward while planted flat on the floor.
+        let t = (u / stance_ratio).clamp(0.0, 1.0);
+        let z = stride_front - (stride_front + stride_back) * t;
+        let lift = if t > 0.80 {
+            push_lift * smoothstep01(0.80, 1.0, t)
+        } else {
+            0.0
+        };
+        let (roll, toe) = if t < 0.14 {
+            let k = 1.0 - smoothstep01(0.0, 0.14, t);
+            (-0.14 * k, 0.0)
+        } else if t <= 0.78 {
+            // Full weight-bearing stance: sole 100% level on the floor.
+            (0.0, 0.0)
+        } else {
+            // Heel-off / toe-off push: ankle plantarflexes while toes dorsiflex against ground.
+            let k = smoothstep01(0.78, 1.0, t);
+            (push_amp * k, -push_amp * k)
+        };
+        (z, lift, roll, toe)
+    } else {
+        // Swing phase: smoothstep forward return with front-mid asymmetric high knee-tuck arc.
+        let t = ((u - stance_ratio) / (1.0 - stance_ratio).max(1e-4)).clamp(0.0, 1.0);
+        let s = t * t * (3.0 - 2.0 * t);
+        let z = -stride_back + (stride_front + stride_back) * s;
+        // Asymmetric bell peaking at t = 1.35 / (1.35 + 2.20) ≈ 0.38 (normalized to peak 1.0).
+        const BELL_PEAK: f32 = 0.094842;
+        let bell = (t.powf(1.35) * (1.0 - t).powf(2.20) / BELL_PEAK).clamp(0.0, 1.0);
+        let carry = push_lift * (1.0 - t).powf(2.5);
+        let lift = carry + (lift_peak - carry).max(0.0) * bell;
+        let roll = if t < 0.25 {
+            let k = smoothstep01(0.0, 0.25, t);
+            push_amp + (0.15 - push_amp) * k
+        } else if t < 0.75 {
+            0.15
+        } else {
+            let k = smoothstep01(0.75, 1.0, t);
+            0.15 + (-0.14 - 0.15) * k
+        };
+        let toe = if t < 0.20 {
+            -push_amp * (1.0 - smoothstep01(0.0, 0.20, t))
+        } else {
+            0.0
+        };
+        (z, lift, roll, toe)
+    };
+
+    let target_y_from_hip = -hip_height + y_lift;
+    let (thigh_pitch, knee_bend) = solve_leg_ik_2d(z_fwd, target_y_from_hip, l1, l2);
+    // Exact world-level compensation: thigh_pitch + knee_bend + ankle_level == 0.
+    let ankle_level = -(thigh_pitch + knee_bend);
+    let ankle_pitch = ankle_level + foot_roll_offset * roll_scale;
+    (thigh_pitch, knee_bend, ankle_pitch, toe_pitch * roll_scale)
+}
+
 /// Procedural humanoid fallback pose mapping Minecraft player state directly to VRM bones.
 pub(crate) fn evaluate_procedural_pose(
     model: &VrmModel,
@@ -1501,8 +1674,6 @@ pub(crate) fn evaluate_procedural_pose(
     let gait_phase = damp.gait_phase;
     let gait_cos = gait_phase.cos();
     let gait_sin = gait_phase.sin();
-    let swing = gait_cos * speed;
-    let walk_sin = gait_sin * speed;
     let vanilla_walk_phase = pose.walk_position * 0.6662;
 
     let gliding = pose.gliding;
@@ -1522,11 +1693,12 @@ pub(crate) fn evaluate_procedural_pose(
     };
     let walk_grounded = speed * grounded_w;
     let move_w = walk_grounded.min(1.0);
+    let swing = gait_cos * walk_grounded;
 
     // Backward-walk subtle counter-lean + sustained athletic forward lean while sprinting
-    // (transient accel/brake lean, banking & landing squash are layered by `apply_inertia_and_impact_overlay`).
+    // (`sprint_lean = 0.16` + `apply_inertia_and_impact_overlay`'s `sprint_bias = 0.11` => `~0.27 rad` total).
     let back_lean = -0.07 * back_w * move_w;
-    let sprint_lean = 0.24 * sprint_w * move_w * (1.0 - back_w) * (1.0 - 0.5 * strafe_w);
+    let sprint_lean = 0.16 * sprint_w * move_w * (1.0 - back_w) * (1.0 - 0.5 * strafe_w);
     let run_torso_lean = back_lean + sprint_lean;
 
     let turn_step_wave = if damp.turn_in_place_dir.abs() > 0.5
@@ -1541,10 +1713,12 @@ pub(crate) fn evaluate_procedural_pose(
         * grounded_w
         * (1.0 - (pose.horiz_speed / 0.15).clamp(0.0, 1.0))
         * (1.0 - 0.35 * crouch_w);
-    let pelvis_bob = (-(gait_phase * 2.0).cos() * (0.044 + 0.032 * sprint_w)
-        - (0.014 + 0.042 * sprint_w))
-        * walk_grounded.min(1.25)
-        + 0.015 * turn_step_w;
+    let leg_len = model.rest_leg_length.clamp(0.45, 1.40);
+    let gait_pelvis_y = (-(gait_phase * 2.0).cos() * (0.016 + 0.012 * sprint_w)
+        - (0.018 + 0.037 * sprint_w))
+        * leg_len
+        * move_w;
+    let pelvis_bob = gait_pelvis_y + 0.015 * turn_step_w;
     // Relaxed idle weight-shift weight (fades smoothly to 0 on walk, crouch, landing, air, or turn-in-place).
     let idle_move_fade = 1.0 - (speed / 0.25).clamp(0.0, 1.0);
     let idle_w = grounded_w
@@ -1562,16 +1736,14 @@ pub(crate) fn evaluate_procedural_pose(
     // +Y yaw advances the right hip forward (twists left) for both VRM 0.x and VRM 1.0 (do NOT multiply by `sign`).
     let strafe_pelvis_yaw = -strafe_dir * 0.22 * strafe_w * move_w;
     let pelvis_yaw = (if walk_grounded > 1e-4 {
-        swing * (0.14 + 0.08 * sprint_w) * grounded_w * (1.0 - 0.55 * strafe_w)
+        swing * (0.14 + 0.08 * sprint_w) * (1.0 - 0.55 * strafe_w)
     } else {
         0.0
     }) + strafe_pelvis_yaw
         + idle_hip_yaw;
-    let leg_stride_amp = (0.78 + 0.24 * sprint_w)
-        * (1.0 - 0.28 * back_w)
-        * (1.0 - 0.45 * strafe_w);
-    let leg_pitch = swing * leg_stride_amp * sign;
-    let arm_pitch = swing * (0.66 + 0.28 * sprint_w) * (1.0 - 0.40 * strafe_w) * sign;
+    let arm_amp = (0.42 + 0.12 * sprint_w) * (1.0 - 0.40 * strafe_w);
+    let arm_pitch = swing * arm_amp * sign;
+    let sprint_arm_bias = 0.08 * sprint_w * move_w * (1.0 - back_w) * sign;
 
     let body_swing_y = if gliding {
         0.0
@@ -1610,7 +1782,7 @@ pub(crate) fn evaluate_procedural_pose(
 
     if let Some(hips) = hb.hips {
         if gliding {
-            local_rots[hips] = local_rots[hips].mul(Quat::from_axis_angle(Vec3::X, 1.25 * sign));
+            local_rots[hips] = local_rots[hips].mul(Quat::from_axis_angle(Vec3::X, 1.12 * sign));
         } else if swimming {
             let swim_body_pitch =
                 (1.35 + (pose.head_pitch_deg.to_radians() * 0.55).clamp(-0.55, 0.55)) * sign;
@@ -1634,7 +1806,17 @@ pub(crate) fn evaluate_procedural_pose(
         }
     }
     if let Some(spine) = hb.spine {
-        if swimming {
+        if gliding {
+            if let Some(chest) = hb.chest {
+                local_rots[spine] =
+                    local_rots[spine].mul(Quat::from_axis_angle(Vec3::X, -0.07 * sign));
+                local_rots[chest] =
+                    local_rots[chest].mul(Quat::from_axis_angle(Vec3::X, -0.05 * sign));
+            } else {
+                local_rots[spine] =
+                    local_rots[spine].mul(Quat::from_axis_angle(Vec3::X, -0.12 * sign));
+            }
+        } else if swimming {
             local_rots[spine] = local_rots[spine].mul(Quat::from_axis_angle(Vec3::X, -0.10 * sign));
             if let Some(chest) = hb.chest {
                 local_rots[chest] =
@@ -1715,7 +1897,7 @@ pub(crate) fn evaluate_procedural_pose(
         } else if gliding {
             (base_hy, (base_hp - 0.55 * sign).clamp(-1.1, 1.1))
         } else {
-            let pitch_comp = (-0.24 * crouch_w - back_lean * 0.85 - sprint_lean * 0.72) * sign;
+            let pitch_comp = (-0.24 * crouch_w - back_lean * 0.85 - sprint_lean * 0.78) * sign;
             (base_hy, (base_hp + pitch_comp).clamp(-1.1, 1.1))
         };
         apply_distributed_look_at(model, hy, hp, !swimming && !gliding, local_rots);
@@ -1783,12 +1965,36 @@ pub(crate) fn evaluate_procedural_pose(
     };
     let swim_t = (pose.walk_position * 0.55 + (pose.time_sec as f32) * 3.8) % std::f32::consts::TAU;
     let tread_paddle = (pose.time_sec as f32 * 4.2).sin() * 0.25;
+    let glide_flutter_l = ((pose.time_sec as f32) * 3.2).sin() * 0.03;
+    let glide_flutter_r = ((pose.time_sec as f32) * 3.2 + 0.45).sin() * 0.03;
 
-    // Airborne arm posture: JumpRise lifts arms slightly forward/up; FallLoop spreads arms outward for balance.
-    let air_arm_pitch = (-0.34 * rise_w - 0.16 * fall_w) * air_w * sign;
-    let air_arm_spread = (0.16 * rise_w + 0.52 * fall_w) * air_w;
-    let air_elbow_bend = (0.26 * rise_w + 0.30 * fall_w) * air_w;
+    // Airborne arm posture:
+    // - Running-jump (`sj_w`): compact tucked arms swinging contralaterally with the lifted knee (no wide spread).
+    // - Vertical jump / deep fall (`1 - sj_w`): gentle upward lift on rise, outward balance spread on deep fall.
+    let sj_w = damp.sprint_jump_w.value.clamp(0.0, 1.0);
+    let vy_n = damp.air_vy_norm.value.clamp(-1.0, 1.0);
+    let sj_up = ((vy_n + 0.15) / 1.15).clamp(0.0, 1.0);
+    let sj_apex = (1.0 - vy_n.abs()).clamp(0.0, 1.0);
+    let sj_down = ((-vy_n - 0.10) / 0.90).clamp(0.0, 1.0);
+    let sj_lead_arm_pitch = (-0.36 * sj_up - 0.20 * sj_apex - 0.10 * sj_down) * sign;
+    let sj_trail_arm_pitch = (0.28 * sj_up + 0.15 * sj_apex + 0.06 * sj_down) * sign;
+    let (sj_l_arm_pitch, sj_r_arm_pitch, sj_l_elbow, sj_r_elbow) = if damp.jump_lead_left {
+        // Left knee lifts -> right arm drives forward, left arm stays back.
+        (sj_trail_arm_pitch, sj_lead_arm_pitch, 0.76, 0.88)
+    } else {
+        (sj_lead_arm_pitch, sj_trail_arm_pitch, 0.88, 0.76)
+    };
+
+    let base_air_arm_pitch = (-0.30 * rise_w - 0.14 * fall_w) * sign;
+    let air_l_arm_pitch = (base_air_arm_pitch * (1.0 - sj_w) + sj_l_arm_pitch * sj_w) * air_w;
+    let air_r_arm_pitch = (base_air_arm_pitch * (1.0 - sj_w) + sj_r_arm_pitch * sj_w) * air_w;
+    let base_air_spread = 0.14 * rise_w + 0.48 * fall_w;
+    let air_arm_spread = (base_air_spread * (1.0 - sj_w) + 0.06 * sj_w) * air_w;
+    let base_air_elbow = 0.28 * rise_w + 0.30 * fall_w;
+    let air_l_elbow_bend = (base_air_elbow * (1.0 - sj_w) + sj_l_elbow * sj_w) * air_w;
+    let air_r_elbow_bend = (base_air_elbow * (1.0 - sj_w) + sj_r_elbow * sj_w) * air_w;
     let strafe_arm_spread = 0.16 * strafe_w * move_w;
+    let arm_inward_yaw = 0.11 * (sprint_w * move_w * arm_swing_scale + sj_w * air_w).min(1.0);
 
     // Relaxed idle arms: slight forward/outward angle, 0.16..0.22 rad natural elbow bend,
     // inward wrist relaxation, and phase-lagged secondary sway from weight shift & breathing.
@@ -1800,18 +2006,19 @@ pub(crate) fn evaluate_procedural_pose(
     let idle_r_arm_spread = (0.055 + 0.016 * arm_sway.max(0.0) + 0.008 * arm_breath) * idle_w;
     let idle_l_elbow = (0.19 + 0.022 * arm_sway + 0.008 * arm_breath).clamp(0.16, 0.22) * idle_w;
     let idle_r_elbow = (0.19 - 0.022 * arm_sway + 0.008 * arm_breath).clamp(0.16, 0.22) * idle_w;
-    let walk_l_elbow = (0.12 + 0.38 * sprint_w + gait_cos.max(0.0) * (0.16 + 0.32 * sprint_w))
+    // Steady natural elbow bend while running (0.86..0.98 rad) instead of wide open/close flapping.
+    let walk_l_elbow = (0.26 + 0.60 * sprint_w + gait_cos.max(0.0) * (0.10 + 0.02 * sprint_w))
         * move_w
         + 0.10 * grounded_w * (1.0 - idle_w) * (1.0 - move_w)
         + 0.24 * squash;
-    let walk_r_elbow = (0.12 + 0.38 * sprint_w + (-gait_cos).max(0.0) * (0.16 + 0.32 * sprint_w))
+    let walk_r_elbow = (0.26 + 0.60 * sprint_w + (-gait_cos).max(0.0) * (0.10 + 0.02 * sprint_w))
         * move_w
         + 0.10 * grounded_w * (1.0 - idle_w) * (1.0 - move_w)
         + 0.24 * squash;
 
-    // Phase-lagged wrist follow-through (~0.45 rad delay behind upper-arm swing).
+    // Gentle phase-lagged wrist follow-through (~0.45 rad delay behind upper-arm swing).
     let wrist_lag = (gait_phase - 0.45).cos() * speed.min(1.25) * grounded_w * arm_swing_scale;
-    let wrist_amp = 0.16 + 0.14 * sprint_w;
+    let wrist_amp = 0.07 + 0.03 * sprint_w;
 
     if let Some(lua) = hb.left_upper_arm {
         let q_down = lower_arm_down(lua, hb.left_lower_arm);
@@ -1819,7 +2026,12 @@ pub(crate) fn evaluate_procedural_pose(
         let swing_bend = ((-delta_l[0] - 0.12) * 0.45).clamp(0.0, 0.75);
         let swing_mag_l = (delta_l[0] * delta_l[0] + delta_l[1] * delta_l[1] + delta_l[2] * delta_l[2]).sqrt();
         let idle_hand_l = idle_w * (1.0 - (swing_mag_l / 0.25).clamp(0.0, 1.0));
-        if swimming {
+        if gliding {
+            let q_glide = Quat::from_axis_angle(Vec3::Z, (0.28 + glide_flutter_l) * sign)
+                .mul(Quat::from_axis_angle(Vec3::X, (0.45 + glide_flutter_l * 0.7) * sign));
+            local_rots[lua] = q_act.mul(q_glide.mul(q_down.mul(local_rots[lua]))).normalize();
+            apply_elbow_bend(hb.left_lower_arm, q_down, 0.25_f32.max(swing_bend), local_rots);
+        } else if swimming {
             let stroke_x = (-1.75 - 0.85 * swim_t.cos()) * sign;
             let stroke_spread = 0.35 + 0.65 * swim_t.sin().max(0.0);
             let q_swim = Quat::from_axis_angle(Vec3::Z, stroke_spread * sign)
@@ -1838,17 +2050,21 @@ pub(crate) fn evaluate_procedural_pose(
             apply_elbow_bend(hb.left_lower_arm, q_down, 0.25_f32.max(swing_bend), local_rots);
         } else {
             let total_spread_l = air_arm_spread + idle_l_arm_spread + strafe_arm_spread;
-            let q_walk = Quat::from_axis_angle(Vec3::Z, total_spread_l * sign)
+            let q_walk = Quat::from_axis_angle(Vec3::Y, -arm_inward_yaw)
+                .mul(Quat::from_axis_angle(Vec3::Z, total_spread_l * sign))
                 .mul(Quat::from_axis_angle(
                     Vec3::X,
-                    -arm_pitch * arm_swing_scale + air_arm_pitch + idle_l_arm_pitch,
+                    -arm_pitch * arm_swing_scale
+                        + sprint_arm_bias * arm_swing_scale
+                        + air_l_arm_pitch
+                        + idle_l_arm_pitch,
                 ));
             local_rots[lua] = q_act.mul(q_walk.mul(q_down.mul(local_rots[lua]))).normalize();
             let base_elbow = idle_l_elbow + walk_l_elbow;
             apply_elbow_bend(
                 hb.left_lower_arm,
                 q_down,
-                swing_bend.max(air_elbow_bend).max(base_elbow),
+                swing_bend.max(air_l_elbow_bend).max(base_elbow),
                 local_rots,
             );
             if let Some(lh) = hb.left_hand {
@@ -1874,7 +2090,12 @@ pub(crate) fn evaluate_procedural_pose(
         let swing_bend = ((-delta_r[0] - 0.12) * 0.45).clamp(0.0, 0.75);
         let swing_mag_r = (delta_r[0] * delta_r[0] + delta_r[1] * delta_r[1] + delta_r[2] * delta_r[2]).sqrt();
         let idle_hand_r = idle_w * (1.0 - (swing_mag_r / 0.25).clamp(0.0, 1.0));
-        if swimming {
+        if gliding {
+            let q_glide = Quat::from_axis_angle(Vec3::Z, -(0.28 + glide_flutter_r) * sign)
+                .mul(Quat::from_axis_angle(Vec3::X, (0.45 + glide_flutter_r * 0.7) * sign));
+            local_rots[rua] = q_act.mul(q_glide.mul(q_down.mul(local_rots[rua]))).normalize();
+            apply_elbow_bend(hb.right_lower_arm, q_down, 0.25_f32.max(swing_bend), local_rots);
+        } else if swimming {
             let stroke_x = (-1.75 - 0.85 * swim_t.cos()) * sign;
             let stroke_spread = 0.35 + 0.65 * swim_t.sin().max(0.0);
             let q_swim = Quat::from_axis_angle(Vec3::Z, -stroke_spread * sign)
@@ -1893,17 +2114,21 @@ pub(crate) fn evaluate_procedural_pose(
             apply_elbow_bend(hb.right_lower_arm, q_down, 0.25_f32.max(swing_bend), local_rots);
         } else {
             let total_spread_r = air_arm_spread + idle_r_arm_spread + strafe_arm_spread;
-            let q_walk = Quat::from_axis_angle(Vec3::Z, -total_spread_r * sign)
+            let q_walk = Quat::from_axis_angle(Vec3::Y, arm_inward_yaw)
+                .mul(Quat::from_axis_angle(Vec3::Z, -total_spread_r * sign))
                 .mul(Quat::from_axis_angle(
                     Vec3::X,
-                    arm_pitch * arm_swing_scale + air_arm_pitch + idle_r_arm_pitch,
+                    arm_pitch * arm_swing_scale
+                        + sprint_arm_bias * arm_swing_scale
+                        + air_r_arm_pitch
+                        + idle_r_arm_pitch,
                 ));
             local_rots[rua] = q_act.mul(q_walk.mul(q_down.mul(local_rots[rua]))).normalize();
             let base_elbow = idle_r_elbow + walk_r_elbow;
             apply_elbow_bend(
                 hb.right_lower_arm,
                 q_down,
-                swing_bend.max(air_elbow_bend).max(base_elbow),
+                swing_bend.max(air_r_elbow_bend).max(base_elbow),
                 local_rots,
             );
             if let Some(rh) = hb.right_hand {
@@ -1924,8 +2149,40 @@ pub(crate) fn evaluate_procedural_pose(
         }
     }
 
-    // Legs: riding, swimming, treading water, or continuous blend of grounded walk/crouch/land + airborne JumpRise/FallLoop
-    if riding {
+    // Legs: gliding, riding, swimming, treading water, or continuous 2-Bone IK grounded walk/run/crouch + airborne JumpRise/FallLoop
+    if gliding {
+        let glide_leg_wave = ((pose.time_sec as f32) * 2.6).sin() * 0.025;
+        if let Some(lul) = hb.left_upper_leg {
+            local_rots[lul] = local_rots[lul]
+                .mul(Quat::from_axis_angle(Vec3::X, (0.10 - 0.06 + glide_leg_wave) * sign))
+                .normalize();
+        }
+        if let Some(rul) = hb.right_upper_leg {
+            local_rots[rul] = local_rots[rul]
+                .mul(Quat::from_axis_angle(Vec3::X, (0.10 + 0.06 - glide_leg_wave) * sign))
+                .normalize();
+        }
+        if let Some(lll) = hb.left_lower_leg {
+            local_rots[lll] = local_rots[lll]
+                .mul(Quat::from_axis_angle(Vec3::X, (0.18 + glide_leg_wave * 0.5) * sign))
+                .normalize();
+        }
+        if let Some(rll) = hb.right_lower_leg {
+            local_rots[rll] = local_rots[rll]
+                .mul(Quat::from_axis_angle(Vec3::X, (0.28 - glide_leg_wave * 0.5) * sign))
+                .normalize();
+        }
+        if let Some(lf) = hb.left_foot {
+            local_rots[lf] = local_rots[lf]
+                .mul(Quat::from_axis_angle(Vec3::X, 0.35 * sign))
+                .normalize();
+        }
+        if let Some(rf) = hb.right_foot {
+            local_rots[rf] = local_rots[rf]
+                .mul(Quat::from_axis_angle(Vec3::X, 0.35 * sign))
+                .normalize();
+        }
+    } else if riding {
         if let Some(lul) = hb.left_upper_leg {
             local_rots[lul] = Quat::from_axis_angle(Vec3::Y, 0.20)
                 .mul(Quat::from_axis_angle(Vec3::X, -1.38 * sign))
@@ -2050,41 +2307,101 @@ pub(crate) fn evaluate_procedural_pose(
         let idle_l_foot_pitch = -(idle_l_thigh + idle_l_knee * sign);
         let idle_r_foot_pitch = -(idle_r_thigh + idle_r_knee * sign);
 
-        let knee_strafe_att = 1.0 - 0.35 * strafe_w;
-        // Asymmetric sprint thigh drive: lift thigh higher in front and slightly trim back-kick
-        // so running looks athletic and heels tuck cleanly instead of poking backward into skirts.
-        let sprint_drive_scale = sprint_w * (1.0 - back_w) * (1.0 - 0.5 * strafe_w) * stride_scale;
-        let l_sprint_bias = ((-swing).max(0.0) * -0.28 - swing.max(0.0) * 0.14) * sprint_drive_scale * sign;
-        let r_sprint_bias = (swing.max(0.0) * -0.28 - (-swing).max(0.0) * 0.14) * sprint_drive_scale * sign;
-        let g_left_thigh =
-            crouch_thigh + leg_pitch * stride_scale + l_sprint_bias + turn_l_thigh + idle_l_thigh;
-        let g_right_thigh =
-            crouch_thigh - leg_pitch * stride_scale + r_sprint_bias + turn_r_thigh + idle_r_thigh;
-        let g_left_knee = (crouch_knee
-            + (walk_sin.max(0.0) * (0.85 + 0.62 * sprint_w)
-                + swing.max(0.0) * (0.40 + 0.42 * sprint_w)
-                + (-walk_sin).max(0.0) * (0.10 + 0.16 * sprint_w))
-                * stride_scale
-                * knee_strafe_att
-            + turn_l_knee
-            + idle_l_knee)
-            .min(1.75);
-        let g_right_knee = (crouch_knee
-            + ((-walk_sin).max(0.0) * (0.85 + 0.62 * sprint_w)
-                + (-swing).max(0.0) * (0.40 + 0.42 * sprint_w)
-                + walk_sin.max(0.0) * (0.10 + 0.16 * sprint_w))
-                * stride_scale
-                * knee_strafe_att
-            + turn_r_knee
-            + idle_r_knee)
-            .min(1.75);
+        // 2-Bone Analytic Leg IK + realistic D-shaped foot trajectory for walking/sprinting.
+        // Offset left cycle by +0.5 so right foot strikes forward at gait_phase = 0 (matching contralateral arm swing & pelvis yaw).
+        let u_r = (gait_phase / std::f32::consts::TAU).rem_euclid(1.0);
+        let u_l = (u_r + 0.5).rem_euclid(1.0);
+        let stance_ratio = 0.56 + (0.42 - 0.56) * sprint_w;
+        let stride_mod = move_w * (1.0 - 0.28 * back_w) * (1.0 - 0.45 * strafe_w) * stride_scale;
+        let stride_half = (0.26 + 0.16 * sprint_w) * leg_len * stride_mod;
+        let lift_peak = (0.13 + 0.19 * sprint_w) * leg_len * move_w * (1.0 - 0.30 * strafe_w) * stride_scale;
+        let push_lift = 0.03 * leg_len * stride_mod;
+        let hip_height = (leg_len + gait_pelvis_y - 0.11 * crouch_w).max(0.35 * leg_len);
+        let l1 = leg_len * 0.50;
+        let l2 = leg_len * 0.50;
+        let roll_scale = move_w * (1.0 - 0.55 * strafe_w) * (1.0 - 0.40 * crouch_w);
+        let (ik_l_thigh, ik_l_knee, ik_l_ankle, ik_l_toe) = evaluate_leg_gait_ik(
+            u_l,
+            stance_ratio,
+            stride_half,
+            stride_half,
+            lift_peak,
+            push_lift,
+            hip_height,
+            l1,
+            l2,
+            sprint_w,
+            roll_scale,
+        );
+        let (ik_r_thigh, ik_r_knee, ik_r_ankle, ik_r_toe) = evaluate_leg_gait_ik(
+            u_r,
+            stance_ratio,
+            stride_half,
+            stride_half,
+            lift_peak,
+            push_lift,
+            hip_height,
+            l1,
+            l2,
+            sprint_w,
+            roll_scale,
+        );
 
-        // Airborne legs: JumpRise (mild tucked takeoff) vs FallLoop (slightly spread & bent for balance)
-        let air_left_thigh = (-0.46 * rise_w - 0.24 * fall_w) * sign;
-        let air_right_thigh = (0.18 * rise_w + 0.12 * fall_w) * sign;
-        let air_left_knee = 0.74 * rise_w + 0.52 * fall_w;
-        let air_right_knee = 0.42 * rise_w + 0.44 * fall_w;
-        let air_leg_spread = 0.10 * fall_w * air_w;
+        let gait_w = smoothstep01(0.0, 0.22, walk_grounded);
+        let stand_l_thigh = crouch_thigh + turn_l_thigh + idle_l_thigh;
+        let stand_r_thigh = crouch_thigh + turn_r_thigh + idle_r_thigh;
+        let stand_l_knee = (crouch_knee + turn_l_knee + idle_l_knee).min(1.75);
+        let stand_r_knee = (crouch_knee + turn_r_knee + idle_r_knee).min(1.75);
+        let stand_l_foot = crouch_foot + turn_l_foot + idle_l_foot_pitch;
+        let stand_r_foot = crouch_foot + turn_r_foot + idle_r_foot_pitch;
+
+        let g_left_thigh = stand_l_thigh * (1.0 - gait_w) + (ik_l_thigh * sign) * gait_w;
+        let g_right_thigh = stand_r_thigh * (1.0 - gait_w) + (ik_r_thigh * sign) * gait_w;
+        let g_left_knee = (stand_l_knee * (1.0 - gait_w) + ik_l_knee * gait_w).min(1.95);
+        let g_right_knee = (stand_r_knee * (1.0 - gait_w) + ik_r_knee * gait_w).min(1.95);
+        let g_left_foot = stand_l_foot * (1.0 - gait_w) + (ik_l_ankle * sign) * gait_w;
+        let g_right_foot = stand_r_foot * (1.0 - gait_w) + (ik_r_ankle * sign) * gait_w;
+
+        // Airborne legs:
+        // - Running-jump (`sj_w`): upward lead-knee drive on takeoff + soft trailing tuck (alternating legs, no scissors).
+        // - Vertical jump / deep fall (`1 - sj_w`): mild tucked JumpRise vs balanced FallLoop.
+        let sj_lead_thigh = (-0.82 * sj_up - 0.56 * sj_apex - 0.28 * sj_down) * sign;
+        let sj_trail_thigh = (0.34 * sj_up + 0.16 * sj_apex + 0.04 * sj_down) * sign;
+        let sj_lead_knee = 1.18 * sj_up + 0.88 * sj_apex + 0.36 * sj_down;
+        let sj_trail_knee = 0.42 * sj_up + 0.72 * sj_apex + 0.62 * sj_down;
+        let sj_lead_foot = (0.28 * sj_up + 0.16 * sj_apex - 0.10 * sj_down) * sign;
+        let sj_trail_foot = (0.36 * sj_up + 0.26 * sj_apex + 0.14 * sj_down) * sign;
+        let (sj_l_thigh, sj_r_thigh, sj_l_knee, sj_r_knee, sj_l_foot, sj_r_foot) =
+            if damp.jump_lead_left {
+                (
+                    sj_lead_thigh,
+                    sj_trail_thigh,
+                    sj_lead_knee,
+                    sj_trail_knee,
+                    sj_lead_foot,
+                    sj_trail_foot,
+                )
+            } else {
+                (
+                    sj_trail_thigh,
+                    sj_lead_thigh,
+                    sj_trail_knee,
+                    sj_lead_knee,
+                    sj_trail_foot,
+                    sj_lead_foot,
+                )
+            };
+
+        let base_air_l_thigh = (-0.46 * rise_w - 0.24 * fall_w) * sign;
+        let base_air_r_thigh = (0.18 * rise_w + 0.12 * fall_w) * sign;
+        let base_air_l_knee = 0.74 * rise_w + 0.52 * fall_w;
+        let base_air_r_knee = 0.42 * rise_w + 0.44 * fall_w;
+
+        let air_left_thigh = base_air_l_thigh * (1.0 - sj_w) + sj_l_thigh * sj_w;
+        let air_right_thigh = base_air_r_thigh * (1.0 - sj_w) + sj_r_thigh * sj_w;
+        let air_left_knee = base_air_l_knee * (1.0 - sj_w) + sj_l_knee * sj_w;
+        let air_right_knee = base_air_r_knee * (1.0 - sj_w) + sj_r_knee * sj_w;
+        let air_leg_spread = 0.10 * fall_w * (1.0 - sj_w) * air_w;
 
         let left_thigh = g_left_thigh * (1.0 - air_w) + air_left_thigh * air_w;
         let right_thigh = g_right_thigh * (1.0 - air_w) + air_right_thigh * air_w;
@@ -2123,27 +2440,8 @@ pub(crate) fn evaluate_procedural_pose(
                 local_rots[rll].mul(Quat::from_axis_angle(Vec3::X, right_knee * sign));
         }
 
-        // Complete foot roll cycle: heel-strike dorsiflexion (-0.16 rad) -> flat mid-stance ->
-        // toe-off plantarflexion (+0.28..+0.36 rad) with opposite toe extension (-0.26..-0.34 rad).
-        let foot_roll_scale = walk_grounded.min(1.25) * (1.0 - 0.55 * strafe_w) * stride_scale;
-        let eval_foot_roll = |fp: f32| -> (f32, f32) {
-            let c = fp.cos();
-            let s = fp.sin();
-            let heel_w = (-c).max(0.0).powf(1.5);
-            let push_w = c.max(0.0).powf(1.3);
-            let clear_w = s.max(0.0);
-            let ankle = (-0.16 * heel_w + (0.28 + 0.08 * sprint_w) * push_w - 0.08 * clear_w)
-                * foot_roll_scale;
-            let toes = (-(0.26 + 0.08 * sprint_w) * push_w) * foot_roll_scale;
-            (ankle, toes)
-        };
-        let (roll_l_ankle, roll_l_toes) = eval_foot_roll(gait_phase);
-        let (roll_r_ankle, roll_r_toes) = eval_foot_roll(gait_phase + std::f32::consts::PI);
-
-        let left_foot_pitch =
-            (crouch_foot + turn_l_foot + idle_l_foot_pitch + roll_l_ankle * sign) * (1.0 - air_w);
-        let right_foot_pitch =
-            (crouch_foot + turn_r_foot + idle_r_foot_pitch + roll_r_ankle * sign) * (1.0 - air_w);
+        let left_foot_pitch = g_left_foot * (1.0 - air_w) + sj_l_foot * sj_w * air_w;
+        let right_foot_pitch = g_right_foot * (1.0 - air_w) + sj_r_foot * sj_w * air_w;
         let left_foot_roll = -idle_l_abduct * (1.0 - air_w);
         let right_foot_roll = -idle_r_abduct * (1.0 - air_w);
         if (left_foot_pitch.abs() > 1e-4 || left_foot_roll.abs() > 1e-4)
@@ -2162,8 +2460,8 @@ pub(crate) fn evaluate_procedural_pose(
                 .mul(Quat::from_axis_angle(Vec3::X, right_foot_pitch))
                 .normalize();
         }
-        let left_toe_pitch = roll_l_toes * (1.0 - air_w);
-        let right_toe_pitch = roll_r_toes * (1.0 - air_w);
+        let left_toe_pitch = ik_l_toe * gait_w * (1.0 - air_w);
+        let right_toe_pitch = ik_r_toe * gait_w * (1.0 - air_w);
         if left_toe_pitch.abs() > 1e-4
             && let Some(lt) = hb.left_toes.filter(|&i| i < local_rots.len())
         {
@@ -2430,5 +2728,85 @@ mod tests {
             damp.update(&pose, leg_len, dt);
         }
         assert!(damp.hurt_flinch < 1e-4, "expected hurt flinch to settle: {}", damp.hurt_flinch);
+    }
+
+    #[test]
+    fn gliding_zeros_walk_and_sprint_weights() {
+        let mut damp = ProceduralDampState::default();
+        let dt = 1.0 / 60.0;
+        let mut pose = PoseInput {
+            on_ground: true,
+            sprinting: true,
+            walk_speed: 1.0,
+            horiz_speed: 5.6,
+            ..PoseInput::default()
+        };
+        for _ in 0..30 {
+            damp.update(&pose, 0.85, dt);
+        }
+        assert!(damp.move_speed_w.value > 0.8);
+        assert!(damp.sprint_w.value > 0.8);
+
+        pose.gliding = true;
+        pose.on_ground = false;
+        for _ in 0..45 {
+            damp.update(&pose, 0.85, dt);
+        }
+        assert!(damp.move_speed_w.value < 0.02, "walk weight leaked into glide: {}", damp.move_speed_w.value);
+        assert!(damp.sprint_w.value < 0.02, "sprint weight leaked into glide: {}", damp.sprint_w.value);
+    }
+
+    #[test]
+    fn two_bone_leg_ik_and_flat_stance_ankle_compensation() {
+        let leg_len = 0.85_f32;
+        let l1 = leg_len * 0.50;
+        let l2 = leg_len * 0.50;
+
+        // Forward kinematics check on reachable target.
+        let tz = 0.22_f32;
+        let ty = -0.78_f32;
+        let (thigh, knee) = solve_leg_ik_2d(tz, ty, l1, l2);
+        assert!(knee > 0.2, "knee should never lock to 0: {knee}");
+        let z_fk = -l1 * thigh.sin() - l2 * (thigh + knee).sin();
+        let y_fk = -l1 * thigh.cos() - l2 * (thigh + knee).cos();
+        assert!((z_fk - tz).abs() < 1e-4, "FK z mismatch: {z_fk} vs {tz}");
+        assert!((y_fk - ty).abs() < 1e-4, "FK y mismatch: {y_fk} vs {ty}");
+
+        // Over-extended target is clamped to 0.992 * leg_len so knee stays softly bent.
+        let (_, min_knee) = solve_leg_ik_2d(0.0, -leg_len * 1.2, l1, l2);
+        assert!(min_knee > 0.20, "max-reach knee should stay softly bent: {min_knee}");
+
+        // Mid-stance foot sole must be 100% world-level: thigh + knee + ankle == 0.
+        let (st_thigh, st_knee, st_ankle, st_toe) = evaluate_leg_gait_ik(
+            0.20, // mid-stance for stance_ratio = 0.42
+            0.42,
+            0.42 * leg_len,
+            0.42 * leg_len,
+            0.32 * leg_len,
+            0.03 * leg_len,
+            0.94 * leg_len,
+            l1,
+            l2,
+            1.0,
+            1.0,
+        );
+        assert!((st_thigh + st_knee + st_ankle).abs() < 1e-5, "mid-stance foot not flat");
+        assert!(st_toe.abs() < 1e-5);
+
+        // Sprint swing peak (t ≈ 0.38 -> u ≈ 0.42 + 0.38 * 0.58 = 0.64) produces high knee tuck.
+        let (_, sw_knee, _, _) = evaluate_leg_gait_ik(
+            0.64,
+            0.42,
+            0.42 * leg_len,
+            0.42 * leg_len,
+            0.32 * leg_len,
+            0.03 * leg_len,
+            0.94 * leg_len,
+            l1,
+            l2,
+            1.0,
+            1.0,
+        );
+        assert!(sw_knee > 1.30, "expected athletic sprint knee tuck, got {sw_knee}");
     }
 }

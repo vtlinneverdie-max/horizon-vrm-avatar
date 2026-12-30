@@ -475,6 +475,9 @@ pub struct SpringChain {
     pub joints: Vec<SpringJoint>,
     pub collider_indices: Vec<usize>,
     pub center_node: Option<usize>,
+    /// True when `heal_missing_cloth_sibling_chains` repaired interleaved static cloth siblings
+    /// in this chain's cloth family (retains conservative swing angles to prevent cloth tearing).
+    pub has_healed_siblings: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2125,6 +2128,7 @@ fn parse_vrm1_spring_bones(
                     joints,
                     collider_indices,
                     center_node,
+                    has_healed_siblings: false,
                 });
             }
         }
@@ -2233,6 +2237,7 @@ fn parse_vrm0_spring_bones(
                             joints,
                             collider_indices: collider_indices.clone(),
                             center_node,
+                            has_healed_siblings: false,
                         });
                     }
                 }
@@ -2329,6 +2334,8 @@ fn heal_missing_cloth_sibling_chains(
     }
 
     let mut healed = Vec::new();
+    let mut healed_families: std::collections::BTreeSet<(usize, String)> =
+        std::collections::BTreeSet::new();
     let mut reparented = false;
 
     for ((parent_idx, prefix), tpl_idx) in templates {
@@ -2348,6 +2355,7 @@ fn heal_missing_cloth_sibling_chains(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
+        let mut family_touched = false;
         for child_idx in children_snapshot {
             if all_spring_nodes.contains(&child_idx) || child_idx >= nodes.len() {
                 continue;
@@ -2393,6 +2401,7 @@ fn heal_missing_cloth_sibling_chains(
                         nodes[child_idx].rest_translation = rel.translation();
                         nodes[child_idx].rest_rotation = rel.rotation_quat().normalize();
                         reparented = true;
+                        family_touched = true;
                         if is_leaf {
                             // Leaf hem bone now rides rigidly with its immediate dynamic hem neighbor.
                             all_spring_nodes.insert(child_idx);
@@ -2426,12 +2435,29 @@ fn heal_missing_cloth_sibling_chains(
                     .filter(|&c| c < nodes.len());
             }
             if !joints.is_empty() {
+                family_touched = true;
                 healed.push(SpringChain {
                     name: format!("healed_{}", nodes[child_idx].name),
                     joints,
                     collider_indices: tpl_chain.collider_indices.clone(),
                     center_node: tpl_chain.center_node,
+                    has_healed_siblings: true,
                 });
+            }
+        }
+        if family_touched {
+            healed_families.insert((parent_idx, prefix));
+        }
+    }
+    if !healed_families.is_empty() {
+        for chain in chains.iter_mut() {
+            if let Some(root_joint) = chain.joints.first()
+                && let Some(root_node) = nodes.get(root_joint.node)
+                && let Some(parent_idx) = root_node.parent
+                && let Some(prefix) = cloth_family_prefix(&root_node.name)
+                && healed_families.contains(&(parent_idx, prefix))
+            {
+                chain.has_healed_siblings = true;
             }
         }
     }
@@ -3139,6 +3165,7 @@ pub fn build_procedural_test_avatar() -> VrmModel {
                 .collect(),
             collider_indices: vec![0, 1],
             center_node: None,
+            has_healed_siblings: false,
         });
     }
     for (label, [h0, h1, h2]) in [("HairL", [hair_l0, hair_l1, hair_l2]), ("HairR", [hair_r0, hair_r1, hair_r2])] {
@@ -3157,6 +3184,7 @@ pub fn build_procedural_test_avatar() -> VrmModel {
                 .collect(),
             collider_indices: Vec::new(),
             center_node: None,
+            has_healed_siblings: false,
         });
     }
 
