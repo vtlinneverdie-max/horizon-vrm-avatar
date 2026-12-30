@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::anim::{
-    PoseInput, ProceduralDampState, apply_distributed_look_at, detect_attack_swing,
-    evaluate_procedural_pose,
+    PoseInput, ProceduralDampState, apply_breathing_overlay, apply_distributed_look_at,
+    detect_attack_swing, evaluate_procedural_pose,
 };
 use crate::hand_pose::{
     HandPoseController, hand_bones_contains, is_left_finger_bone_name, is_right_finger_bone_name,
@@ -1760,6 +1760,22 @@ impl AnimController {
             local_rots,
             local_scales,
         );
+
+        // Apply multi-segment additive breathing & post-sprint panting overlay
+        // (full strength in procedural mode, attenuated to 0.65x during .vrma / embedded clips).
+        let breath_scale = match self.current_layer {
+            ActiveLayer::Procedural(_) => {
+                if pose.gliding {
+                    0.35
+                } else if pose.swimming {
+                    0.45
+                } else {
+                    1.0
+                }
+            }
+            ActiveLayer::Clip { .. } => 0.65,
+        };
+        apply_breathing_overlay(model, &self.proc_damp, breath_scale, local_rots);
 
         // Apply independent Hand Layer on top of Base Pose whenever the active layer does not
         // drive finger rotation tracks (always active in procedural mode).
