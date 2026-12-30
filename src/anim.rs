@@ -704,9 +704,17 @@ pub(crate) fn detect_attack_swing(pose: &PoseInput) -> bool {
     l || r
 }
 
+#[derive(Clone, Debug)]
+pub struct EvaluatedAvatar {
+    pub joint_matrices: Vec<[f32; 16]>,
+    pub head_forward: [f32; 3],
+    pub head_right: [f32; 3],
+}
+
 /// Evaluates node local transforms, runs the glTF/VRMA animation controller
 /// (falling back to procedural poses when no clip is mapped), applies SpringBone
-/// physics, and returns the GPU skinning palette (`joint_world * inverse_bind`).
+/// physics, and returns the GPU skinning palette (`joint_world * inverse_bind`)
+/// along with the world-space head forward/right unit axes.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_avatar(
     model: &VrmModel,
@@ -718,7 +726,7 @@ pub fn evaluate_avatar(
     local_rots: &mut Vec<Quat>,
     local_trans: &mut Vec<Vec3>,
     local_scales: &mut Vec<Vec3>,
-) -> Vec<[f32; 16]> {
+) -> EvaluatedAvatar {
     let n = model.nodes.len();
     world_mats.resize(n, Mat4::IDENTITY);
     local_rots.resize(n, Quat::IDENTITY);
@@ -783,11 +791,16 @@ pub fn evaluate_avatar(
     let root_mat = Mat4::from_trs(Vec3::new(0.0, -model.min_y, 0.0), root_rot, Vec3::new(1.0, 1.0, 1.0));
     let mut palette = Vec::with_capacity(MAX_JOINTS);
 
+    let mut head_skin_mat: Option<Mat4> = None;
     if let Some(skin) = model.skins.first() {
         for (i, &joint_node) in skin.joints.iter().take(MAX_JOINTS).enumerate() {
             let wm = world_mats.get(joint_node).copied().unwrap_or(Mat4::IDENTITY);
             let ibm = skin.inverse_bind_matrices.get(i).copied().unwrap_or(Mat4::IDENTITY);
-            palette.push(root_mat.mul(wm.mul(ibm)).to_cols_array());
+            let skin_mat = root_mat.mul(wm.mul(ibm));
+            if hb.head == Some(joint_node) {
+                head_skin_mat = Some(skin_mat);
+            }
+            palette.push(skin_mat.to_cols_array());
         }
     }
     if palette.is_empty() {
@@ -796,7 +809,42 @@ pub fn evaluate_avatar(
     while palette.len() < MAX_JOINTS {
         palette.push(Mat4::IDENTITY.to_cols_array());
     }
-    palette
+
+    // Extract unified world-space head forward & right unit vectors.
+    // VRM 0.x faces local -Z (character right = +X); VRM 1.0 / GenericGltf faces +Z (right = -X).
+    // Using `root_mat * wm_head * ibm_head` cancels any non-identity bind-pose bone rotation.
+    let head_world_mat = head_skin_mat.unwrap_or_else(|| {
+        hb.head
+            .and_then(|idx| world_mats.get(idx).copied())
+            .map(|wm| root_mat.mul(wm))
+            .unwrap_or(root_mat)
+    });
+    let (local_fwd, local_right) = match model.version {
+        VrmVersion::Vrm0 => (Vec3::new(0.0, 0.0, -1.0), Vec3::new(1.0, 0.0, 0.0)),
+        VrmVersion::Vrm1 | VrmVersion::GenericGltf => {
+            (Vec3::new(0.0, 0.0, 1.0), Vec3::new(-1.0, 0.0, 0.0))
+        }
+    };
+    let mut head_forward = head_world_mat.transform_dir(local_fwd).normalize_or_zero();
+    if head_forward.length_sq() < 1e-6 {
+        head_forward = root_mat.transform_dir(local_fwd).normalize_or_zero();
+    }
+    if head_forward.length_sq() < 1e-6 {
+        head_forward = Vec3::new(0.0, 0.0, 1.0);
+    }
+    let mut head_right = head_world_mat.transform_dir(local_right).normalize_or_zero();
+    if head_right.length_sq() < 1e-6 {
+        head_right = root_mat.transform_dir(local_right).normalize_or_zero();
+    }
+    if head_right.length_sq() < 1e-6 {
+        head_right = Vec3::new(-1.0, 0.0, 0.0);
+    }
+
+    EvaluatedAvatar {
+        joint_matrices: palette,
+        head_forward: head_forward.to_array(),
+        head_right: head_right.to_array(),
+    }
 }
 
 /// Distributes look-at yaw across `chest` (15%), `upper_chest` (15%), `neck` (25%), and `head`

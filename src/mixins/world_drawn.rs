@@ -16,6 +16,7 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         double_sided: bool,
         render_queue: i32,
         outline_enabled: bool,
+        surface_kind: u32,
     }
 
     struct OffscreenTargets {
@@ -26,6 +27,10 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         _resolve_color_view: wgpu::TextureView,
         _msaa_depth: wgpu::Texture,
         msaa_depth_view: wgpu::TextureView,
+        _hair_depth: wgpu::Texture,
+        hair_depth_view: wgpu::TextureView,
+        _avatar_depth: wgpu::Texture,
+        avatar_depth_view: wgpu::TextureView,
         composite_bg: wgpu::BindGroup,
     }
 
@@ -33,9 +38,12 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         shader: wgpu::ShaderModule,
         composite_shader: wgpu::ShaderModule,
         frame_bgl: wgpu::BindGroupLayout,
+        prepass_frame_bgl: wgpu::BindGroupLayout,
         mat_bgl: wgpu::BindGroupLayout,
         composite_bgl: wgpu::BindGroupLayout,
         pipeline_layout: wgpu::PipelineLayout,
+        prepass_opaque_pipeline_layout: wgpu::PipelineLayout,
+        prepass_mask_pipeline_layout: wgpu::PipelineLayout,
         shadow_pipeline_layout: wgpu::PipelineLayout,
         composite_pipeline_layout: wgpu::PipelineLayout,
         sampler: wgpu::Sampler,
@@ -47,6 +55,8 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         frame_uniform_buf: wgpu::Buffer,
         joint_buf: wgpu::Buffer,
         pipelines: ::std::collections::HashMap<(u32, bool), wgpu::RenderPipeline>,
+        hair_depth_pipelines: ::std::collections::HashMap<(bool, bool), wgpu::RenderPipeline>,
+        avatar_depth_pipelines: ::std::collections::HashMap<(bool, bool), wgpu::RenderPipeline>,
         outline_pipeline: ::core::option::Option<wgpu::RenderPipeline>,
         contact_shadow_pipeline: ::core::option::Option<wgpu::RenderPipeline>,
         composite_pipelines: ::std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
@@ -56,6 +66,8 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         opaque_order: ::std::vec::Vec<usize>,
         mask_order: ::std::vec::Vec<usize>,
         blend_order: ::std::vec::Vec<usize>,
+        hair_opaque_order: ::std::vec::Vec<usize>,
+        hair_mask_order: ::std::vec::Vec<usize>,
         uploaded_revision: u64,
     }
 
@@ -74,6 +86,8 @@ fn world_drawn(world: &mut WorldDrawn<'_>) {
         sunrise_nv: [f32; 4],         // rgb = linear sunrise_color, w = sunrise_color[3] (strength)
         fog_color_water: [f32; 4],    // rgb = linear fog/water_fog color, w = underwater (1.0 or 0.0)
         fog_params: [f32; 4],         // x = env_start, y = env_end, z = rd_end, w = night_vision (0..1)
+        head_forward_pad: [f32; 4],   // xyz = unified world-space head forward unit axis
+        head_right_pad: [f32; 4],     // xyz = unified world-space head right unit axis
     }
 
     #[repr(C)]
@@ -382,6 +396,8 @@ struct FrameUniform {
     sunrise_nv: vec4<f32>,
     fog_color_water: vec4<f32>,
     fog_params: vec4<f32>,
+    head_forward_pad: vec4<f32>,
+    head_right_pad: vec4<f32>,
 };
 
 struct MaterialUniform {
@@ -399,6 +415,8 @@ struct MaterialUniform {
 @group(0) @binding(0) var<uniform> frame: FrameUniform;
 @group(0) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;
 @group(0) @binding(2) var world_depth: texture_depth_2d;
+@group(0) @binding(3) var hair_depth: texture_depth_2d;
+@group(0) @binding(4) var avatar_depth: texture_depth_2d;
 
 @group(1) @binding(0) var<uniform> mat: MaterialUniform;
 @group(1) @binding(1) var base_tex: texture_2d<f32>;
@@ -435,10 +453,16 @@ struct OutlineVsOut {
     @location(0) uv: vec2<f32>,
     @location(1) width_mask: f32,
     @location(2) rel_pos: vec3<f32>,
+    @location(3) face_factor: f32,
 };
 
 struct ShadowVsOut {
     @builtin(position) clip_pos: vec4<f32>,
+};
+
+struct HairDepthVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
 };
 
 struct MaskFsOut {
@@ -482,31 +506,49 @@ fn vs_outline(v: VsIn) -> OutlineVsOut {
     let sn_len = length(skinned_snrm);
     let n_smooth = select(vec3<f32>(0.0, 1.0, 0.0), skinned_snrm / max(sn_len, 1e-5), sn_len > 1e-5);
 
-    var rel_pos = skinned_pos * frame.model_offset_scale.w + frame.model_offset_scale.xyz;
+    let rel_pos = skinned_pos * frame.model_offset_scale.w + frame.model_offset_scale.xyz;
     let dist = length(rel_pos);
     let width_mask = textureSampleLevel(outline_width_tex, tex_smp, v.uv, 0.0).g;
+    let face_w = v.smooth_normal_face.w;
 
     let base_w = mat.outline_color.w;
-    var width = 0.0;
+    var mat_scale = 0.0;
     if (mat.params1.y > 1.5) {
-        // ScreenCoordinates: fraction of screen height
-        width = clamp(dist * base_w * 0.25, 0.00035, 0.0022) * width_mask;
+        // ScreenCoordinates: normalized proportion without over-inflation
+        mat_scale = clamp(base_w / 0.0030, 0.65, 1.25);
     } else if (mat.params1.y > 0.5) {
-        // WorldCoordinates: fine ~1px anime ink linework without close-up/distance bloat
-        let base_clamped = clamp(base_w * 0.55, 0.00035, 0.0014);
-        let dist_floor = dist * 0.00022 * clamp(base_w / 0.0010, 0.65, 1.35);
-        width = clamp(max(base_clamped, dist_floor), 0.00035, 0.0022) * width_mask;
+        // WorldCoordinates: normalized proportion without over-inflation
+        mat_scale = clamp(base_w / 0.0015, 0.65, 1.25);
     }
 
-    rel_pos = rel_pos + n_smooth * width;
-    // Slight view-away push avoids Z-fighting on thin double-sided hair/cloth cards.
-    rel_pos = rel_pos + normalize(rel_pos + vec3<f32>(0.0, 0.0, 1e-5)) * 0.0008;
+    // Distance-compensated target pixel width:
+    // near (<2.5m): ~0.95..1.25px, mid (2.5..10m): ~1.25..1.32px continuous, far (>14m): fade to 0.5px
+    let near_to_mid = mix(0.95, 1.30, smoothstep(0.8, 3.0, dist));
+    let dist_px = mix(near_to_mid, 0.50, smoothstep(10.5, 18.0, dist));
+    let face_scale = mix(1.0, 0.42, smoothstep(0.35, 0.45, face_w));
+    let px_width = dist_px * mat_scale * width_mask * face_scale;
+
+    // FOV-compensated Clip Space extrusion
+    let clip_base = frame.view_proj * vec4<f32>(rel_pos, 1.0);
+    let clip_n = (frame.view_proj * vec4<f32>(n_smooth, 0.0)).xy;
+    let clip_n_len = length(clip_n);
+    let clip_n_dir = select(vec2<f32>(0.0, 0.0), clip_n / max(clip_n_len, 1e-5), clip_n_len > 1e-5);
+    let vp_size = max(frame.viewport_shadow.xy, vec2<f32>(1.0, 1.0));
+    let clip_off = clip_n_dir * (px_width * 2.0 / vp_size) * clip_base.w;
+    // Slight Reverse-Z depth push-back avoids Z-fighting on thin hair/cloth cards
+    let clip = vec4<f32>(
+        clip_base.x + clip_off.x,
+        clip_base.y + clip_off.y,
+        clip_base.z - 0.00004 * clip_base.w,
+        clip_base.w,
+    );
 
     var out: OutlineVsOut;
-    out.clip_pos = frame.view_proj * vec4<f32>(rel_pos, 1.0);
+    out.clip_pos = clip;
     out.uv = v.uv;
     out.width_mask = width_mask;
     out.rel_pos = rel_pos;
+    out.face_factor = face_w;
     return out;
 }
 
@@ -542,6 +584,25 @@ fn vs_contact_shadow(@builtin(vertex_index) vid: u32) -> ShadowVsOut {
     return out;
 }
 
+@vertex
+fn vs_hair_depth_opaque(v: VsIn) -> @builtin(position) vec4<f32> {
+    let skin = compute_skin(v.joints, v.weights);
+    let skinned_pos = (skin * vec4<f32>(v.pos, 1.0)).xyz;
+    let rel_pos = skinned_pos * frame.model_offset_scale.w + frame.model_offset_scale.xyz;
+    return frame.view_proj * vec4<f32>(rel_pos, 1.0);
+}
+
+@vertex
+fn vs_hair_depth_mask(v: VsIn) -> HairDepthVsOut {
+    let skin = compute_skin(v.joints, v.weights);
+    let skinned_pos = (skin * vec4<f32>(v.pos, 1.0)).xyz;
+    let rel_pos = skinned_pos * frame.model_offset_scale.w + frame.model_offset_scale.xyz;
+    var out: HairDepthVsOut;
+    out.clip_pos = frame.view_proj * vec4<f32>(rel_pos, 1.0);
+    out.uv = v.uv;
+    return out;
+}
+
 fn is_world_occluded(clip_pos: vec4<f32>) -> bool {
     if (frame.depth_params.z < 0.0) {
         return false;
@@ -550,6 +611,32 @@ fn is_world_occluded(clip_pos: vec4<f32>) -> bool {
     let coord = clamp(floor(clip_pos.xy * frame.depth_params.xy), vec2<f32>(0.0), max_coord);
     let world_z = textureLoad(world_depth, vec2<i32>(coord), 0);
     return clip_pos.z < world_z;
+}
+
+@fragment
+fn fs_hair_depth(in: HairDepthVsOut) {
+    let base = textureSample(base_tex, tex_smp, in.uv);
+    let col_a = base.a * mat.base_color.a;
+    let cutoff = select(mat.params0.x, max(mat.params0.x, 0.35), mat.params0.y > 1.5);
+    if (col_a < cutoff) {
+        discard;
+    }
+}
+
+@fragment
+fn fs_avatar_depth_opaque(@builtin(position) clip_pos: vec4<f32>) {
+    if (is_world_occluded(clip_pos)) {
+        discard;
+    }
+}
+
+@fragment
+fn fs_avatar_depth_mask(in: HairDepthVsOut) {
+    let base = textureSample(base_tex, tex_smp, in.uv);
+    let col_a = base.a * mat.base_color.a;
+    if (is_world_occluded(in.clip_pos) || col_a < mat.params0.x) {
+        discard;
+    }
 }
 
 fn apply_bump_normal(
@@ -610,6 +697,73 @@ fn apply_world_fog(color: vec3<f32>, rel_pos: vec3<f32>) -> vec3<f32> {
     return res;
 }
 
+fn sample_hair_shadow_tap(
+    sample_px: vec2<f32>,
+    vp_size: vec2<f32>,
+    face_z: f32,
+    cam_dist: f32,
+) -> f32 {
+    let max_px = max(vp_size - vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 0.0));
+    let coord = clamp(floor(sample_px), vec2<f32>(0.0), max_px);
+    let hair_z = textureLoad(hair_depth, vec2<i32>(coord), 0);
+    // Reverse-Z: hair_z must be written (> 0) and strictly closer than face pixel
+    if (hair_z <= face_z + 0.00005) {
+        return 0.0;
+    }
+    let ndc_x = ((coord.x + 0.5) / max(vp_size.x, 1.0)) * 2.0 - 1.0;
+    let ndc_y = 1.0 - ((coord.y + 0.5) / max(vp_size.y, 1.0)) * 2.0;
+    let hair_rel4 = frame.inv_view_proj * vec4<f32>(ndc_x, ndc_y, hair_z, 1.0);
+    if (abs(hair_rel4.w) < 1e-6) {
+        return 0.0;
+    }
+    let hair_rel = hair_rel4.xyz / hair_rel4.w;
+    let depth_diff = cam_dist - length(hair_rel);
+    if (depth_diff <= 0.001 || depth_diff >= 0.28) {
+        return 0.0;
+    }
+    return smoothstep(0.28, 0.14, depth_diff);
+}
+
+fn compute_hair_cast_shadow(
+    clip_pos: vec4<f32>,
+    rel_pos: vec3<f32>,
+    l: vec3<f32>,
+    l_fwd: f32,
+    face_factor: f32,
+) -> f32 {
+    let vp_size = frame.viewport_shadow.xy;
+    if (vp_size.x < 1.0 || vp_size.y < 1.0) {
+        return 0.0;
+    }
+    let front_mod = smoothstep(-0.2, 0.3, l_fwd);
+    if (front_mod <= 0.001) {
+        return 0.0;
+    }
+    let p_lit_clip = frame.view_proj * vec4<f32>(rel_pos + l * 0.04, 1.0);
+    let lit_ndc = p_lit_clip.xy / max(abs(p_lit_clip.w), 1e-4);
+    let lit_px = vec2<f32>(
+        (lit_ndc.x * 0.5 + 0.5) * vp_size.x,
+        (0.5 - lit_ndc.y * 0.5) * vp_size.y,
+    );
+    let raw_dir = lit_px - clip_pos.xy;
+    let dir_len = length(raw_dir);
+    let light_screen_dir = select(
+        vec2<f32>(0.0, -1.0),
+        raw_dir / max(dir_len, 1e-4),
+        dir_len > 1e-3,
+    );
+    let cam_dist = length(rel_pos);
+    let offset_px = clamp(12.0 / max(cam_dist, 0.8), 2.0, 14.0);
+    let weighted_offset = light_screen_dir * vec2<f32>(0.85, 1.05) * offset_px;
+    let perp = vec2<f32>(-light_screen_dir.y, light_screen_dir.x) * (offset_px * 0.14);
+
+    let h0 = sample_hair_shadow_tap(clip_pos.xy + weighted_offset * 0.72, vp_size, clip_pos.z, cam_dist);
+    let h1 = sample_hair_shadow_tap(clip_pos.xy + weighted_offset + perp, vp_size, clip_pos.z, cam_dist);
+    let h2 = sample_hair_shadow_tap(clip_pos.xy + weighted_offset - perp, vp_size, clip_pos.z, cam_dist);
+    let hit = clamp(h0 * 0.40 + h1 * 0.30 + h2 * 0.30, 0.0, 1.0);
+    return hit * front_mod * smoothstep(0.5, 0.85, face_factor);
+}
+
 fn shade_mtoon_full(
     base_rgb: vec3<f32>,
     shade_rgb: vec3<f32>,
@@ -619,8 +773,10 @@ fn shade_mtoon_full(
     normal_in: vec3<f32>,
     tangent_in: vec4<f32>,
     rel_pos: vec3<f32>,
+    clip_pos: vec4<f32>,
     face_factor: f32,
     is_front: bool,
+    enable_hair_shadow: bool,
 ) -> vec3<f32> {
     let n = apply_bump_normal(normal_in, tangent_in, nmap_sample, face_factor, is_front);
     let v = normalize(-rel_pos + vec3<f32>(0.0, 0.0, 1e-5));
@@ -637,6 +793,12 @@ fn shade_mtoon_full(
     let ndotl = dot(n, l);
     let ndotv = clamp(dot(n, v), 0.0, 1.0);
 
+    // Unified world-space head horizontal projection for clean anime face directional shading
+    let head_fwd = normalize(frame.head_forward_pad.xyz + vec3<f32>(0.0, 0.0, 1e-5));
+    let head_right = normalize(frame.head_right_pad.xyz + vec3<f32>(1e-5, 0.0, 0.0));
+    let l_fwd = dot(l, head_fwd);
+    let l_right = dot(l, head_right);
+
     // Per-material semantic surface classification
     let surf_kind = mat.extra_params.x;
     let is_eye = abs(surf_kind - 3.0) < 0.5;
@@ -648,8 +810,18 @@ fn shade_mtoon_full(
     let half_w = max(1.0 - mat.params0.w, 0.04);
     let eff_half_w = max(half_w, 0.14 * face_factor);
     var cel = clamp((ndotl + mat.params0.z + eff_half_w) / (2.0 * eff_half_w), 0.0, 1.0);
-    // Gentle anti-black-shadow guard on face vertices (keeps face cohesive with body skin)
-    cel = mix(cel, max(cel, 0.22), 0.25 * face_factor);
+    if (face_factor > 0.5 && !is_eye) {
+        // Clean head-directional anime face shadow: luminous under front light, crisp cheek terminator under side light, uniform warm shade under backlight
+        let n_fwd = dot(n, head_fwd);
+        let n_right = dot(n, head_right);
+        let head_horiz_dot = n_fwd * l_fwd + n_right * l_right;
+        let dir_signal = head_horiz_dot * 0.76 + l_fwd * 0.34;
+        let head_cel = smoothstep(-0.22, 0.30, dir_signal);
+        let face_blend = smoothstep(0.5, 0.85, face_factor);
+        let clean_face_cel = mix(cel, head_cel, 0.72);
+        let front_lift = smoothstep(0.20, 0.70, l_fwd) * 0.14;
+        cel = mix(cel, clamp(clean_face_cel + front_lift, 0.0, 1.0), face_blend);
+    }
     if (is_eye) {
         // Keep sclera & iris clear and luminous under mild backlight
         cel = max(cel, 0.45);
@@ -713,6 +885,19 @@ fn shade_mtoon_full(
         max(lit_albedo, vec3<f32>(0.01)) * 1.08 + vec3<f32>(0.05),
     );
     let env_lum = clamp(sky_scale + block_contrib * 0.45, 0.25, 1.0);
+
+    // Screen-space Hair Cast Shadow on Face (clean warm translucent bangs shadow)
+    if (enable_hair_shadow && face_factor > 0.5 && !is_eye) {
+        let hair_shadow = compute_hair_cast_shadow(clip_pos, rel_pos, l, l_fwd, face_factor);
+        if (hair_shadow > 0.001) {
+            let hair_shadow_col = shade_albedo
+                * min(shadow_light, vec3<f32>(0.96))
+                * sky_scale
+                * vec3<f32>(1.05, 0.94, 0.89)
+                + torch_diffuse * 0.72;
+            diffuse = mix(diffuse, hair_shadow_col, hair_shadow * 0.55);
+        }
+    }
 
     // Shadow border SSS / chromatic terminator tint (scaled by env brightness so dark areas never glow)
     let sss_band = exp(-pow((cel - 0.48) * 5.0, 2.0)) * (1.0 - abs(cel * 2.0 - 1.0) * 0.25);
@@ -794,14 +979,50 @@ fn shade_mtoon_full(
         * rim_tex_rgb
         * mix(vec3<f32>(1.0), rim_env_light, mat.params1.x);
 
-    // Stylized anime directional Fresnel rim for crisp silhouette separation
+    // Stylized anime rim light: Screen-Space Depth-Based equal-width silhouette rim + minimal Fresnel fill
+    let vp_size = frame.viewport_shadow.xy;
+    var ss_rim = vec3<f32>(0.0);
+    if (vp_size.x >= 1.0 && vp_size.y >= 1.0) {
+        let n_view_raw = vec2<f32>(dot(view_right, n), -dot(view_up, n));
+        let n_view_len = length(n_view_raw);
+        let n_view_xy = select(
+            vec2<f32>(0.0, -1.0),
+            n_view_raw / max(n_view_len, 1e-4),
+            n_view_len > 1e-3,
+        );
+        let rim_px = clamp(4.2 / max(length(rel_pos) * 0.45, 0.7), 1.4, 3.8);
+        let viewport_max = max(vp_size - vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 0.0));
+        let sample_coord = clamp(floor(clip_pos.xy + n_view_xy * rim_px), vec2<f32>(0.0), viewport_max);
+        let neighbor_z = textureLoad(avatar_depth, vec2<i32>(sample_coord), 0);
+        let depth_edge_threshold = max(clip_pos.z * 0.065, 0.00008);
+        var edge_hit = 0.0;
+        if (neighbor_z <= 1e-6) {
+            edge_hit = 1.0;
+        } else {
+            let z_diff = clip_pos.z - neighbor_z;
+            if (z_diff > depth_edge_threshold) {
+                edge_hit = smoothstep(depth_edge_threshold, depth_edge_threshold * 2.2, z_diff);
+            }
+        }
+        let rim_light_dir = smoothstep(-0.35, 0.55, ndotl * 0.75 + n.y * 0.25);
+        let rim_mask = smoothstep(0.0, 1.0, edge_hit) * rim_light_dir * smoothstep(0.10, 0.32, n_view_len);
+        let ss_rim_col = mix(sky_dir_col, vec3<f32>(1.0, 0.97, 0.92), 0.55);
+        ss_rim = ss_rim_col
+            * rim_mask
+            * 0.36
+            * env_lum
+            * mix(0.28, 1.0, day_t)
+            * mix(1.0, 0.45, face_factor);
+    }
+
+    // Minimal Fresnel fill (reduced from 0.20 to 0.05 to eliminate glossy plastic sheen on flat torso/legs)
     let anime_fresnel = pow(clamp(1.0 - ndotv, 0.0, 1.0), 3.6);
     let rim_dir = smoothstep(-0.25, 0.75, ndotl) * 0.65 + smoothstep(-0.10, 0.85, n.y) * 0.35;
     let anime_rim_col = mix(sky_dir_col, vec3<f32>(1.0, 0.96, 0.91), 0.35);
     let anime_rim = anime_fresnel
         * rim_dir
         * anime_rim_col
-        * 0.20
+        * 0.05
         * env_lum
         * mix(0.35, 1.0, day_t)
         * mix(1.0, 0.50, face_factor);
@@ -809,7 +1030,7 @@ fn shade_mtoon_full(
     // Emission (_EmissionMap) — unattenuated by world light
     let emission = emission_tex_rgb * mat.emission_color.rgb;
 
-    var lit_total = diffuse + spec_total + matcap + mtoon_rim + anime_rim + emission;
+    var lit_total = diffuse + spec_total + matcap + mtoon_rim + ss_rim + anime_rim + emission;
     lit_total = apply_world_fog(lit_total, rel_pos);
     let hurt = clamp(frame.ambient_rgb.w, 0.0, 0.85);
     return mix(lit_total, vec3<f32>(0.92, 0.08, 0.08), hurt);
@@ -831,8 +1052,10 @@ fn fs_opaque(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) v
         in.normal,
         in.tangent,
         in.rel_pos,
+        in.clip_pos,
         in.face_factor,
         is_front,
+        true,
     );
     if (is_world_occluded(in.clip_pos)) {
         discard;
@@ -856,8 +1079,10 @@ fn fs_mask(in: VsOut, @builtin(front_facing) is_front: bool) -> MaskFsOut {
         in.normal,
         in.tangent,
         in.rel_pos,
+        in.clip_pos,
         in.face_factor,
         is_front,
+        true,
     );
     let col_a = base.a * mat.base_color.a;
     let fw = max(fwidth(col_a), 0.06);
@@ -895,8 +1120,10 @@ fn fs_blend(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) ve
         in.normal,
         in.tangent,
         in.rel_pos,
+        in.clip_pos,
         in.face_factor,
         is_front,
+        false,
     );
     let col_a = base.a * mat.base_color.a;
     if (is_world_occluded(in.clip_pos) || col_a < (1.0 / 255.0)) {
@@ -938,6 +1165,11 @@ fn fs_outline(in: OutlineVsOut) -> @location(0) vec4<f32> {
     } else {
         // Soften harsh pure-black fixed outline colors toward darkened surface albedo
         out_col = mix(out_col, max(out_col, albedo * 0.26), 0.55);
+    }
+    if (in.face_factor > 0.4) {
+        // Soften face outline toward warm dark brown / shaded skin ink for delicate close-up linework
+        let warm_skin_ink = max(albedo * vec3<f32>(0.58, 0.40, 0.34), vec3<f32>(0.18, 0.10, 0.08));
+        out_col = mix(out_col, warm_skin_ink, 0.58 * smoothstep(0.4, 0.75, in.face_factor));
     }
     out_col = out_col * env_col;
     out_col = apply_world_fog(out_col, in.rel_pos);
@@ -1052,6 +1284,32 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         });
         let msaa_depth_view = msaa_depth.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let hair_depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vrm_hair_depth"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let hair_depth_view = hair_depth.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let avatar_depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vrm_avatar_depth"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let avatar_depth_view = avatar_depth.create_view(&wgpu::TextureViewDescriptor::default());
+
         let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vrm_composite_bg"),
             layout: composite_bgl,
@@ -1069,6 +1327,10 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             _resolve_color_view: resolve_color_view,
             _msaa_depth: msaa_depth,
             msaa_depth_view,
+            _hair_depth: hair_depth,
+            hair_depth_view,
+            _avatar_depth: avatar_depth,
+            avatar_depth_view,
             composite_bg,
         }
     }
@@ -1086,6 +1348,62 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vrm_frame_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Depth,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Depth,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Depth,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let prepass_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vrm_prepass_frame_bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -1186,6 +1504,20 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             immediate_size: 0,
         });
 
+        let prepass_opaque_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vrm_prepass_opaque_pipeline_layout"),
+                bind_group_layouts: &[Some(&prepass_frame_bgl)],
+                immediate_size: 0,
+            });
+
+        let prepass_mask_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vrm_prepass_mask_pipeline_layout"),
+                bind_group_layouts: &[Some(&prepass_frame_bgl), Some(&mat_bgl)],
+                immediate_size: 0,
+            });
+
         let shadow_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("vrm_shadow_pipeline_layout"),
@@ -1251,9 +1583,12 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             shader,
             composite_shader,
             frame_bgl,
+            prepass_frame_bgl,
             mat_bgl,
             composite_bgl,
             pipeline_layout,
+            prepass_opaque_pipeline_layout,
+            prepass_mask_pipeline_layout,
             shadow_pipeline_layout,
             composite_pipeline_layout,
             sampler,
@@ -1265,6 +1600,8 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             frame_uniform_buf,
             joint_buf,
             pipelines: ::std::collections::HashMap::new(),
+            hair_depth_pipelines: ::std::collections::HashMap::new(),
+            avatar_depth_pipelines: ::std::collections::HashMap::new(),
             outline_pipeline: None,
             contact_shadow_pipeline: None,
             composite_pipelines: ::std::collections::HashMap::new(),
@@ -1274,6 +1611,8 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             opaque_order: ::std::vec::Vec::new(),
             mask_order: ::std::vec::Vec::new(),
             blend_order: ::std::vec::Vec::new(),
+            hair_opaque_order: ::std::vec::Vec::new(),
+            hair_mask_order: ::std::vec::Vec::new(),
             uploaded_revision: 0,
         }
     }
@@ -1482,6 +1821,149 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             cache: None,
         });
         renderer.contact_shadow_pipeline = Some(pipe);
+    }
+
+    fn ensure_hair_depth_pipeline(
+        renderer: &mut GpuAvatarRenderer,
+        device: &wgpu::Device,
+        use_mask_fs: bool,
+        double_sided: bool,
+    ) {
+        let key = (use_mask_fs, double_sided);
+        renderer.hair_depth_pipelines.entry(key).or_insert_with(|| {
+            let attrs = vertex_attrs();
+            let vbl = wgpu::VertexBufferLayout {
+                array_stride: 96,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &attrs,
+            };
+            let layout = if use_mask_fs {
+                &renderer.prepass_mask_pipeline_layout
+            } else {
+                &renderer.prepass_opaque_pipeline_layout
+            };
+            let vs_entry = if use_mask_fs {
+                "vs_hair_depth_mask"
+            } else {
+                "vs_hair_depth_opaque"
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("vrm_hair_depth_pipeline"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &renderer.shader,
+                    entry_point: Some(vs_entry),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(vbl)],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: if double_sided {
+                        None
+                    } else {
+                        Some(wgpu::Face::Back)
+                    },
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                fragment: if use_mask_fs {
+                    Some(wgpu::FragmentState {
+                        module: &renderer.shader,
+                        entry_point: Some("fs_hair_depth"),
+                        compilation_options: Default::default(),
+                        targets: &[],
+                    })
+                } else {
+                    None
+                },
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+    }
+
+    fn ensure_avatar_depth_pipeline(
+        renderer: &mut GpuAvatarRenderer,
+        device: &wgpu::Device,
+        use_mask_fs: bool,
+        double_sided: bool,
+    ) {
+        let key = (use_mask_fs, double_sided);
+        renderer.avatar_depth_pipelines.entry(key).or_insert_with(|| {
+            let attrs = vertex_attrs();
+            let vbl = wgpu::VertexBufferLayout {
+                array_stride: 96,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &attrs,
+            };
+            let layout = if use_mask_fs {
+                &renderer.prepass_mask_pipeline_layout
+            } else {
+                &renderer.prepass_opaque_pipeline_layout
+            };
+            let vs_entry = if use_mask_fs {
+                "vs_hair_depth_mask"
+            } else {
+                "vs_hair_depth_opaque"
+            };
+            let fs_entry = if use_mask_fs {
+                "fs_avatar_depth_mask"
+            } else {
+                "fs_avatar_depth_opaque"
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("vrm_avatar_depth_pipeline"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &renderer.shader,
+                    entry_point: Some(vs_entry),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(vbl)],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: if double_sided {
+                        None
+                    } else {
+                        Some(wgpu::Face::Back)
+                    },
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &renderer.shader,
+                    entry_point: Some(fs_entry),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
     }
 
     fn ensure_composite_pipeline(
@@ -1701,6 +2183,7 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 outline_enabled: m.outline_width_mode != 0
                     && m.outline_width > 1e-6
                     && m.alpha_mode != 2,
+                surface_kind: m.surface_kind,
             });
         }
 
@@ -1723,6 +2206,8 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let mut opaque_order = ::std::vec::Vec::new();
         let mut mask_order = ::std::vec::Vec::new();
         let mut blend_order = ::std::vec::Vec::new();
+        let mut hair_opaque_order = ::std::vec::Vec::new();
+        let mut hair_mask_order = ::std::vec::Vec::new();
         if !materials.is_empty() {
             for (idx, mesh) in meshes.iter().enumerate() {
                 let mat = &materials[mesh.material_index.min(materials.len() - 1)];
@@ -1730,6 +2215,13 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     1 => mask_order.push(idx),
                     2 => blend_order.push(idx),
                     _ => opaque_order.push(idx),
+                }
+                if mat.surface_kind == 2 {
+                    if mat.alpha_mode == 0 {
+                        hair_opaque_order.push(idx);
+                    } else {
+                        hair_mask_order.push(idx);
+                    }
                 }
             }
             let mat_count = materials.len();
@@ -1746,6 +2238,8 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         renderer.opaque_order = opaque_order;
         renderer.mask_order = mask_order;
         renderer.blend_order = blend_order;
+        renderer.hair_opaque_order = hair_opaque_order;
+        renderer.hair_mask_order = hair_mask_order;
         renderer.uploaded_revision = upload.revision;
     }
 
@@ -1898,6 +2392,18 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         sunrise_nv,
         fog_color_water,
         fog_params,
+        head_forward_pad: [
+            prepared.head_forward[0],
+            prepared.head_forward[1],
+            prepared.head_forward[2],
+            0.0,
+        ],
+        head_right_pad: [
+            prepared.head_right[0],
+            prepared.head_right[1],
+            prepared.head_right[2],
+            0.0,
+        ],
     };
 
     world
@@ -1905,6 +2411,53 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         .write_buffer(&renderer.frame_uniform_buf, 0, as_bytes(&frame_u));
     let joint_bytes = slice_as_bytes(&prepared.joint_matrices);
     world.queue.write_buffer(&renderer.joint_buf, 0, joint_bytes);
+
+    // Ensure offscreen 4x MSAA + single-sample hair depth targets match current color target size.
+    if renderer.offscreen.as_ref().map(|t| t.size) != Some(world.size) {
+        let targets = create_offscreen_targets(world.device, &renderer.composite_bgl, world.size);
+        renderer.offscreen = Some(targets);
+    }
+
+    // Pre-build any missing pipelines before opening the render passes.
+    for i in 0..renderer.materials.len() {
+        let alpha_mode = renderer.materials[i].alpha_mode;
+        let double_sided = renderer.materials[i].double_sided;
+        let surface_kind = renderer.materials[i].surface_kind;
+        ensure_avatar_pipeline(&mut renderer, world.device, alpha_mode, double_sided);
+        if alpha_mode != 2 {
+            ensure_avatar_depth_pipeline(&mut renderer, world.device, alpha_mode == 1, double_sided);
+        }
+        if surface_kind == 2 {
+            ensure_hair_depth_pipeline(&mut renderer, world.device, alpha_mode != 0, double_sided);
+        }
+    }
+    ensure_outline_pipeline(&mut renderer, world.device);
+    ensure_contact_shadow_pipeline(&mut renderer, world.device);
+    let color_format = world.color_format;
+    ensure_composite_pipeline(&mut renderer, world.device, color_format);
+
+    let Some(offscreen) = renderer.offscreen.as_ref() else {
+        return;
+    };
+
+    let prepass_frame_bg = world.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("vrm_prepass_frame_bg"),
+        layout: &renderer.prepass_frame_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: renderer.frame_uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: renderer.joint_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(world.depth),
+            },
+        ],
+    });
 
     let frame_bg = world.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("vrm_frame_bg"),
@@ -1922,29 +2475,102 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 binding: 2,
                 resource: wgpu::BindingResource::TextureView(world.depth),
             },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&offscreen.hair_depth_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&offscreen.avatar_depth_view),
+            },
         ],
     });
 
-    // Ensure offscreen 4x MSAA targets match current color target size.
-    if renderer.offscreen.as_ref().map(|t| t.size) != Some(world.size) {
-        let targets = create_offscreen_targets(world.device, &renderer.composite_bgl, world.size);
-        renderer.offscreen = Some(targets);
+    // Pass 0a: lightweight single-sample Hair Depth Pass (Reverse-Z cleared to 0.0) for Screen-Space Hair Cast Shadow on Face.
+    {
+        let mut pass = world.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vrm_hair_depth_pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &offscreen.hair_depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_bind_group(0, &prepass_frame_bg, &[]);
+        for &mesh_idx in renderer.hair_opaque_order.as_slice() {
+            let mesh = &renderer.meshes[mesh_idx];
+            let mat = &renderer.materials[mesh.material_index.min(renderer.materials.len() - 1)];
+            let Some(pipeline) = renderer.hair_depth_pipelines.get(&(false, mat.double_sided))
+            else {
+                continue;
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
+        for &mesh_idx in renderer.hair_mask_order.as_slice() {
+            let mesh = &renderer.meshes[mesh_idx];
+            let mat = &renderer.materials[mesh.material_index.min(renderer.materials.len() - 1)];
+            let Some(pipeline) = renderer.hair_depth_pipelines.get(&(true, mat.double_sided))
+            else {
+                continue;
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(1, &mat.bind_group, &[]);
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
     }
 
-    // Pre-build any missing pipelines before opening the render passes.
-    for i in 0..renderer.materials.len() {
-        let alpha_mode = renderer.materials[i].alpha_mode;
-        let double_sided = renderer.materials[i].double_sided;
-        ensure_avatar_pipeline(&mut renderer, world.device, alpha_mode, double_sided);
+    // Pass 0b: lightweight single-sample Avatar Depth Pre-Pass (world-occluded Reverse-Z) for Screen-Space Depth-Based Rim Light.
+    {
+        let mut pass = world.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vrm_avatar_depth_pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &offscreen.avatar_depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_bind_group(0, &prepass_frame_bg, &[]);
+        for &mesh_idx in renderer.opaque_order.as_slice() {
+            let mesh = &renderer.meshes[mesh_idx];
+            let mat = &renderer.materials[mesh.material_index.min(renderer.materials.len() - 1)];
+            let Some(pipeline) = renderer.avatar_depth_pipelines.get(&(false, mat.double_sided))
+            else {
+                continue;
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
+        for &mesh_idx in renderer.mask_order.as_slice() {
+            let mesh = &renderer.meshes[mesh_idx];
+            let mat = &renderer.materials[mesh.material_index.min(renderer.materials.len() - 1)];
+            let Some(pipeline) = renderer.avatar_depth_pipelines.get(&(true, mat.double_sided))
+            else {
+                continue;
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(1, &mat.bind_group, &[]);
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
     }
-    ensure_outline_pipeline(&mut renderer, world.device);
-    ensure_contact_shadow_pipeline(&mut renderer, world.device);
-    let color_format = world.color_format;
-    ensure_composite_pipeline(&mut renderer, world.device, color_format);
-
-    let Some(offscreen) = renderer.offscreen.as_ref() else {
-        return;
-    };
 
     // Pass 1: render contact shadow, avatar, inverted-hull outlines, and blend meshes into 4x MSAA offscreen target.
     {

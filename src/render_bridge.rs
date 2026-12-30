@@ -120,6 +120,8 @@ pub struct PreparedDraw {
     pub packed_light: u32,
     pub hurt_flash: f32,
     pub contact_shadow_strength: f32,
+    pub head_forward: [f32; 3],
+    pub head_right: [f32; 3],
     pub joint_matrices: Vec<[f32; 16]>,
 }
 
@@ -588,7 +590,7 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
         ..
     } = &mut *s;
     anim_ctrl.set_eye_blinking(expr_ctrl.current_blink_weight() > 0.7);
-    let joint_matrices = evaluate_avatar(
+    let evaluated = evaluate_avatar(
         model,
         &pose,
         anim_ctrl,
@@ -630,7 +632,9 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
         packed_light: player.packed_light,
         hurt_flash,
         contact_shadow_strength,
-        joint_matrices,
+        head_forward: evaluated.head_forward,
+        head_right: evaluated.head_right,
+        joint_matrices: evaluated.joint_matrices,
     })
 }
 

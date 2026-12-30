@@ -3252,7 +3252,7 @@ fn preprocess_mesh_normals(model: &mut VrmModel) {
             let ellip = Vec3::new(d.x, d.y * 0.65, d.z).normalize_or_zero();
             if ellip.length_sq() > 1e-4 {
                 let n0 = Vec3::from_array(v.normal).normalize_or_zero();
-                let blend = 0.72 * face_factor;
+                let blend = 0.55 * face_factor;
                 let blended = (n0 * (1.0 - blend) + ellip * blend).normalize_or_zero();
                 if blended.length_sq() > 1e-6 {
                     v.normal = blended.to_array();
