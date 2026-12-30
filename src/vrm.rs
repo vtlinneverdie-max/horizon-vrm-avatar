@@ -127,6 +127,18 @@ impl Default for VrmMaterial {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct MorphVertexDelta {
+    pub vertex_index: u32,
+    pub pos_delta: [f32; 3],
+    pub nrm_delta: [f32; 3],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MorphTargetData {
+    pub deltas: Vec<MorphVertexDelta>,
+}
+
 #[derive(Clone, Debug)]
 pub struct VrmMesh {
     pub vertices: Vec<GpuVertex>,
@@ -135,6 +147,10 @@ pub struct VrmMesh {
     pub skin_index: Option<usize>,
     /// Node index when this mesh is unskinned (rigidly attached to a node).
     pub owner_node: Option<usize>,
+    /// Original index into glTF `meshes[]` before multi-primitive flattening.
+    pub gltf_mesh_index: usize,
+    /// Morph targets for this primitive (empty if mesh has no morph targets).
+    pub morph_targets: Vec<MorphTargetData>,
 }
 
 #[derive(Clone, Debug)]
@@ -384,28 +400,254 @@ pub struct VrmModel {
     pub rest_leg_length: f32,
 }
 
-impl VrmModel {
-    pub fn has_blink(&self) -> bool {
-        let mut has_full = false;
-        let mut has_left = false;
-        let mut has_right = false;
-        for expr in &self.expressions {
-            if expr.binds.is_empty() {
-                continue;
-            }
-            let key = expr
-                .preset
-                .as_deref()
-                .unwrap_or(expr.name.as_str())
-                .to_ascii_lowercase();
-            match key.as_str() {
-                "blink" => has_full = true,
-                "blink_l" | "blinkleft" => has_left = true,
-                "blink_r" | "blinkright" => has_right = true,
-                _ => {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StandardExpression {
+    Neutral,
+    Blink,
+    BlinkLeft,
+    BlinkRight,
+    Happy,
+    Angry,
+    Sad,
+    Relaxed,
+    Surprised,
+    Aa,
+    Ih,
+    Ou,
+    Ee,
+    Oh,
+    LookUp,
+    LookDown,
+    LookLeft,
+    LookRight,
+}
+
+impl StandardExpression {
+    fn canonical_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Neutral => &["neutral"],
+            Self::Blink => &["blink"],
+            Self::BlinkLeft => &["blinkleft", "blink_l", "blink_left"],
+            Self::BlinkRight => &["blinkright", "blink_r", "blink_right"],
+            Self::Happy => &["happy", "joy"],
+            Self::Angry => &["angry"],
+            Self::Sad => &["sad", "sorrow"],
+            Self::Relaxed => &["relaxed", "fun"],
+            Self::Surprised => &["surprised", "surprise"],
+            Self::Aa => &["aa", "a"],
+            Self::Ih => &["ih", "i"],
+            Self::Ou => &["ou", "u"],
+            Self::Ee => &["ee", "e"],
+            Self::Oh => &["oh", "o"],
+            Self::LookUp => &["lookup", "look_up"],
+            Self::LookDown => &["lookdown", "look_down"],
+            Self::LookLeft => &["lookleft", "look_left"],
+            Self::LookRight => &["lookright", "look_right"],
+        }
+    }
+
+    fn cjk_exact_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Neutral => &["通常", "無表情", "无表情", "デフォルト"],
+            Self::Blink => &["まばたき", "瞬き", "眨眼", "闭眼", "閉眼", "両目閉じ"],
+            Self::BlinkLeft => &[
+                "ウィンク",
+                "ウインク",
+                "ウィンク左",
+                "左ウィンク",
+                "ウインク左",
+                "眨左眼",
+                "左眨眼",
+                "左眼闭",
+                "左眼閉",
+                "wink_l",
+                "winkleft",
+                "wink_left",
+            ],
+            Self::BlinkRight => &[
+                "ウィンク右",
+                "右ウィンク",
+                "ウインク右",
+                "ウィンク2",
+                "ウィンク２",
+                "眨右眼",
+                "右眨眼",
+                "右眼闭",
+                "右眼閉",
+                "wink_r",
+                "winkright",
+                "wink_right",
+            ],
+            Self::Happy => &["笑い", "笑顔", "にこり", "喜び", "嬉しい", "開心", "开心", "微笑", "笑"],
+            Self::Angry => &["怒り", "怒", "生氣", "生气", "憤怒", "愤怒"],
+            Self::Sad => &["哀しみ", "悲しみ", "悲しい", "困る", "悲傷", "悲伤", "難過", "难过", "哀"],
+            Self::Relaxed => &["楽しい", "リラックス", "放鬆", "放松", "安心", "和やか"],
+            Self::Surprised => &["びっくり", "驚き", "驚く", "驚訝", "惊讶", "吃驚", "吃惊"],
+            Self::Aa => &["あ", "ア"],
+            Self::Ih => &["い", "イ"],
+            Self::Ou => &["う", "ウ"],
+            Self::Ee => &["え", "エ"],
+            Self::Oh => &["お", "オ"],
+            Self::LookUp => &["見上げ", "向上看"],
+            Self::LookDown => &["見下ろし", "向下看"],
+            Self::LookLeft => &["左見", "向左看"],
+            Self::LookRight => &["右見", "向右看"],
+        }
+    }
+
+    fn cjk_substring_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Blink => &["まばたき", "瞬き", "眨眼", "闭眼", "閉眼"],
+            Self::BlinkLeft => &["ウィンク", "ウインク", "眨左眼", "左眨眼"],
+            Self::BlinkRight => &["ウィンク右", "右ウィンク", "ウインク右", "眨右眼", "右眨眼"],
+            Self::Happy => &["笑い", "笑顔", "開心", "开心", "微笑"],
+            Self::Angry => &["怒り", "生氣", "生气", "憤怒", "愤怒"],
+            Self::Sad => &["哀しみ", "悲しみ", "悲傷", "悲伤", "難過", "难过"],
+            Self::Relaxed => &["楽しい", "リラックス", "放鬆", "放松"],
+            Self::Surprised => &["びっくり", "驚き", "驚訝", "惊讶"],
+            _ => &[],
+        }
+    }
+
+    fn from_alias(query: &str) -> Option<Self> {
+        const ALL: [StandardExpression; 18] = [
+            StandardExpression::Neutral,
+            StandardExpression::Blink,
+            StandardExpression::BlinkLeft,
+            StandardExpression::BlinkRight,
+            StandardExpression::Happy,
+            StandardExpression::Angry,
+            StandardExpression::Sad,
+            StandardExpression::Relaxed,
+            StandardExpression::Surprised,
+            StandardExpression::Aa,
+            StandardExpression::Ih,
+            StandardExpression::Ou,
+            StandardExpression::Ee,
+            StandardExpression::Oh,
+            StandardExpression::LookUp,
+            StandardExpression::LookDown,
+            StandardExpression::LookLeft,
+            StandardExpression::LookRight,
+        ];
+        let trimmed = query.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        for kind in ALL {
+            if kind.canonical_keys().iter().any(|&k| k == lower)
+                || kind.cjk_exact_keys().iter().any(|&k| k == trimmed || k == lower)
+            {
+                return Some(kind);
             }
         }
-        has_full || (has_left && has_right)
+        None
+    }
+}
+
+impl VrmModel {
+    pub fn find_expression_index(&self, kind: StandardExpression) -> Option<usize> {
+        let allow_empty_binds = kind == StandardExpression::Neutral;
+        let is_usable = |e: &VrmExpression| allow_empty_binds || !e.binds.is_empty();
+
+        // Pass 1: exact preset match (VRM 1.0 / VRM 0.x canonical keys)
+        for (i, expr) in self.expressions.iter().enumerate() {
+            if !is_usable(expr) {
+                continue;
+            }
+            if let Some(preset) = expr.preset.as_deref() {
+                let p = preset.trim().to_ascii_lowercase();
+                if kind.canonical_keys().iter().any(|&k| k == p) {
+                    return Some(i);
+                }
+            }
+        }
+
+        // Pass 2: exact name match (canonical keys + CJK exact keys)
+        for (i, expr) in self.expressions.iter().enumerate() {
+            if !is_usable(expr) {
+                continue;
+            }
+            let trimmed = expr.name.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if kind.canonical_keys().iter().any(|&k| k == lower)
+                || kind
+                    .cjk_exact_keys()
+                    .iter()
+                    .any(|&k| k == trimmed || k == lower)
+            {
+                return Some(i);
+            }
+        }
+
+        // Pass 3: CJK / converted-model substring fallback
+        let subs = kind.cjk_substring_keys();
+        if !subs.is_empty() {
+            for (i, expr) in self.expressions.iter().enumerate() {
+                if !is_usable(expr) {
+                    continue;
+                }
+                let trimmed = expr.name.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if kind == StandardExpression::BlinkLeft
+                    && (trimmed.contains('右')
+                        || lower.contains("right")
+                        || lower.ends_with("_r"))
+                {
+                    continue;
+                }
+                if kind == StandardExpression::Blink
+                    && (trimmed.contains('左') || trimmed.contains('右'))
+                {
+                    continue;
+                }
+                if subs.iter().any(|&k| trimmed.contains(k) || lower.contains(k)) {
+                    return Some(i);
+                }
+            }
+        }
+
+        None
+    }
+
+    pub fn find_expression_by_name(&self, query: &str) -> Option<usize> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+
+        // Pass 1: exact case-insensitive match on preset or name (preferring non-empty binds)
+        let mut empty_fallback = None;
+        for (i, expr) in self.expressions.iter().enumerate() {
+            let preset_match = expr
+                .preset
+                .as_deref()
+                .map(|p| p.trim().to_ascii_lowercase() == lower)
+                .unwrap_or(false);
+            let name_match = expr.name.trim().to_ascii_lowercase() == lower;
+            if preset_match || name_match {
+                if !expr.binds.is_empty() {
+                    return Some(i);
+                }
+                if empty_fallback.is_none() {
+                    empty_fallback = Some(i);
+                }
+            }
+        }
+
+        // Pass 2: canonical alias lookup (cross-version VRM 0.x/1.0 & CJK fallback)
+        if let Some(kind) = StandardExpression::from_alias(trimmed)
+            && let Some(idx) = self.find_expression_index(kind)
+        {
+            return Some(idx);
+        }
+
+        empty_fallback
+    }
+
+    pub fn has_blink(&self) -> bool {
+        self.find_expression_index(StandardExpression::Blink).is_some()
+            || (self.find_expression_index(StandardExpression::BlinkLeft).is_some()
+                && self.find_expression_index(StandardExpression::BlinkRight).is_some())
     }
 }
 
@@ -588,6 +830,8 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
             expressions = parse_vrm0_expressions(vrm0);
         }
     }
+
+    remap_expression_binds(&mut expressions, &meshes);
 
     let (rest_hips_y, rest_leg_length) =
         compute_rest_pose_metrics(&nodes, &topo_order, &humanoid);
@@ -1376,15 +1620,111 @@ fn parse_mesh_primitives(
             .filter(|&m| m < material_count)
             .unwrap_or(0);
 
+        let mut morph_targets = Vec::new();
+        if let Some(targets) = prim.get("targets").and_then(JsonValue::as_array) {
+            morph_targets.reserve(targets.len());
+            for target in targets {
+                let Some(pos_acc) = target.get("POSITION").and_then(JsonValue::as_usize) else {
+                    morph_targets.push(MorphTargetData::default());
+                    continue;
+                };
+                let pos_deltas = gltf
+                    .read_sparse_vec3_deltas(pos_acc, vcount)
+                    .unwrap_or_default();
+                let nrm_deltas = target
+                    .get("NORMAL")
+                    .and_then(JsonValue::as_usize)
+                    .and_then(|acc| gltf.read_sparse_vec3_deltas(acc, vcount))
+                    .unwrap_or_default();
+                morph_targets.push(MorphTargetData {
+                    deltas: merge_morph_deltas(pos_deltas, nrm_deltas),
+                });
+            }
+        }
+
         out.push(VrmMesh {
             vertices,
             indices,
             material_index: mat_idx,
             skin_index,
             owner_node: Some(owner_node),
+            gltf_mesh_index: mesh_idx,
+            morph_targets,
         });
     }
     out
+}
+
+fn merge_morph_deltas(
+    pos_deltas: Vec<(u32, [f32; 3])>,
+    nrm_deltas: Vec<(u32, [f32; 3])>,
+) -> Vec<MorphVertexDelta> {
+    if nrm_deltas.is_empty() {
+        let mut out: Vec<MorphVertexDelta> = pos_deltas
+            .into_iter()
+            .map(|(vertex_index, pos_delta)| MorphVertexDelta {
+                vertex_index,
+                pos_delta,
+                nrm_delta: [0.0; 3],
+            })
+            .collect();
+        out.sort_unstable_by_key(|d| d.vertex_index);
+        return out;
+    }
+
+    let mut map: std::collections::HashMap<u32, ([f32; 3], [f32; 3])> =
+        std::collections::HashMap::with_capacity(pos_deltas.len().max(nrm_deltas.len()));
+    for (vi, p) in pos_deltas {
+        map.entry(vi).or_insert(([0.0; 3], [0.0; 3])).0 = p;
+    }
+    for (vi, n) in nrm_deltas {
+        map.entry(vi).or_insert(([0.0; 3], [0.0; 3])).1 = n;
+    }
+    let mut out: Vec<MorphVertexDelta> = map
+        .into_iter()
+        .filter_map(|(vertex_index, (pos_delta, nrm_delta))| {
+            let p_sq = pos_delta[0] * pos_delta[0]
+                + pos_delta[1] * pos_delta[1]
+                + pos_delta[2] * pos_delta[2];
+            let n_sq = nrm_delta[0] * nrm_delta[0]
+                + nrm_delta[1] * nrm_delta[1]
+                + nrm_delta[2] * nrm_delta[2];
+            if p_sq >= 1e-10 || n_sq >= 1e-10 {
+                Some(MorphVertexDelta {
+                    vertex_index,
+                    pos_delta,
+                    nrm_delta,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    out.sort_unstable_by_key(|d| d.vertex_index);
+    out
+}
+
+/// Expands glTF `meshes[]` indices stored in `MorphTargetBind.mesh_index` into
+/// the actual flattened `VrmModel.meshes[]` indices that contain that morph target.
+fn remap_expression_binds(expressions: &mut [VrmExpression], meshes: &[VrmMesh]) {
+    for expr in expressions.iter_mut() {
+        let mut remapped = Vec::with_capacity(expr.binds.len());
+        for bind in &expr.binds {
+            let gltf_idx = bind.mesh_index;
+            for (vrm_mesh_idx, mesh) in meshes.iter().enumerate() {
+                if mesh.gltf_mesh_index == gltf_idx
+                    && bind.morph_target_index < mesh.morph_targets.len()
+                {
+                    remapped.push(MorphTargetBind {
+                        mesh_index: vrm_mesh_idx,
+                        morph_target_index: bind.morph_target_index,
+                        weight: bind.weight,
+                    });
+                }
+            }
+        }
+        expr.binds = remapped;
+    }
 }
 
 fn parse_vrm0_expressions(vrm0: &JsonValue) -> Vec<VrmExpression> {
@@ -1832,35 +2172,202 @@ impl<'a> GltfReader<'a> {
         Some(out)
     }
 
+    fn read_sparse_vec3_entries(
+        &self,
+        acc: &JsonValue,
+        component_type: u64,
+        normalized: bool,
+    ) -> Option<Vec<(usize, [f32; 3])>> {
+        let sparse = acc.get("sparse")?;
+        let sparse_count = sparse.get("count").and_then(JsonValue::as_usize)?;
+        if sparse_count == 0 {
+            return Some(Vec::new());
+        }
+
+        let indices_obj = sparse.get("indices")?;
+        let idx_bv_idx = indices_obj.get("bufferView").and_then(JsonValue::as_usize)?;
+        let idx_comp_type = indices_obj.get("componentType").and_then(JsonValue::as_u64)?;
+        if !matches!(idx_comp_type, 5121 | 5123 | 5125) {
+            return None;
+        }
+        let idx_bv = self
+            .root
+            .get("bufferViews")
+            .and_then(JsonValue::as_array)?
+            .get(idx_bv_idx)?;
+        let idx_bv_bytes = self.buffer_view_bytes(idx_bv_idx)?;
+        let idx_offset = indices_obj
+            .get("byteOffset")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(0);
+        let idx_data = idx_bv_bytes.get(idx_offset..)?;
+        let idx_elem_size = component_size(idx_comp_type);
+        let idx_stride = idx_bv
+            .get("byteStride")
+            .and_then(JsonValue::as_usize)
+            .filter(|&s| s >= idx_elem_size)
+            .unwrap_or(idx_elem_size);
+
+        let values_obj = sparse.get("values")?;
+        let val_bv_idx = values_obj.get("bufferView").and_then(JsonValue::as_usize)?;
+        let val_bv = self
+            .root
+            .get("bufferViews")
+            .and_then(JsonValue::as_array)?
+            .get(val_bv_idx)?;
+        let val_bv_bytes = self.buffer_view_bytes(val_bv_idx)?;
+        let val_offset = values_obj
+            .get("byteOffset")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(0);
+        let val_data = val_bv_bytes.get(val_offset..)?;
+        let val_step = component_size(component_type);
+        let val_packed_stride = val_step * 3;
+        let val_stride = val_bv
+            .get("byteStride")
+            .and_then(JsonValue::as_usize)
+            .filter(|&s| s >= val_packed_stride)
+            .unwrap_or(val_packed_stride);
+
+        let mut entries = Vec::with_capacity(sparse_count);
+        for i in 0..sparse_count {
+            let target_idx =
+                read_component_u32(idx_data, i * idx_stride, idx_comp_type)? as usize;
+            let base = i * val_stride;
+            let v = if component_type == 5126 {
+                [
+                    read_f32(val_data, base)?,
+                    read_f32(val_data, base + 4)?,
+                    read_f32(val_data, base + 8)?,
+                ]
+            } else {
+                [
+                    read_component_f32(val_data, base, component_type, normalized)?,
+                    read_component_f32(val_data, base + val_step, component_type, normalized)?,
+                    read_component_f32(val_data, base + val_step * 2, component_type, normalized)?,
+                ]
+            };
+            entries.push((target_idx, v));
+        }
+        Some(entries)
+    }
+
     pub(crate) fn read_vec3_accessor(&self, acc_idx: usize) -> Option<Vec<[f32; 3]>> {
-        let info = self.accessor_info(acc_idx)?;
-        let mut out = Vec::with_capacity(info.count);
-        if info.component_type == 5126 {
-            for i in 0..info.count {
-                let base = i * info.stride;
-                let x = read_f32(info.data, base)?;
-                let y = read_f32(info.data, base + 4)?;
-                let z = read_f32(info.data, base + 8)?;
-                out.push([x, y, z]);
+        let acc = self
+            .root
+            .get("accessors")
+            .and_then(JsonValue::as_array)?
+            .get(acc_idx)?;
+        let count = acc.get("count").and_then(JsonValue::as_usize)?;
+        let component_type = acc.get("componentType").and_then(JsonValue::as_u64)?;
+        let type_str = acc.get("type").and_then(JsonValue::as_str)?;
+        if type_str != "VEC3" {
+            return None;
+        }
+        let normalized = acc
+            .get("normalized")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+
+        let mut out = if acc.get("bufferView").and_then(JsonValue::as_usize).is_some() {
+            let info = self.accessor_info(acc_idx)?;
+            let mut dense = Vec::with_capacity(info.count);
+            if info.component_type == 5126 {
+                for i in 0..info.count {
+                    let base = i * info.stride;
+                    let x = read_f32(info.data, base)?;
+                    let y = read_f32(info.data, base + 4)?;
+                    let z = read_f32(info.data, base + 8)?;
+                    dense.push([x, y, z]);
+                }
+            } else {
+                let step = component_size(info.component_type);
+                for i in 0..info.count {
+                    let base = i * info.stride;
+                    let x =
+                        read_component_f32(info.data, base, info.component_type, info.normalized)?;
+                    let y = read_component_f32(
+                        info.data,
+                        base + step,
+                        info.component_type,
+                        info.normalized,
+                    )?;
+                    let z = read_component_f32(
+                        info.data,
+                        base + step * 2,
+                        info.component_type,
+                        info.normalized,
+                    )?;
+                    dense.push([x, y, z]);
+                }
             }
+            dense
         } else {
-            let step = component_size(info.component_type);
-            for i in 0..info.count {
-                let base = i * info.stride;
-                let x = read_component_f32(info.data, base, info.component_type, info.normalized)?;
-                let y = read_component_f32(
-                    info.data,
-                    base + step,
-                    info.component_type,
-                    info.normalized,
-                )?;
-                let z = read_component_f32(
-                    info.data,
-                    base + step * 2,
-                    info.component_type,
-                    info.normalized,
-                )?;
-                out.push([x, y, z]);
+            vec![[0.0, 0.0, 0.0]; count]
+        };
+
+        if acc.get("sparse").is_some() {
+            let sparse_entries = self.read_sparse_vec3_entries(acc, component_type, normalized)?;
+            for (idx, val) in sparse_entries {
+                if idx < out.len() {
+                    out[idx] = val;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    pub(crate) fn read_sparse_vec3_deltas(
+        &self,
+        acc_idx: usize,
+        vcount: usize,
+    ) -> Option<Vec<(u32, [f32; 3])>> {
+        let acc = self
+            .root
+            .get("accessors")
+            .and_then(JsonValue::as_array)?
+            .get(acc_idx)?;
+        let count = acc.get("count").and_then(JsonValue::as_usize)?;
+        let component_type = acc.get("componentType").and_then(JsonValue::as_u64)?;
+        let type_str = acc.get("type").and_then(JsonValue::as_str)?;
+        if type_str != "VEC3" {
+            return None;
+        }
+        let normalized = acc
+            .get("normalized")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let limit = count.min(vcount);
+
+        // Fast path: pure sparse accessor (no base bufferView) avoids allocating a full dense Vec.
+        if acc.get("bufferView").and_then(JsonValue::as_usize).is_none() {
+            if acc.get("sparse").is_none() {
+                return Some(Vec::new());
+            }
+            let sparse_entries = self.read_sparse_vec3_entries(acc, component_type, normalized)?;
+            let mut out = Vec::with_capacity(sparse_entries.len());
+            for (idx, v) in sparse_entries {
+                if idx < limit
+                    && v[0].is_finite()
+                    && v[1].is_finite()
+                    && v[2].is_finite()
+                    && (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) >= 1e-10
+                {
+                    out.push((idx as u32, v));
+                }
+            }
+            return Some(out);
+        }
+
+        let dense = self.read_vec3_accessor(acc_idx)?;
+        let mut out = Vec::new();
+        for (idx, v) in dense.into_iter().take(limit).enumerate() {
+            if v[0].is_finite()
+                && v[1].is_finite()
+                && v[2].is_finite()
+                && (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) >= 1e-10
+            {
+                out.push((idx as u32, v));
             }
         }
         Some(out)
@@ -2164,12 +2671,15 @@ pub fn build_procedural_test_avatar() -> VrmModel {
     let push_box = |meshes: &mut Vec<VrmMesh>, node_idx: usize, center: Vec3, half: Vec3, mat_idx: usize| {
         let base = world[node_idx].translation();
         let (verts, idxs) = make_box_geometry(base + center, half, node_idx as u32);
+        let gltf_mesh_index = meshes.len();
         meshes.push(VrmMesh {
             vertices: verts,
             indices: idxs,
             material_index: mat_idx,
             skin_index: Some(0),
             owner_node: None,
+            gltf_mesh_index,
+            morph_targets: Vec::new(),
         });
     };
 
@@ -3094,5 +3604,213 @@ mod tests {
         assert!((m1.outline_width - 0.004).abs() < 1e-5);
         assert_eq!(m1.outline_width_texture, Some(6));
         assert_eq!(m1.outline_color_mode, 1);
+    }
+
+    #[test]
+    fn sparse_vec3_accessor_and_morph_target_parsing() {
+        // Binary buffer layout:
+        // [0..36]: 3 base vertex positions (3 * 12 bytes)
+        // [36..40]: 4 bytes padding + sparse u16 indices at offset 38: [1u16, 2u16] -> [38..42]
+        // [44..68]: sparse VEC3 f32 position deltas (2 * 12 bytes): [0.0, 0.25, 0.0], [0.0, 0.0, 0.0] (tiny/zero filtered)
+        // [68..72]: sparse u8 index at offset 69: [1u8]
+        // [72..84]: sparse VEC3 f32 normal delta: [0.0, 0.0, -0.5]
+        let mut bin = vec![0u8; 84];
+        let write_f32 = |buf: &mut [u8], off: usize, v: f32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // 3 triangle vertices
+        write_f32(&mut bin, 0, 0.0);
+        write_f32(&mut bin, 4, 0.0);
+        write_f32(&mut bin, 8, 0.0);
+        write_f32(&mut bin, 12, 1.0);
+        write_f32(&mut bin, 16, 0.0);
+        write_f32(&mut bin, 20, 0.0);
+        write_f32(&mut bin, 24, 0.0);
+        write_f32(&mut bin, 28, 1.0);
+        write_f32(&mut bin, 32, 0.0);
+        // sparse u16 indices at byteOffset=2 within bv1 (36..44)
+        bin[38..40].copy_from_slice(&1u16.to_le_bytes());
+        bin[40..42].copy_from_slice(&2u16.to_le_bytes());
+        // sparse pos deltas in bv2 (44..68)
+        write_f32(&mut bin, 44, 0.0);
+        write_f32(&mut bin, 48, 0.25);
+        write_f32(&mut bin, 52, 0.0);
+        write_f32(&mut bin, 56, 1e-6);
+        write_f32(&mut bin, 60, 0.0);
+        write_f32(&mut bin, 64, 0.0);
+        // sparse u8 index at byteOffset=1 within bv3 (68..72)
+        bin[69] = 1u8;
+        // sparse normal delta in bv4 (72..84)
+        write_f32(&mut bin, 72, 0.0);
+        write_f32(&mut bin, 76, 0.0);
+        write_f32(&mut bin, 80, -0.5);
+
+        let root = JsonValue::parse(
+            r#"{
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                    { "buffer": 0, "byteOffset": 36, "byteLength": 8 },
+                    { "buffer": 0, "byteOffset": 44, "byteLength": 24 },
+                    { "buffer": 0, "byteOffset": 68, "byteLength": 4 },
+                    { "buffer": 0, "byteOffset": 72, "byteLength": 12 }
+                ],
+                "accessors": [
+                    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                    {
+                        "componentType": 5126,
+                        "count": 3,
+                        "type": "VEC3",
+                        "sparse": {
+                            "count": 2,
+                            "indices": { "bufferView": 1, "byteOffset": 2, "componentType": 5123 },
+                            "values": { "bufferView": 2, "byteOffset": 0 }
+                        }
+                    },
+                    {
+                        "componentType": 5126,
+                        "count": 3,
+                        "type": "VEC3",
+                        "sparse": {
+                            "count": 1,
+                            "indices": { "bufferView": 3, "byteOffset": 1, "componentType": 5121 },
+                            "values": { "bufferView": 4, "byteOffset": 0 }
+                        }
+                    }
+                ],
+                "meshes": [
+                    {
+                        "primitives": [
+                            {
+                                "attributes": { "POSITION": 0 },
+                                "targets": [
+                                    { "POSITION": 1, "NORMAL": 2 }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let gltf = GltfReader {
+            root: &root,
+            bin: &bin,
+        };
+        let dense = gltf.read_vec3_accessor(1).unwrap();
+        assert_eq!(dense.len(), 3);
+        assert_eq!(dense[0], [0.0, 0.0, 0.0]);
+        assert!((dense[1][1] - 0.25).abs() < 1e-6);
+
+        let prims = parse_mesh_primitives(&gltf, 0, None, 0, 1);
+        assert_eq!(prims.len(), 1);
+        assert_eq!(prims[0].gltf_mesh_index, 0);
+        assert_eq!(prims[0].morph_targets.len(), 1);
+        // Vertex 2 delta (1e-6)^2 = 1e-12 < 1e-10 should be filtered out, leaving only vertex 1.
+        assert_eq!(prims[0].morph_targets[0].deltas.len(), 1);
+        let d = prims[0].morph_targets[0].deltas[0];
+        assert_eq!(d.vertex_index, 1);
+        assert!((d.pos_delta[1] - 0.25).abs() < 1e-6);
+        assert!((d.nrm_delta[2] - (-0.5)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn remap_expression_binds_expands_multi_primitive_meshes() {
+        let make_mesh = |gltf_mesh_index: usize, num_targets: usize| VrmMesh {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            material_index: 0,
+            skin_index: None,
+            owner_node: None,
+            gltf_mesh_index,
+            morph_targets: vec![MorphTargetData::default(); num_targets],
+        };
+        let meshes = vec![
+            make_mesh(0, 0),  // vrm_mesh 0: body (no morphs)
+            make_mesh(1, 10), // vrm_mesh 1: face prim A (10 targets)
+            make_mesh(1, 10), // vrm_mesh 2: face prim B (10 targets)
+            make_mesh(1, 2),  // vrm_mesh 3: face prim C (only 2 targets)
+        ];
+        let mut exprs = vec![VrmExpression {
+            name: "Blink".to_owned(),
+            preset: Some("blink".to_owned()),
+            binds: vec![MorphTargetBind {
+                mesh_index: 1, // glTF mesh index 1
+                morph_target_index: 5,
+                weight: 1.0,
+            }],
+            is_binary: false,
+        }];
+
+        remap_expression_binds(&mut exprs, &meshes);
+        assert_eq!(exprs[0].binds.len(), 2);
+        assert_eq!(exprs[0].binds[0].mesh_index, 1);
+        assert_eq!(exprs[0].binds[1].mesh_index, 2);
+        assert_eq!(exprs[0].binds[0].morph_target_index, 5);
+        assert_eq!(exprs[0].binds[1].morph_target_index, 5);
+    }
+
+    #[test]
+    fn canonical_expression_lookup_vrm0_vrm1_and_cjk() {
+        let dummy_bind = || {
+            vec![MorphTargetBind {
+                mesh_index: 0,
+                morph_target_index: 0,
+                weight: 1.0,
+            }]
+        };
+        let mut model = build_procedural_test_avatar();
+        model.expressions = vec![
+            VrmExpression {
+                name: "Joy".to_owned(),
+                preset: Some("joy".to_owned()),
+                binds: dummy_bind(),
+                is_binary: false,
+            },
+            VrmExpression {
+                name: "まばたき".to_owned(),
+                preset: None,
+                binds: dummy_bind(),
+                is_binary: false,
+            },
+            VrmExpression {
+                name: "ウィンク".to_owned(),
+                preset: None,
+                binds: dummy_bind(),
+                is_binary: false,
+            },
+            VrmExpression {
+                name: "ウィンク右".to_owned(),
+                preset: None,
+                binds: dummy_bind(),
+                is_binary: false,
+            },
+            VrmExpression {
+                name: "驚訝".to_owned(),
+                preset: None,
+                binds: dummy_bind(),
+                is_binary: false,
+            },
+            VrmExpression {
+                name: "あ".to_owned(),
+                preset: None,
+                binds: dummy_bind(),
+                is_binary: false,
+            },
+        ];
+
+        assert_eq!(model.find_expression_index(StandardExpression::Happy), Some(0));
+        assert_eq!(model.find_expression_index(StandardExpression::Blink), Some(1));
+        assert_eq!(model.find_expression_index(StandardExpression::BlinkLeft), Some(2));
+        assert_eq!(model.find_expression_index(StandardExpression::BlinkRight), Some(3));
+        assert_eq!(model.find_expression_index(StandardExpression::Surprised), Some(4));
+        assert_eq!(model.find_expression_index(StandardExpression::Aa), Some(5));
+        assert!(model.has_blink());
+
+        assert_eq!(model.find_expression_by_name("happy"), Some(0));
+        assert_eq!(model.find_expression_by_name("JOY"), Some(0));
+        assert_eq!(model.find_expression_by_name("blink"), Some(1));
+        assert_eq!(model.find_expression_by_name("まばたき"), Some(1));
+        assert_eq!(model.find_expression_by_name("surprised"), Some(4));
     }
 }

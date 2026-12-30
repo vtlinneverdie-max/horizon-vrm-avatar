@@ -4,7 +4,7 @@
 //! Kept free of `wgpu` types so the mod crate and the game's prebuilt `wgpu 31` never mix types.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::anim::{KinematicsTracker, PoseInput, evaluate_avatar};
@@ -103,15 +103,171 @@ pub struct FramePlayerState {
 }
 
 #[derive(Clone, Debug)]
+pub struct MorphMeshUpload {
+    pub mesh_index: usize,
+    pub vertex_bytes: Arc<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
 pub struct PreparedDraw {
     pub revision: u64,
     pub upload: Option<ModelUpload>,
+    pub morph_uploads: Vec<MorphMeshUpload>,
     pub world_pos: [f64; 3],
     pub scale: f32,
     pub packed_light: u32,
     pub hurt_flash: f32,
     pub contact_shadow_strength: f32,
     pub joint_matrices: Vec<[f32; 16]>,
+}
+
+struct MorphMeshBuffer {
+    mesh_index: usize,
+    base_vertices: Vec<GpuVertex>,
+    deformed_vertices: Vec<GpuVertex>,
+    last_target_weights: Vec<f32>,
+    scratch_target_weights: Vec<f32>,
+}
+
+#[derive(Default)]
+struct MorphDeformState {
+    buffers: Vec<MorphMeshBuffer>,
+    mesh_to_buf: Vec<Option<usize>>,
+}
+
+fn gpu_vertices_to_bytes(vertices: &[GpuVertex]) -> Vec<u8> {
+    let byte_len = vertices.len() * std::mem::size_of::<GpuVertex>();
+    let mut out = Vec::with_capacity(byte_len);
+    // SAFETY: GpuVertex is #[repr(C)] composed strictly of f32/u32 arrays (96 bytes, no padding).
+    let bytes = unsafe { std::slice::from_raw_parts(vertices.as_ptr() as *const u8, byte_len) };
+    out.extend_from_slice(bytes);
+    out
+}
+
+impl MorphDeformState {
+    fn rebuild(&mut self, model: &VrmModel) {
+        self.buffers.clear();
+        self.mesh_to_buf.clear();
+        self.mesh_to_buf.resize(model.meshes.len(), None);
+        for (mesh_index, mesh) in model.meshes.iter().enumerate() {
+            let has_morphs = mesh.morph_targets.iter().any(|t| !t.deltas.is_empty());
+            if !has_morphs {
+                continue;
+            }
+            let target_count = mesh.morph_targets.len();
+            let buf_idx = self.buffers.len();
+            self.mesh_to_buf[mesh_index] = Some(buf_idx);
+            self.buffers.push(MorphMeshBuffer {
+                mesh_index,
+                base_vertices: mesh.vertices.clone(),
+                deformed_vertices: mesh.vertices.clone(),
+                last_target_weights: vec![0.0; target_count],
+                scratch_target_weights: vec![0.0; target_count],
+            });
+        }
+    }
+
+    fn evaluate_morphs(
+        &mut self,
+        model: &VrmModel,
+        expression_weights: &[f32],
+        force_active: bool,
+    ) -> Vec<MorphMeshUpload> {
+        if self.buffers.is_empty() {
+            return Vec::new();
+        }
+        for buf in &mut self.buffers {
+            buf.scratch_target_weights.fill(0.0);
+        }
+
+        for (expr_idx, expr) in model.expressions.iter().enumerate() {
+            let raw_w = expression_weights.get(expr_idx).copied().unwrap_or(0.0);
+            let eff_w = if expr.is_binary {
+                if raw_w >= 0.5 { 1.0 } else { 0.0 }
+            } else {
+                raw_w.clamp(0.0, 1.0)
+            };
+            if eff_w <= 1e-4 {
+                continue;
+            }
+            for bind in &expr.binds {
+                if let Some(Some(buf_idx)) = self.mesh_to_buf.get(bind.mesh_index) {
+                    let buf = &mut self.buffers[*buf_idx];
+                    if let Some(slot) = buf.scratch_target_weights.get_mut(bind.morph_target_index)
+                    {
+                        *slot = (*slot + eff_w * bind.weight).clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
+
+        let mut uploads = Vec::new();
+        for buf in &mut self.buffers {
+            let mut dirty = false;
+            let mut any_active = false;
+            for (&new_w, &old_w) in buf
+                .scratch_target_weights
+                .iter()
+                .zip(buf.last_target_weights.iter())
+            {
+                if new_w > 1e-4 {
+                    any_active = true;
+                }
+                if (new_w - old_w).abs() > 1e-4 {
+                    dirty = true;
+                }
+            }
+            if force_active && any_active {
+                dirty = true;
+            }
+            if !dirty {
+                continue;
+            }
+
+            buf.last_target_weights
+                .copy_from_slice(&buf.scratch_target_weights);
+            buf.deformed_vertices.copy_from_slice(&buf.base_vertices);
+
+            if any_active {
+                let mesh = &model.meshes[buf.mesh_index];
+                for (t_idx, &w) in buf.scratch_target_weights.iter().enumerate() {
+                    if w <= 1e-4 {
+                        continue;
+                    }
+                    let Some(target) = mesh.morph_targets.get(t_idx) else {
+                        continue;
+                    };
+                    for d in &target.deltas {
+                        let Some(v) = buf.deformed_vertices.get_mut(d.vertex_index as usize) else {
+                            continue;
+                        };
+                        v.pos[0] += d.pos_delta[0] * w;
+                        v.pos[1] += d.pos_delta[1] * w;
+                        v.pos[2] += d.pos_delta[2] * w;
+                        let n_sq = d.nrm_delta[0] * d.nrm_delta[0]
+                            + d.nrm_delta[1] * d.nrm_delta[1]
+                            + d.nrm_delta[2] * d.nrm_delta[2];
+                        if n_sq >= 1e-10 {
+                            let nx = v.normal[0] + d.nrm_delta[0] * w;
+                            let ny = v.normal[1] + d.nrm_delta[1] * w;
+                            let nz = v.normal[2] + d.nrm_delta[2] * w;
+                            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                            if len > 1e-6 {
+                                let inv = 1.0 / len;
+                                v.normal = [nx * inv, ny * inv, nz * inv];
+                            }
+                        }
+                    }
+                }
+            }
+
+            uploads.push(MorphMeshUpload {
+                mesh_index: buf.mesh_index,
+                vertex_bytes: Arc::new(gpu_vertices_to_bytes(&buf.deformed_vertices)),
+            });
+        }
+        uploads
+    }
 }
 
 struct BridgeState {
@@ -127,6 +283,8 @@ struct BridgeState {
     spring_config: SpringConfig,
     vrma_lib: VrmaLibrary,
     anim_ctrl: AnimController,
+    morph_state: MorphDeformState,
+    manual_expr_weights: Vec<f32>,
     pending_player: Option<FramePlayerState>,
     latest_vanilla_pose: Option<VanillaPoseSnapshot>,
     kinematics: KinematicsTracker,
@@ -166,6 +324,9 @@ fn state() -> &'static Mutex<BridgeState> {
         let vrma_lib = VrmaLibrary::load_from_dir(&a_dir);
         let mut anim_ctrl = AnimController::new();
         anim_ctrl.rebuild(&model, &vrma_lib);
+        let mut morph_state = MorphDeformState::default();
+        morph_state.rebuild(&model);
+        let manual_expr_weights = vec![0.0; model.expressions.len()];
         Mutex::new(BridgeState {
             avatar_dir: dir,
             anim_dir: a_dir,
@@ -179,6 +340,8 @@ fn state() -> &'static Mutex<BridgeState> {
             spring_config: SpringConfig::default(),
             vrma_lib,
             anim_ctrl,
+            morph_state,
+            manual_expr_weights,
             pending_player: None,
             latest_vanilla_pose: None,
             kinematics: KinematicsTracker::default(),
@@ -404,11 +567,13 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
     let auto_scale = (1.8 / s.model.height_meters).clamp(0.3, 4.0);
     let scale = s.scale_override.unwrap_or(auto_scale);
 
-    // Split mutable borrows for evaluate_avatar
+    // Split mutable borrows for evaluate_avatar & evaluate_morphs
     let BridgeState {
         model,
         anim_ctrl,
         vrma_lib,
+        morph_state,
+        manual_expr_weights,
         springs,
         world_mats,
         local_rots,
@@ -430,11 +595,13 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
     );
 
     let rev = *revision;
-    let upload = if last_uploaded_revision != rev {
+    let needs_full_upload = last_uploaded_revision != rev;
+    let upload = if needs_full_upload {
         Some(build_upload(model, rev))
     } else {
         None
     };
+    let morph_uploads = morph_state.evaluate_morphs(model, manual_expr_weights, needs_full_upload);
 
     let contact_shadow_strength = if player.swimming || player.gliding || player.riding {
         0.0
@@ -449,6 +616,7 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
     Some(PreparedDraw {
         revision: rev,
         upload,
+        morph_uploads,
         world_pos: player.world_pos,
         scale,
         packed_light: player.packed_light,
@@ -601,8 +769,17 @@ pub fn load_model(name: &str) -> Result<String, String> {
         s.latest_vanilla_pose = None;
         s.kinematics.reset();
         s.springs.reset();
-        let BridgeState { model, vrma_lib, anim_ctrl, .. } = &mut *s;
+        let BridgeState {
+            model,
+            vrma_lib,
+            anim_ctrl,
+            morph_state,
+            manual_expr_weights,
+            ..
+        } = &mut *s;
         anim_ctrl.rebuild(model, vrma_lib);
+        morph_state.rebuild(model);
+        *manual_expr_weights = vec![0.0; model.expressions.len()];
         return Ok("已切換回內建測試裙擺角色".to_owned());
     }
     // Prevent path traversal outside vrm-avatars/
@@ -626,8 +803,17 @@ pub fn load_model(name: &str) -> Result<String, String> {
     s.latest_vanilla_pose = None;
     s.kinematics.reset();
     s.springs.reset();
-    let BridgeState { model, vrma_lib, anim_ctrl, .. } = &mut *s;
+    let BridgeState {
+        model,
+        vrma_lib,
+        anim_ctrl,
+        morph_state,
+        manual_expr_weights,
+        ..
+    } = &mut *s;
     anim_ctrl.rebuild(model, vrma_lib);
+    morph_state.rebuild(model);
+    *manual_expr_weights = vec![0.0; model.expressions.len()];
     Ok(info)
 }
 
@@ -651,12 +837,92 @@ pub fn reload_model() -> Result<String, String> {
         s.latest_vanilla_pose = None;
         s.kinematics.reset();
         s.springs.reset();
-        let BridgeState { model, vrma_lib, anim_ctrl, .. } = &mut *s;
+        let BridgeState {
+            model,
+            vrma_lib,
+            anim_ctrl,
+            morph_state,
+            manual_expr_weights,
+            ..
+        } = &mut *s;
         anim_ctrl.rebuild(model, vrma_lib);
+        morph_state.rebuild(model);
+        *manual_expr_weights = vec![0.0; model.expressions.len()];
         Ok(format!("已重新掃描並載入: {source}"))
     } else {
         load_model(&current)
     }
+}
+
+pub fn list_expressions() -> Vec<String> {
+    let Ok(s) = state().lock() else {
+        return vec!["狀態鎖定失敗".to_owned()];
+    };
+    if s.model.expressions.is_empty() {
+        return vec!["§e[VRM] 目前模型沒有定義任何表情".to_owned()];
+    }
+    let mut lines = vec![format!(
+        "§b[VRM] 可用表情 ({} 個):",
+        s.model.expressions.len()
+    )];
+    let mut items = Vec::with_capacity(s.model.expressions.len());
+    for (i, expr) in s.model.expressions.iter().enumerate() {
+        let mut label = match expr.preset.as_deref() {
+            Some(p) if !p.eq_ignore_ascii_case(&expr.name) => format!("{} ({p})", expr.name),
+            _ => expr.name.clone(),
+        };
+        if expr.binds.is_empty() {
+            label.push_str("§8[空]§f");
+        }
+        let w = s.manual_expr_weights.get(i).copied().unwrap_or(0.0);
+        if w > 1e-4 {
+            label.push_str(&format!("§a={w:.2}§f"));
+        }
+        items.push(label);
+    }
+    for chunk in items.chunks(5) {
+        lines.push(format!("§f• {}", chunk.join("§7, §f")));
+    }
+    lines.push("§7用法: /vrm expr <名稱> [權重 0.0~1.0] | /vrm expr reset".to_owned());
+    lines
+}
+
+pub fn set_expression(query: &str, weight: f32) -> Result<String, String> {
+    if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
+        return Err("表情權重需在 0.0 ~ 1.0 之間".to_owned());
+    }
+    let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
+    let Some(idx) = s.model.find_expression_by_name(query) else {
+        return Err(format!(
+            "找不到表情 '{query}' (輸入 /vrm expr list 查看可用清單)"
+        ));
+    };
+    let expr_count = s.model.expressions.len();
+    if s.manual_expr_weights.len() != expr_count {
+        s.manual_expr_weights.resize(expr_count, 0.0);
+    }
+    s.manual_expr_weights[idx] = weight;
+    let expr = &s.model.expressions[idx];
+    if expr.binds.is_empty() {
+        Ok(format!(
+            "已設定表情 {} = {weight:.2} (注意: 此表情未綁定任何 Morph Target)",
+            expr.name
+        ))
+    } else {
+        Ok(format!(
+            "已設定表情 {} = {weight:.2} ({} 條綁定)",
+            expr.name,
+            expr.binds.len()
+        ))
+    }
+}
+
+pub fn reset_expressions() -> String {
+    let Ok(mut s) = state().lock() else {
+        return "狀態鎖定失敗".to_owned();
+    };
+    s.manual_expr_weights.fill(0.0);
+    "已清除所有手動表情權重 (恢復預設表情)".to_owned()
 }
 
 pub fn toggle_anim() -> bool {
@@ -728,6 +994,18 @@ pub fn info_lines() -> Vec<String> {
     } else {
         String::new()
     };
+    let morph_meshes = s
+        .model
+        .meshes
+        .iter()
+        .filter(|m| m.morph_targets.iter().any(|t| !t.deltas.is_empty()))
+        .count();
+    let morph_targets: usize = s
+        .model
+        .meshes
+        .iter()
+        .map(|m| m.morph_targets.iter().filter(|t| !t.deltas.is_empty()).count())
+        .sum();
     vec![
         format!("§b[VRM] 目前模型: §f{} ({:?})", s.model_source, s.model.version),
         format!(
@@ -762,9 +1040,11 @@ pub fn info_lines() -> Vec<String> {
             }
         ),
         format!(
-            "§b[VRM] 表情: §f{} 個 §7| §fBlink 眨眼={}",
+            "§b[VRM] 表情: §f{} 個 §7| §fBlink 眨眼={} §7| §fmorphs: {} meshes, {} targets",
             s.model.expressions.len(),
-            if s.model.has_blink() { "有" } else { "無" }
+            if s.model.has_blink() { "有" } else { "無" },
+            morph_meshes,
+            morph_targets
         ),
         format!(
             "§b[VRM] 動畫: §f{} §7| §f內嵌={} §7| §fVRMA={} §7| §f目前={} ({})",
@@ -774,6 +1054,6 @@ pub fn info_lines() -> Vec<String> {
             s.anim_ctrl.current_state().as_key(),
             s.anim_ctrl.current_source_label()
         ),
-        "§7指令: /vrm list | load <檔名|builtin> | reload | toggle | physics | anim [list|toggle|reload] | scale <數值|auto> | headscale <倍率|reset> | spring [stiffness|drag|gravity|wind <倍率>|reset]".to_owned(),
+        "§7指令: /vrm list | load <檔名|builtin> | reload | toggle | physics | anim [list|toggle|reload] | expr [list|reset|<名稱> [權重]] | scale <數值|auto> | headscale <倍率|reset> | spring [stiffness|drag|gravity|wind <倍率>|reset]".to_owned(),
     ]
 }

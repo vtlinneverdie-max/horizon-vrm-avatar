@@ -1570,6 +1570,16 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         return;
     }
 
+    for morph_up in &prepared.morph_uploads {
+        if let Some(mesh) = renderer.meshes.get(morph_up.mesh_index) {
+            if !morph_up.vertex_bytes.is_empty() {
+                world
+                    .queue
+                    .write_buffer(&mesh.vertex_buffer, 0, &morph_up.vertex_bytes);
+            }
+        }
+    }
+
     // Compute camera-relative light factor from packed MC light (sky=bits 0..8, block=bits 8..16, 16x fixed-point)
     let sky_l = ((prepared.packed_light & 0xFF) as f32 / 240.0).clamp(0.0, 1.0);
     let blk_l = (((prepared.packed_light >> 8) & 0xFF) as f32 / 240.0).clamp(0.0, 1.0);

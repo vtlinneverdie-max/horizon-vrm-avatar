@@ -43,6 +43,11 @@ impl Hooks for VrmAvatarMod {
         event.commands.push(Command::new("vrm anim list"));
         event.commands.push(Command::new("vrm anim toggle"));
         event.commands.push(Command::new("vrm anim reload"));
+        event.commands.push(Command::new("vrm expr"));
+        event.commands.push(Command::new("vrm expr list"));
+        event.commands.push(Command::new("vrm expr reset"));
+        event.commands.push(Command::new("vrm expr <name:word>"));
+        event.commands.push(Command::new("vrm expr <name:word> <weight:word>"));
         event.commands.push(Command::new("vrm scale <value:word>"));
         event.commands.push(Command::new("vrm headscale <value:word>"));
         event.commands.push(Command::new("vrm spring"));
@@ -130,6 +135,37 @@ impl Hooks for VrmAvatarMod {
                     ));
                 }
             },
+            "expr" => {
+                if arg.is_empty() || arg.eq_ignore_ascii_case("list") {
+                    for line in render_bridge::list_expressions() {
+                        let _ = host.chat_line(Text::literal(line));
+                    }
+                } else if arg.eq_ignore_ascii_case("reset") {
+                    let msg = render_bridge::reset_expressions();
+                    let _ = host.chat_line_tagged("vrm_status", Text::literal(format!("§a[VRM] {msg}")));
+                } else {
+                    let res = if let Some((name_part, weight_part)) = arg.rsplit_once(' ') {
+                        if let Ok(w) = weight_part.trim().parse::<f32>() {
+                            render_bridge::set_expression(name_part.trim(), w)
+                        } else {
+                            render_bridge::set_expression(arg, 1.0)
+                        }
+                    } else {
+                        render_bridge::set_expression(arg, 1.0)
+                    };
+                    match res {
+                        Ok(msg) => {
+                            let _ = host.chat_line_tagged(
+                                "vrm_status",
+                                Text::literal(format!("§a[VRM] {msg}")),
+                            );
+                        }
+                        Err(err) => {
+                            let _ = host.chat_line(Text::literal(format!("§c[VRM] {err}")));
+                        }
+                    }
+                }
+            }
             "scale" => {
                 let msg = if arg.eq_ignore_ascii_case("auto") {
                     render_bridge::reset_scale()
