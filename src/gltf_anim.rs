@@ -13,6 +13,7 @@ use crate::anim::{
 use crate::hand_pose::{
     HandPoseController, hand_bones_contains, is_left_finger_bone_name, is_right_finger_bone_name,
 };
+use crate::look_at::{EyeLookController, EyeLookWeights};
 use crate::json::JsonValue;
 use crate::math::{Mat4, Quat, Vec3};
 use crate::vrm::{GltfReader, VrmModel, VrmNode, VrmVersion, build_topo_order, extract_glb_chunks, parse_nodes};
@@ -1201,9 +1202,11 @@ pub struct AnimController {
     last_rots: Vec<Quat>,
     last_scales: Vec<Vec3>,
     scratch_world: Vec<Mat4>,
-    // Procedural critically damped posture weights & natural hand pose layer
+    // Procedural critically damped posture weights, natural hand pose layer & eye look-at
     proc_damp: ProceduralDampState,
     hand_ctrl: HandPoseController,
+    eye_ctrl: EyeLookController,
+    eye_is_blinking: bool,
     // State machine hysteresis & landing timer
     prev_world_pos: Option<[f64; 3]>,
     smoothed_vy: f32,
@@ -1246,6 +1249,8 @@ impl AnimController {
             scratch_world: Vec::new(),
             proc_damp: ProceduralDampState::default(),
             hand_ctrl: HandPoseController::default(),
+            eye_ctrl: EyeLookController::new(),
+            eye_is_blinking: false,
             prev_world_pos: None,
             smoothed_vy: 0.0,
             smoothed_horiz_speed: 0.0,
@@ -1287,6 +1292,20 @@ impl AnimController {
         self.proc_damp.smoothed_body_yaw_deg
     }
 
+    pub fn set_eye_blinking(&mut self, is_blinking: bool) {
+        self.eye_is_blinking = is_blinking;
+    }
+
+    /// Returns Mode-B eye look-at blendshape weights when the model lacks eye bones;
+    /// returns `EyeLookWeights::ZERO` when bone-driven eyes are active.
+    pub fn eye_look_expressions(&self, model: &VrmModel) -> EyeLookWeights {
+        if model.humanoid.has_eyes() {
+            EyeLookWeights::ZERO
+        } else {
+            self.eye_ctrl.expression_weights()
+        }
+    }
+
     pub fn reset(&mut self) {
         self.current_state = AnimState::Idle;
         self.current_layer = ActiveLayer::Procedural(AnimState::Idle);
@@ -1295,6 +1314,8 @@ impl AnimController {
         self.fade_elapsed = 0.0;
         self.proc_damp.reset();
         self.hand_ctrl.reset();
+        self.eye_ctrl.reset();
+        self.eye_is_blinking = false;
         self.prev_world_pos = None;
         self.smoothed_vy = 0.0;
         self.smoothed_horiz_speed = 0.0;
@@ -1676,6 +1697,17 @@ impl AnimController {
         self.update_kinematics(pose);
         self.proc_damp.update(pose, dt);
         self.hand_ctrl.update(pose, dt);
+        if pose.death_time > 0 {
+            self.eye_ctrl.update(0.0, 0.0, 0.0, true, dt);
+        } else {
+            self.eye_ctrl.update(
+                self.proc_damp.effective_head_yaw_rel_deg,
+                pose.head_pitch_deg,
+                pose.horiz_speed,
+                self.eye_is_blinking,
+                dt,
+            );
+        }
 
         let mut sel = self.select_state(pose, dt);
         // Refine one-shot Attack completion using the actual clip duration.
@@ -1811,6 +1843,13 @@ impl AnimController {
         self.last_rots[..n].copy_from_slice(&local_rots[..n]);
         self.last_scales[..n].copy_from_slice(&local_scales[..n]);
         self.has_last_pose = true;
+
+        // Mode A: additive eye bone look-at & micro-saccade overlay applied post-cross-fade
+        // so eyes remain lively during both procedural and .vrma/.glb clip playback without
+        // contaminating the cross-fade snapshot.
+        if model.humanoid.has_eyes() {
+            self.eye_ctrl.apply_bones(model, local_rots);
+        }
     }
 }
 

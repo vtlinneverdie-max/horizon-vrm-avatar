@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::anim::{KinematicsTracker, PoseInput, evaluate_avatar};
+use crate::expression::ExpressionController;
 use crate::gltf_anim::{AnimController, VrmaLibrary};
 use crate::math::{Mat4, Quat, Vec3};
 use crate::spring_bone::{SpringBoneState, SpringConfig};
@@ -284,7 +285,7 @@ struct BridgeState {
     vrma_lib: VrmaLibrary,
     anim_ctrl: AnimController,
     morph_state: MorphDeformState,
-    manual_expr_weights: Vec<f32>,
+    expr_ctrl: ExpressionController,
     pending_player: Option<FramePlayerState>,
     latest_vanilla_pose: Option<VanillaPoseSnapshot>,
     kinematics: KinematicsTracker,
@@ -326,7 +327,8 @@ fn state() -> &'static Mutex<BridgeState> {
         anim_ctrl.rebuild(&model, &vrma_lib);
         let mut morph_state = MorphDeformState::default();
         morph_state.rebuild(&model);
-        let manual_expr_weights = vec![0.0; model.expressions.len()];
+        let mut expr_ctrl = ExpressionController::new();
+        expr_ctrl.rebuild(&model);
         Mutex::new(BridgeState {
             avatar_dir: dir,
             anim_dir: a_dir,
@@ -341,7 +343,7 @@ fn state() -> &'static Mutex<BridgeState> {
             vrma_lib,
             anim_ctrl,
             morph_state,
-            manual_expr_weights,
+            expr_ctrl,
             pending_player: None,
             latest_vanilla_pose: None,
             kinematics: KinematicsTracker::default(),
@@ -567,13 +569,14 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
     let auto_scale = (1.8 / s.model.height_meters).clamp(0.3, 4.0);
     let scale = s.scale_override.unwrap_or(auto_scale);
 
-    // Split mutable borrows for evaluate_avatar & evaluate_morphs
+    // Split mutable borrows for evaluate_avatar, expr_ctrl & evaluate_morphs
     let BridgeState {
         model,
         anim_ctrl,
         vrma_lib,
         morph_state,
-        manual_expr_weights,
+        expr_ctrl,
+        kinematics,
         springs,
         world_mats,
         local_rots,
@@ -582,6 +585,7 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
         revision,
         ..
     } = &mut *s;
+    anim_ctrl.set_eye_blinking(expr_ctrl.current_blink_weight() > 0.7);
     let joint_matrices = evaluate_avatar(
         model,
         &pose,
@@ -601,14 +605,16 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
     } else {
         None
     };
-    let morph_uploads = morph_state.evaluate_morphs(model, manual_expr_weights, needs_full_upload);
+    expr_ctrl.set_eye_look(anim_ctrl.eye_look_expressions(model));
+    let expr_weights = expr_ctrl.update(model, &pose, kinematics, dt_sec);
+    let morph_uploads = morph_state.evaluate_morphs(model, expr_weights, needs_full_upload);
 
     let contact_shadow_strength = if player.swimming || player.gliding || player.riding {
         0.0
     } else if on_ground {
         1.0
     } else {
-        let h = (player.world_pos[1] - s.kinematics.ground_y()).max(0.0) as f32;
+        let h = (player.world_pos[1] - kinematics.ground_y()).max(0.0) as f32;
         let t = (1.0 - h / 2.2).clamp(0.0, 1.0);
         t * t
     };
@@ -774,12 +780,12 @@ pub fn load_model(name: &str) -> Result<String, String> {
             vrma_lib,
             anim_ctrl,
             morph_state,
-            manual_expr_weights,
+            expr_ctrl,
             ..
         } = &mut *s;
         anim_ctrl.rebuild(model, vrma_lib);
         morph_state.rebuild(model);
-        *manual_expr_weights = vec![0.0; model.expressions.len()];
+        expr_ctrl.rebuild(model);
         return Ok("已切換回內建測試裙擺角色".to_owned());
     }
     // Prevent path traversal outside vrm-avatars/
@@ -808,12 +814,12 @@ pub fn load_model(name: &str) -> Result<String, String> {
         vrma_lib,
         anim_ctrl,
         morph_state,
-        manual_expr_weights,
+        expr_ctrl,
         ..
     } = &mut *s;
     anim_ctrl.rebuild(model, vrma_lib);
     morph_state.rebuild(model);
-    *manual_expr_weights = vec![0.0; model.expressions.len()];
+    expr_ctrl.rebuild(model);
     Ok(info)
 }
 
@@ -842,12 +848,12 @@ pub fn reload_model() -> Result<String, String> {
             vrma_lib,
             anim_ctrl,
             morph_state,
-            manual_expr_weights,
+            expr_ctrl,
             ..
         } = &mut *s;
         anim_ctrl.rebuild(model, vrma_lib);
         morph_state.rebuild(model);
-        *manual_expr_weights = vec![0.0; model.expressions.len()];
+        expr_ctrl.rebuild(model);
         Ok(format!("已重新掃描並載入: {source}"))
     } else {
         load_model(&current)
@@ -861,11 +867,17 @@ pub fn list_expressions() -> Vec<String> {
     if s.model.expressions.is_empty() {
         return vec!["§e[VRM] 目前模型沒有定義任何表情".to_owned()];
     }
+    let auto_str = if s.expr_ctrl.is_auto_enabled() {
+        "開"
+    } else {
+        "關"
+    };
     let mut lines = vec![format!(
-        "§b[VRM] 可用表情 ({} 個):",
+        "§b[VRM] 可用表情 ({} 個, 自動表情={auto_str}):",
         s.model.expressions.len()
     )];
     let mut items = Vec::with_capacity(s.model.expressions.len());
+    let active_weights = s.expr_ctrl.current_weights();
     for (i, expr) in s.model.expressions.iter().enumerate() {
         let mut label = match expr.preset.as_deref() {
             Some(p) if !p.eq_ignore_ascii_case(&expr.name) => format!("{} ({p})", expr.name),
@@ -874,22 +886,41 @@ pub fn list_expressions() -> Vec<String> {
         if expr.binds.is_empty() {
             label.push_str("§8[空]§f");
         }
-        let w = s.manual_expr_weights.get(i).copied().unwrap_or(0.0);
-        if w > 1e-4 {
-            label.push_str(&format!("§a={w:.2}§f"));
+        if let Some((mw, rem)) = s.expr_ctrl.manual_info(i) {
+            match rem {
+                Some(t) if t > 0.0 => label.push_str(&format!("§a={mw:.2}({t:.1}s)§f")),
+                _ => label.push_str(&format!("§a={mw:.2}§f")),
+            }
+        } else {
+            let w = active_weights.get(i).copied().unwrap_or(0.0);
+            if w > 0.02 {
+                label.push_str(&format!("§7~{w:.2}§f"));
+            }
         }
         items.push(label);
     }
     for chunk in items.chunks(5) {
         lines.push(format!("§f• {}", chunk.join("§7, §f")));
     }
-    lines.push("§7用法: /vrm expr <名稱> [權重 0.0~1.0] | /vrm expr reset".to_owned());
+    lines.push(
+        "§7用法: /vrm expr <名稱> [權重] [持續秒數] | /vrm expr auto <on|off> | /vrm expr reset"
+            .to_owned(),
+    );
     lines
 }
 
-pub fn set_expression(query: &str, weight: f32) -> Result<String, String> {
+pub fn set_expression(
+    query: &str,
+    weight: f32,
+    duration_sec: Option<f32>,
+) -> Result<String, String> {
     if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
         return Err("表情權重需在 0.0 ~ 1.0 之間".to_owned());
+    }
+    if let Some(d) = duration_sec {
+        if !d.is_finite() || d <= 0.0 || d > 3600.0 {
+            return Err("持續秒數需在 0.0 ~ 3600.0 之間".to_owned());
+        }
     }
     let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
     let Some(idx) = s.model.find_expression_by_name(query) else {
@@ -897,20 +928,20 @@ pub fn set_expression(query: &str, weight: f32) -> Result<String, String> {
             "找不到表情 '{query}' (輸入 /vrm expr list 查看可用清單)"
         ));
     };
-    let expr_count = s.model.expressions.len();
-    if s.manual_expr_weights.len() != expr_count {
-        s.manual_expr_weights.resize(expr_count, 0.0);
-    }
-    s.manual_expr_weights[idx] = weight;
+    s.expr_ctrl.set_manual(idx, weight, duration_sec);
     let expr = &s.model.expressions[idx];
+    let dur_suffix = match duration_sec {
+        Some(d) if weight > 1e-4 => format!("，維持 {d:.1}s 後平滑淡出"),
+        _ => String::new(),
+    };
     if expr.binds.is_empty() {
         Ok(format!(
-            "已設定表情 {} = {weight:.2} (注意: 此表情未綁定任何 Morph Target)",
+            "已設定表情 {} = {weight:.2}{dur_suffix} (注意: 此表情未綁定任何 Morph Target)",
             expr.name
         ))
     } else {
         Ok(format!(
-            "已設定表情 {} = {weight:.2} ({} 條綁定)",
+            "已設定表情 {} = {weight:.2}{dur_suffix} ({} 條綁定)",
             expr.name,
             expr.binds.len()
         ))
@@ -921,8 +952,38 @@ pub fn reset_expressions() -> String {
     let Ok(mut s) = state().lock() else {
         return "狀態鎖定失敗".to_owned();
     };
-    s.manual_expr_weights.fill(0.0);
-    "已清除所有手動表情權重 (恢復預設表情)".to_owned()
+    s.expr_ctrl.clear_manual();
+    if s.expr_ctrl.is_auto_enabled() {
+        "已清除所有手動表情覆蓋 (恢復自動表情系統)".to_owned()
+    } else {
+        "已清除所有手動表情覆蓋 (自動表情目前為關閉狀態)".to_owned()
+    }
+}
+
+pub fn set_expression_auto(enabled: bool) -> String {
+    let Ok(mut s) = state().lock() else {
+        return "狀態鎖定失敗".to_owned();
+    };
+    s.expr_ctrl.set_auto_enabled(enabled);
+    if enabled {
+        "已開啟自動表情系統 (自動眨眼 + 狀態聯動微表情)".to_owned()
+    } else {
+        "已關閉自動表情系統 (僅套用手動表情)".to_owned()
+    }
+}
+
+pub fn expression_auto_status() -> String {
+    let Ok(s) = state().lock() else {
+        return "狀態鎖定失敗".to_owned();
+    };
+    format!(
+        "自動表情系統目前: {} (用法: /vrm expr auto <on|off>)",
+        if s.expr_ctrl.is_auto_enabled() {
+            "開"
+        } else {
+            "關"
+        }
+    )
 }
 
 pub fn toggle_anim() -> bool {
@@ -1040,9 +1101,10 @@ pub fn info_lines() -> Vec<String> {
             }
         ),
         format!(
-            "§b[VRM] 表情: §f{} 個 §7| §fBlink 眨眼={} §7| §fmorphs: {} meshes, {} targets",
+            "§b[VRM] 表情: §f{} 個 §7| §fBlink 眨眼={} §7| §f自動={} §7| §fmorphs: {} meshes, {} targets",
             s.model.expressions.len(),
             if s.model.has_blink() { "有" } else { "無" },
+            if s.expr_ctrl.is_auto_enabled() { "開" } else { "關" },
             morph_meshes,
             morph_targets
         ),
@@ -1054,6 +1116,6 @@ pub fn info_lines() -> Vec<String> {
             s.anim_ctrl.current_state().as_key(),
             s.anim_ctrl.current_source_label()
         ),
-        "§7指令: /vrm list | load <檔名|builtin> | reload | toggle | physics | anim [list|toggle|reload] | expr [list|reset|<名稱> [權重]] | scale <數值|auto> | headscale <倍率|reset> | spring [stiffness|drag|gravity|wind <倍率>|reset]".to_owned(),
+        "§7指令: /vrm list | load <檔名|builtin> | reload | toggle | physics | anim [list|toggle|reload] | expr [list|reset|auto <on|off>|<名稱> [權重] [秒數]] | scale <數值|auto> | headscale <倍率|reset> | spring [stiffness|drag|gravity|wind <倍率>|reset]".to_owned(),
     ]
 }

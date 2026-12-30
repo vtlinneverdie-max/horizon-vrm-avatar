@@ -5,9 +5,11 @@
 //! CPU Verlet SpringBone physics (skirt, hair, ribbons).
 
 pub mod anim;
+pub mod expression;
 pub mod gltf_anim;
 pub mod hand_pose;
 pub mod json;
+pub mod look_at;
 pub mod math;
 pub mod render_bridge;
 pub mod spring_bone;
@@ -46,8 +48,12 @@ impl Hooks for VrmAvatarMod {
         event.commands.push(Command::new("vrm expr"));
         event.commands.push(Command::new("vrm expr list"));
         event.commands.push(Command::new("vrm expr reset"));
+        event.commands.push(Command::new("vrm expr auto <state:word>"));
         event.commands.push(Command::new("vrm expr <name:word>"));
         event.commands.push(Command::new("vrm expr <name:word> <weight:word>"));
+        event.commands.push(Command::new(
+            "vrm expr <name:word> <weight:word> <duration:word>",
+        ));
         event.commands.push(Command::new("vrm scale <value:word>"));
         event.commands.push(Command::new("vrm headscale <value:word>"));
         event.commands.push(Command::new("vrm spring"));
@@ -143,17 +149,41 @@ impl Hooks for VrmAvatarMod {
                 } else if arg.eq_ignore_ascii_case("reset") {
                     let msg = render_bridge::reset_expressions();
                     let _ = host.chat_line_tagged("vrm_status", Text::literal(format!("§a[VRM] {msg}")));
+                } else if arg.eq_ignore_ascii_case("auto") {
+                    let msg = render_bridge::expression_auto_status();
+                    let _ = host.chat_line_tagged("vrm_status", Text::literal(format!("§b[VRM] {msg}")));
+                } else if let Some((first, rest)) = arg.split_once(' ').filter(|(f, _)| f.eq_ignore_ascii_case("auto")) {
+                    let _ = first;
+                    let state_str = rest.trim().to_ascii_lowercase();
+                    let msg = match state_str.as_str() {
+                        "on" | "true" | "1" => format!("§a[VRM] {}", render_bridge::set_expression_auto(true)),
+                        "off" | "false" | "0" => format!("§e[VRM] {}", render_bridge::set_expression_auto(false)),
+                        _ => "§e[VRM] 用法: /vrm expr auto <on|off>".to_owned(),
+                    };
+                    let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
                 } else {
-                    let res = if let Some((name_part, weight_part)) = arg.rsplit_once(' ') {
-                        if let Ok(w) = weight_part.trim().parse::<f32>() {
-                            render_bridge::set_expression(name_part.trim(), w)
+                    let tokens: Vec<&str> = arg.split_whitespace().collect();
+                    let (name, weight, duration) = if tokens.len() >= 3 {
+                        if let (Ok(w), Ok(d)) = (
+                            tokens[tokens.len() - 2].parse::<f32>(),
+                            tokens[tokens.len() - 1].parse::<f32>(),
+                        ) {
+                            (tokens[..tokens.len() - 2].join(" "), w, Some(d))
+                        } else if let Ok(w) = tokens[tokens.len() - 1].parse::<f32>() {
+                            (tokens[..tokens.len() - 1].join(" "), w, None)
                         } else {
-                            render_bridge::set_expression(arg, 1.0)
+                            (arg.to_owned(), 1.0, None)
+                        }
+                    } else if tokens.len() == 2 {
+                        if let Ok(w) = tokens[1].parse::<f32>() {
+                            (tokens[0].to_owned(), w, None)
+                        } else {
+                            (arg.to_owned(), 1.0, None)
                         }
                     } else {
-                        render_bridge::set_expression(arg, 1.0)
+                        (arg.to_owned(), 1.0, None)
                     };
-                    match res {
+                    match render_bridge::set_expression(&name, weight, duration) {
                         Ok(msg) => {
                             let _ = host.chat_line_tagged(
                                 "vrm_status",
