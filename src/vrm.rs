@@ -450,6 +450,7 @@ pub fn normalize_humanoid_bone_name(name: &str, version: VrmVersion) -> String {
 pub enum ColliderShape {
     Sphere { offset: Vec3, radius: f32 },
     Capsule { offset: Vec3, tail: Vec3, radius: f32 },
+    Plane { offset: Vec3, normal: Vec3 },
 }
 
 #[derive(Clone, Debug)]
@@ -883,7 +884,7 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
 
     // Nodes
     let mut nodes = parse_nodes(&root);
-    let topo_order = build_topo_order(&mut nodes);
+    let mut topo_order = build_topo_order(&mut nodes);
 
     // Embedded glTF 2.0 animations
     let animations = crate::gltf_anim::parse_gltf_animations(&gltf, nodes.len());
@@ -984,6 +985,9 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
         }
     }
 
+    if heal_missing_cloth_sibling_chains(&mut nodes, &topo_order, &mut spring_chains) {
+        topo_order = build_topo_order(&mut nodes);
+    }
     remap_expression_binds(&mut expressions, &meshes);
 
     let (rest_hips_y, rest_leg_length) =
@@ -2024,6 +2028,17 @@ fn parse_vrm1_spring_bones(
                     tail: read_vec3(cap.get("tail"), Vec3::ZERO),
                     radius: cap.get("radius").and_then(JsonValue::as_f32).unwrap_or(0.05),
                 }
+            } else if let Some(pl) = shape_obj.get("plane") {
+                let raw_normal = read_vec3(pl.get("normal"), Vec3::Y);
+                let normal = if raw_normal.length_sq() > 1e-6 {
+                    raw_normal.normalize_or_zero()
+                } else {
+                    Vec3::Y
+                };
+                ColliderShape::Plane {
+                    offset: read_vec3(pl.get("offset"), Vec3::ZERO),
+                    normal,
+                }
             } else {
                 continue;
             };
@@ -2224,6 +2239,204 @@ fn parse_vrm0_spring_bones(
             }
         }
     }
+}
+
+fn cloth_family_prefix(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_cloth = lower.contains("skirt")
+        || lower.contains("coat")
+        || lower.contains("dress")
+        || lower.contains("cloth")
+        || lower.contains("hem")
+        || lower.contains("ribbon")
+        || lower.contains("cape")
+        || lower.contains("apron")
+        || lower.contains("tail");
+    if !is_cloth {
+        return None;
+    }
+    let base = lower
+        .split(|c: char| c == '_' || c == '-' || c == '.' || c == ' ')
+        .next()
+        .unwrap_or(&lower)
+        .trim_end_matches(|c: char| c.is_ascii_digit());
+    if base.len() >= 3 {
+        Some(base.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Auto-heals missing cloth/skirt sibling chains that share the same parent and family prefix
+/// (e.g., `SkirtB_1_12`, `SkirtB_9_15`, `SkirtC_3_7` omitted next to `SkirtB_0_*` / `SkirtC_0_*`
+/// in converted MMD/VRM models).
+///
+/// Mid-row / bottom-hem orphaned bones that were reparented directly to `Hips` or `Chest` by
+/// an exporter cannot move their root position by rotation alone (creating a "nailed hem" tear).
+/// Those orphans are re-parented under their nearest same-family dynamic neighbor (preserving
+/// exact rest-pose world transform and `children[0]` bone axes), and any non-leaf chain below
+/// them is also appended to `chains`. Returns `true` if `nodes` hierarchy changed.
+fn heal_missing_cloth_sibling_chains(
+    nodes: &mut [VrmNode],
+    topo_order: &[usize],
+    chains: &mut Vec<SpringChain>,
+) -> bool {
+    // Compute rest-pose world transforms for spatial matching and exact re-parenting.
+    let mut rest_world = vec![Mat4::IDENTITY; nodes.len()];
+    for &idx in topo_order {
+        if idx >= nodes.len() {
+            continue;
+        }
+        let local = nodes[idx].rest_local_matrix();
+        rest_world[idx] = match nodes[idx].parent {
+            Some(p) if p < rest_world.len() => rest_world[p].mul(local),
+            _ => local,
+        };
+    }
+
+    let mut all_spring_nodes = std::collections::HashSet::new();
+    let mut templates: std::collections::BTreeMap<(usize, String), usize> =
+        std::collections::BTreeMap::new();
+    let mut family_dyn_nodes: std::collections::BTreeMap<String, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    let mut family_root_max_y: std::collections::BTreeMap<(usize, String), f32> =
+        std::collections::BTreeMap::new();
+
+    for (c_idx, chain) in chains.iter().enumerate() {
+        for j in &chain.joints {
+            all_spring_nodes.insert(j.node);
+        }
+        if let Some(root_joint) = chain.joints.first()
+            && let Some(root_node) = nodes.get(root_joint.node)
+            && let Some(parent_idx) = root_node.parent
+            && let Some(prefix) = cloth_family_prefix(&root_node.name)
+        {
+            templates.entry((parent_idx, prefix.clone())).or_insert(c_idx);
+            let root_y = rest_world[root_joint.node].translation().y;
+            family_root_max_y
+                .entry((parent_idx, prefix.clone()))
+                .and_modify(|y| *y = y.max(root_y))
+                .or_insert(root_y);
+            let dyn_list = family_dyn_nodes.entry(prefix).or_default();
+            for j in &chain.joints {
+                dyn_list.push(j.node);
+            }
+        }
+    }
+
+    let mut healed = Vec::new();
+    let mut reparented = false;
+
+    for ((parent_idx, prefix), tpl_idx) in templates {
+        let Some(children_snapshot) = nodes.get(parent_idx).map(|n| n.children.clone()) else {
+            continue;
+        };
+        let tpl_chain = chains[tpl_idx].clone();
+        let Some(tpl_joint) = tpl_chain.joints.first().cloned() else {
+            continue;
+        };
+        let root_max_y = family_root_max_y
+            .get(&(parent_idx, prefix.clone()))
+            .copied()
+            .unwrap_or(f32::NEG_INFINITY);
+        let dyn_candidates = family_dyn_nodes
+            .get(&prefix)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        for child_idx in children_snapshot {
+            if all_spring_nodes.contains(&child_idx) || child_idx >= nodes.len() {
+                continue;
+            }
+            if cloth_family_prefix(&nodes[child_idx].name).as_deref() != Some(prefix.as_str()) {
+                continue;
+            }
+
+            let child_pos = rest_world[child_idx].translation();
+            let is_leaf = nodes[child_idx].children.is_empty();
+            let is_mid_or_lower_orphan = is_leaf || child_pos.y < root_max_y - 0.03;
+
+            // Re-parent orphaned mid/bottom cloth bones under their nearest same-family dynamic bone
+            // so their head position rides with the moving cloth instead of staying nailed to Hips/Chest.
+            if is_mid_or_lower_orphan {
+                let mut best_dyn = None;
+                let mut best_dist_sq = 0.18f32 * 0.18f32;
+                for &d_idx in dyn_candidates {
+                    if d_idx == child_idx || d_idx >= nodes.len() {
+                        continue;
+                    }
+                    let d_sq = (rest_world[d_idx].translation() - child_pos).length_sq();
+                    if d_sq < best_dist_sq {
+                        best_dist_sq = d_sq;
+                        best_dyn = Some(d_idx);
+                    }
+                }
+                if let Some(d_idx) = best_dyn {
+                    // Never add a first child to a leaf dynamic bone (would alter its bone_axis);
+                    // attach to its parent (which already has `d_idx` as children[0]) instead.
+                    let attach_parent = if nodes[d_idx].children.is_empty() {
+                        nodes[d_idx].parent.unwrap_or(d_idx)
+                    } else {
+                        d_idx
+                    };
+                    if attach_parent != parent_idx && attach_parent != child_idx {
+                        nodes[parent_idx].children.retain(|&c| c != child_idx);
+                        nodes[attach_parent].children.push(child_idx);
+                        nodes[child_idx].parent = Some(attach_parent);
+                        let rel = rest_world[attach_parent]
+                            .inverse_trs()
+                            .mul(rest_world[child_idx]);
+                        nodes[child_idx].rest_translation = rel.translation();
+                        nodes[child_idx].rest_rotation = rel.rotation_quat().normalize();
+                        reparented = true;
+                        if is_leaf {
+                            // Leaf hem bone now rides rigidly with its immediate dynamic hem neighbor.
+                            all_spring_nodes.insert(child_idx);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let mut joints = Vec::new();
+            let mut cur = Some(child_idx);
+            let mut guard = 0usize;
+            while let Some(n) = cur {
+                if guard > 32 || all_spring_nodes.contains(&n) {
+                    break;
+                }
+                guard += 1;
+                all_spring_nodes.insert(n);
+                joints.push(SpringJoint {
+                    node: n,
+                    stiffness: tpl_joint.stiffness,
+                    gravity_power: tpl_joint.gravity_power,
+                    gravity_dir: tpl_joint.gravity_dir,
+                    drag_force: tpl_joint.drag_force,
+                    hit_radius: tpl_joint.hit_radius,
+                });
+                cur = nodes[n]
+                    .children
+                    .first()
+                    .copied()
+                    .filter(|&c| c < nodes.len());
+            }
+            if !joints.is_empty() {
+                healed.push(SpringChain {
+                    name: format!("healed_{}", nodes[child_idx].name),
+                    joints,
+                    collider_indices: tpl_chain.collider_indices.clone(),
+                    center_node: tpl_chain.center_node,
+                });
+            }
+        }
+    }
+    chains.extend(healed);
+    reparented
 }
 
 pub(crate) struct GltfReader<'a> {

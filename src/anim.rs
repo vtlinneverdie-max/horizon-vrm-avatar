@@ -964,10 +964,23 @@ pub fn evaluate_avatar(
             pose.world_pos[1] as f32,
             pose.world_pos[2] as f32,
         );
+        let world_vel = pose.sdk_velocity.map(Vec3::from_array).unwrap_or_else(|| {
+            let yaw = pose.body_yaw_deg.to_radians();
+            let (sin_y, cos_y) = yaw.sin_cos();
+            let strafe = pose.local_vel[0];
+            let forward = pose.local_vel[1];
+            Vec3::new(
+                -strafe * cos_y - forward * sin_y,
+                if pose.is_falling { -6.0 } else { 0.0 },
+                -strafe * sin_y + forward * cos_y,
+            )
+        });
         springs.step(
             model,
             char_world_origin,
             root_rot,
+            world_vel,
+            pose.gliding,
             pose.time_sec,
             pose.dt_sec,
             pose.spring_config,
@@ -1510,9 +1523,11 @@ pub(crate) fn evaluate_procedural_pose(
     let walk_grounded = speed * grounded_w;
     let move_w = walk_grounded.min(1.0);
 
-    // Backward-walk subtle counter-lean (inertial accel lean, banking & landing squash are applied
-    // uniformly by `apply_inertia_and_impact_overlay` for both procedural and clip layers).
+    // Backward-walk subtle counter-lean + sustained athletic forward lean while sprinting
+    // (transient accel/brake lean, banking & landing squash are layered by `apply_inertia_and_impact_overlay`).
     let back_lean = -0.07 * back_w * move_w;
+    let sprint_lean = 0.24 * sprint_w * move_w * (1.0 - back_w) * (1.0 - 0.5 * strafe_w);
+    let run_torso_lean = back_lean + sprint_lean;
 
     let turn_step_wave = if damp.turn_in_place_dir.abs() > 0.5
         && damp.turn_in_place_phase > 0.0
@@ -1526,8 +1541,8 @@ pub(crate) fn evaluate_procedural_pose(
         * grounded_w
         * (1.0 - (pose.horiz_speed / 0.15).clamp(0.0, 1.0))
         * (1.0 - 0.35 * crouch_w);
-    let pelvis_bob = (-(gait_phase * 2.0).cos() * (0.044 + 0.022 * sprint_w)
-        - (0.014 + 0.008 * sprint_w))
+    let pelvis_bob = (-(gait_phase * 2.0).cos() * (0.044 + 0.032 * sprint_w)
+        - (0.014 + 0.042 * sprint_w))
         * walk_grounded.min(1.25)
         + 0.015 * turn_step_w;
     // Relaxed idle weight-shift weight (fades smoothly to 0 on walk, crouch, landing, air, or turn-in-place).
@@ -1639,7 +1654,7 @@ pub(crate) fn evaluate_procedural_pose(
             };
             let spine_twist =
                 Quat::from_axis_angle(Vec3::Y, -pelvis_yaw * 0.50 - body_swing_y * 0.45);
-            let spine_pitch = (0.20 * crouch_w + back_lean * s_lean_k) * sign;
+            let spine_pitch = (0.20 * crouch_w + run_torso_lean * s_lean_k) * sign;
             local_rots[spine] = local_rots[spine]
                 .mul(spine_twist)
                 .mul(Quat::from_axis_angle(Vec3::Z, idle_hip_roll * s_roll_k))
@@ -1648,7 +1663,7 @@ pub(crate) fn evaluate_procedural_pose(
 
             let chest_twist =
                 Quat::from_axis_angle(Vec3::Y, -pelvis_yaw * 0.45 - body_swing_y * 0.40);
-            let chest_pitch = (0.12 * crouch_w + back_lean * c_lean_k) * sign;
+            let chest_pitch = (0.12 * crouch_w + run_torso_lean * c_lean_k) * sign;
             local_rots[chest] = local_rots[chest]
                 .mul(chest_twist)
                 .mul(Quat::from_axis_angle(Vec3::Z, idle_hip_roll * c_roll_k))
@@ -1657,7 +1672,7 @@ pub(crate) fn evaluate_procedural_pose(
 
             if let Some(uc) = hb.upper_chest {
                 let uc_roll = idle_hip_roll * uc_roll_k;
-                let uc_pitch = (back_lean * uc_lean_k) * sign;
+                let uc_pitch = (run_torso_lean * uc_lean_k) * sign;
                 if uc_roll.abs() > 1e-5 || uc_pitch.abs() > 1e-5 {
                     local_rots[uc] = local_rots[uc]
                         .mul(Quat::from_axis_angle(Vec3::Z, uc_roll))
@@ -1668,7 +1683,7 @@ pub(crate) fn evaluate_procedural_pose(
         } else {
             let spine_twist =
                 Quat::from_axis_angle(Vec3::Y, -pelvis_yaw * 0.85 - body_swing_y * 0.85);
-            let spine_pitch = (0.30 * crouch_w + back_lean) * sign;
+            let spine_pitch = (0.30 * crouch_w + run_torso_lean) * sign;
             local_rots[spine] = local_rots[spine]
                 .mul(spine_twist)
                 .mul(Quat::from_axis_angle(Vec3::Z, -idle_hip_roll * 0.90))
@@ -1700,7 +1715,7 @@ pub(crate) fn evaluate_procedural_pose(
         } else if gliding {
             (base_hy, (base_hp - 0.55 * sign).clamp(-1.1, 1.1))
         } else {
-            let pitch_comp = (-0.24 * crouch_w - back_lean * 0.85) * sign;
+            let pitch_comp = (-0.24 * crouch_w - back_lean * 0.85 - sprint_lean * 0.72) * sign;
             (base_hy, (base_hp + pitch_comp).clamp(-1.1, 1.1))
         };
         apply_distributed_look_at(model, hy, hp, !swimming && !gliding, local_rots);
@@ -2036,26 +2051,33 @@ pub(crate) fn evaluate_procedural_pose(
         let idle_r_foot_pitch = -(idle_r_thigh + idle_r_knee * sign);
 
         let knee_strafe_att = 1.0 - 0.35 * strafe_w;
-        let g_left_thigh = crouch_thigh + leg_pitch * stride_scale + turn_l_thigh + idle_l_thigh;
-        let g_right_thigh = crouch_thigh - leg_pitch * stride_scale + turn_r_thigh + idle_r_thigh;
+        // Asymmetric sprint thigh drive: lift thigh higher in front and slightly trim back-kick
+        // so running looks athletic and heels tuck cleanly instead of poking backward into skirts.
+        let sprint_drive_scale = sprint_w * (1.0 - back_w) * (1.0 - 0.5 * strafe_w) * stride_scale;
+        let l_sprint_bias = ((-swing).max(0.0) * -0.28 - swing.max(0.0) * 0.14) * sprint_drive_scale * sign;
+        let r_sprint_bias = (swing.max(0.0) * -0.28 - (-swing).max(0.0) * 0.14) * sprint_drive_scale * sign;
+        let g_left_thigh =
+            crouch_thigh + leg_pitch * stride_scale + l_sprint_bias + turn_l_thigh + idle_l_thigh;
+        let g_right_thigh =
+            crouch_thigh - leg_pitch * stride_scale + r_sprint_bias + turn_r_thigh + idle_r_thigh;
         let g_left_knee = (crouch_knee
-            + (walk_sin.max(0.0) * (0.85 + 0.35 * sprint_w)
-                + swing.max(0.0) * (0.40 + 0.15 * sprint_w)
-                + (-walk_sin).max(0.0) * (0.10 + 0.08 * sprint_w))
+            + (walk_sin.max(0.0) * (0.85 + 0.62 * sprint_w)
+                + swing.max(0.0) * (0.40 + 0.42 * sprint_w)
+                + (-walk_sin).max(0.0) * (0.10 + 0.16 * sprint_w))
                 * stride_scale
                 * knee_strafe_att
             + turn_l_knee
             + idle_l_knee)
-            .min(1.60);
+            .min(1.75);
         let g_right_knee = (crouch_knee
-            + ((-walk_sin).max(0.0) * (0.85 + 0.35 * sprint_w)
-                + (-swing).max(0.0) * (0.40 + 0.15 * sprint_w)
-                + walk_sin.max(0.0) * (0.10 + 0.08 * sprint_w))
+            + ((-walk_sin).max(0.0) * (0.85 + 0.62 * sprint_w)
+                + (-swing).max(0.0) * (0.40 + 0.42 * sprint_w)
+                + walk_sin.max(0.0) * (0.10 + 0.16 * sprint_w))
                 * stride_scale
                 * knee_strafe_att
             + turn_r_knee
             + idle_r_knee)
-            .min(1.60);
+            .min(1.75);
 
         // Airborne legs: JumpRise (mild tucked takeoff) vs FallLoop (slightly spread & bent for balance)
         let air_left_thigh = (-0.46 * rise_w - 0.24 * fall_w) * sign;

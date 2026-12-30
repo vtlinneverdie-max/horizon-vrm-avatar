@@ -1082,9 +1082,9 @@ pub fn info_lines() -> Vec<String> {
     let scale = s
         .scale_override
         .unwrap_or_else(|| (1.8 / s.model.height_meters).clamp(0.3, 4.0));
-    let auto_cols = crate::spring_bone::auto_thigh_colliders(&s.model).len();
+    let auto_cols = crate::spring_bone::auto_body_colliders(&s.model).len();
     let auto_label = if auto_cols > 0 {
-        format!(" (+{auto_cols} 自動大腿)")
+        format!(" (+{auto_cols} 自動身體)")
     } else {
         String::new()
     };
