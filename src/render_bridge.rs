@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use crate::anim::{GroundTracker, PoseInput, evaluate_avatar};
+use crate::anim::{KinematicsTracker, PoseInput, evaluate_avatar};
 use crate::gltf_anim::{AnimController, VrmaLibrary};
 use crate::math::{Mat4, Quat, Vec3};
 use crate::spring_bone::{SpringBoneState, SpringConfig};
@@ -88,6 +88,8 @@ pub struct FramePlayerState {
     pub walk_speed: f32,
     pub age_ticks: f32,
     pub crouching: bool,
+    pub sprinting: bool,
+    pub blocking: bool,
     pub gliding: bool,
     pub swimming: bool,
     pub in_water: bool,
@@ -95,6 +97,8 @@ pub struct FramePlayerState {
     pub hurt_time: i32,
     pub death_time: i32,
     pub on_ground: bool,
+    pub local_on_ground: bool,
+    pub velocity: Option<[f64; 3]>,
     pub packed_light: u32,
 }
 
@@ -125,7 +129,7 @@ struct BridgeState {
     anim_ctrl: AnimController,
     pending_player: Option<FramePlayerState>,
     latest_vanilla_pose: Option<VanillaPoseSnapshot>,
-    ground_tracker: GroundTracker,
+    kinematics: KinematicsTracker,
     springs: SpringBoneState,
     world_mats: Vec<Mat4>,
     local_rots: Vec<Quat>,
@@ -177,7 +181,7 @@ fn state() -> &'static Mutex<BridgeState> {
             anim_ctrl,
             pending_player: None,
             latest_vanilla_pose: None,
-            ground_tracker: GroundTracker::default(),
+            kinematics: KinematicsTracker::default(),
             springs: SpringBoneState::default(),
             world_mats: Vec::new(),
             local_rots: Vec::new(),
@@ -325,17 +329,31 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
     let now_sec = s.start_instant.elapsed().as_secs_f64();
     let raw_dt = now_sec - s.last_frame_sec;
     if raw_dt > 0.25 {
-        s.ground_tracker.reset();
+        s.kinematics.reset();
     }
     let dt_sec = raw_dt.clamp(0.001, 0.05) as f32;
     s.last_frame_sec = now_sec;
-    let on_ground = if player.riding || player.swimming {
-        s.ground_tracker.reset();
-        !player.swimming
-    } else {
-        s.ground_tracker
-            .update(player.world_pos[1], dt_sec, player.on_ground)
-    };
+
+    let sdk_velocity = player.velocity.and_then(|v| {
+        let vx = (v[0] * 20.0) as f32;
+        let vy = (v[1] * 20.0) as f32;
+        let vz = (v[2] * 20.0) as f32;
+        if vx.is_finite() && vy.is_finite() && vz.is_finite() {
+            Some([vx, vy, vz])
+        } else {
+            None
+        }
+    });
+
+    let on_ground = s.kinematics.update(
+        player.world_pos,
+        player.body_yaw_deg,
+        sdk_velocity,
+        player.local_on_ground,
+        player.riding,
+        player.swimming,
+        dt_sec,
+    );
 
     let hurt_flash = if player.hurt_time > 0 {
         0.24 + ((player.hurt_time as f32 / 10.0).clamp(0.0, 1.0)) * 0.24
@@ -344,6 +362,10 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
     } else {
         0.0
     };
+
+    let horiz_speed = (s.kinematics.local_vel.x * s.kinematics.local_vel.x
+        + s.kinematics.local_vel.y * s.kinematics.local_vel.y)
+        .sqrt();
 
     let pose = PoseInput {
         world_pos: player.world_pos,
@@ -354,11 +376,21 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
         walk_speed: player.walk_speed,
         age_ticks: player.age_ticks,
         crouching: player.crouching,
+        sprinting: player.sprinting,
+        blocking: player.blocking,
         gliding: player.gliding,
         swimming: player.swimming,
         in_water: player.in_water,
         riding: player.riding,
+        hurt_time: player.hurt_time,
+        death_time: player.death_time,
         on_ground,
+        local_on_ground: player.local_on_ground,
+        is_rising: s.kinematics.is_rising,
+        is_falling: s.kinematics.is_falling,
+        landing_impulse: s.kinematics.landing_impulse,
+        horiz_speed,
+        sdk_velocity,
         vanilla_right_arm: vanilla_pose.map(|v| v.right_arm_rot),
         vanilla_left_arm: vanilla_pose.map(|v| v.left_arm_rot),
         vanilla_body_y_rot: vanilla_pose.map_or(0.0, |v| v.body_y_rot),
@@ -409,7 +441,7 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
     } else if on_ground {
         1.0
     } else {
-        let h = (player.world_pos[1] - s.ground_tracker.ground_y()).max(0.0) as f32;
+        let h = (player.world_pos[1] - s.kinematics.ground_y()).max(0.0) as f32;
         let t = (1.0 - h / 2.2).clamp(0.0, 1.0);
         t * t
     };
@@ -434,7 +466,7 @@ pub fn toggle_enabled() -> bool {
     if !s.enabled {
         s.pending_player = None;
         s.latest_vanilla_pose = None;
-        s.ground_tracker.reset();
+        s.kinematics.reset();
     }
     s.enabled
 }
@@ -567,7 +599,7 @@ pub fn load_model(name: &str) -> Result<String, String> {
         s.model_source = "builtin:procedural".to_owned();
         s.revision = s.revision.wrapping_add(1);
         s.latest_vanilla_pose = None;
-        s.ground_tracker.reset();
+        s.kinematics.reset();
         s.springs.reset();
         let BridgeState { model, vrma_lib, anim_ctrl, .. } = &mut *s;
         anim_ctrl.rebuild(model, vrma_lib);
@@ -592,7 +624,7 @@ pub fn load_model(name: &str) -> Result<String, String> {
     s.model_source = trimmed.to_owned();
     s.revision = s.revision.wrapping_add(1);
     s.latest_vanilla_pose = None;
-    s.ground_tracker.reset();
+    s.kinematics.reset();
     s.springs.reset();
     let BridgeState { model, vrma_lib, anim_ctrl, .. } = &mut *s;
     anim_ctrl.rebuild(model, vrma_lib);
@@ -617,7 +649,7 @@ pub fn reload_model() -> Result<String, String> {
         s.model_source = source.clone();
         s.revision = s.revision.wrapping_add(1);
         s.latest_vanilla_pose = None;
-        s.ground_tracker.reset();
+        s.kinematics.reset();
         s.springs.reset();
         let BridgeState { model, vrma_lib, anim_ctrl, .. } = &mut *s;
         anim_ctrl.rebuild(model, vrma_lib);
@@ -719,6 +751,15 @@ pub fn info_lines() -> Vec<String> {
             s.model.spring_chains.len(),
             s.model.spring_colliders.len(),
             auto_label
+        ),
+        format!(
+            "§b[VRM] 骨架: §ffingers: {}/30 §7| §feyes: {}",
+            s.model.humanoid.finger_bone_count(),
+            if s.model.humanoid.has_eyes() {
+                "yes"
+            } else {
+                "no"
+            }
         ),
         format!(
             "§b[VRM] 表情: §f{} 個 §7| §fBlink 眨眼={}",

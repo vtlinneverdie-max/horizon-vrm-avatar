@@ -221,6 +221,13 @@ impl Hooks for VrmAvatarMod {
         };
 
         let crouching = entity.is_crouching(host).unwrap_or(false);
+        let sprinting = entity.is_sprinting(host).unwrap_or(false);
+        let velocity = entity.velocity(host);
+        let local_on_ground = host.local_is_on_ground();
+        let blocking = host
+            .living(entity)
+            .and_then(|l| l.is_blocking(host))
+            .unwrap_or(false);
         let gliding = host.local_is_fall_flying();
         let pose_str = entity.pose(host);
         let swimming = host.local_is_swimming() || pose_str == Some("swimming");
@@ -237,6 +244,8 @@ impl Hooks for VrmAvatarMod {
             walk_speed: event.player.walk_speed,
             age_ticks: event.player.age,
             crouching,
+            sprinting,
+            blocking,
             gliding,
             swimming,
             in_water,
@@ -244,6 +253,8 @@ impl Hooks for VrmAvatarMod {
             hurt_time: event.player.hurt_time,
             death_time: event.player.death_time,
             on_ground: event.player.on_ground,
+            local_on_ground,
+            velocity,
             packed_light,
         });
 

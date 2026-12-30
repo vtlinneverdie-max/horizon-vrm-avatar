@@ -160,6 +160,40 @@ pub struct VrmSkin {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+pub struct FingerBones {
+    pub proximal: Option<usize>,
+    pub intermediate: Option<usize>,
+    pub distal: Option<usize>,
+}
+
+impl FingerBones {
+    pub fn count(&self) -> usize {
+        self.proximal.is_some() as usize
+            + self.intermediate.is_some() as usize
+            + self.distal.is_some() as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HandBones {
+    pub thumb: FingerBones,
+    pub index: FingerBones,
+    pub middle: FingerBones,
+    pub ring: FingerBones,
+    pub little: FingerBones,
+}
+
+impl HandBones {
+    pub fn count(&self) -> usize {
+        self.thumb.count()
+            + self.index.count()
+            + self.middle.count()
+            + self.ring.count()
+            + self.little.count()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct HumanoidBones {
     pub hips: Option<usize>,
     pub spine: Option<usize>,
@@ -167,6 +201,9 @@ pub struct HumanoidBones {
     pub upper_chest: Option<usize>,
     pub neck: Option<usize>,
     pub head: Option<usize>,
+    pub left_eye: Option<usize>,
+    pub right_eye: Option<usize>,
+    pub jaw: Option<usize>,
     pub left_upper_arm: Option<usize>,
     pub left_lower_arm: Option<usize>,
     pub left_hand: Option<usize>,
@@ -183,6 +220,8 @@ pub struct HumanoidBones {
     pub right_lower_leg: Option<usize>,
     pub right_foot: Option<usize>,
     pub right_toes: Option<usize>,
+    pub left_fingers: HandBones,
+    pub right_fingers: HandBones,
 }
 
 impl HumanoidBones {
@@ -194,6 +233,9 @@ impl HumanoidBones {
             "upperChest" => self.upper_chest = Some(node),
             "neck" => self.neck = Some(node),
             "head" => self.head = Some(node),
+            "leftEye" => self.left_eye = Some(node),
+            "rightEye" => self.right_eye = Some(node),
+            "jaw" => self.jaw = Some(node),
             "leftShoulder" => self.left_shoulder = Some(node),
             "leftUpperArm" => self.left_upper_arm = Some(node),
             "leftLowerArm" => self.left_lower_arm = Some(node),
@@ -210,8 +252,46 @@ impl HumanoidBones {
             "rightLowerLeg" => self.right_lower_leg = Some(node),
             "rightFoot" => self.right_foot = Some(node),
             "rightToes" => self.right_toes = Some(node),
+            "leftThumbMetacarpal" => self.left_fingers.thumb.proximal = Some(node),
+            "leftThumbProximal" => self.left_fingers.thumb.intermediate = Some(node),
+            "leftThumbDistal" => self.left_fingers.thumb.distal = Some(node),
+            "leftIndexProximal" => self.left_fingers.index.proximal = Some(node),
+            "leftIndexIntermediate" => self.left_fingers.index.intermediate = Some(node),
+            "leftIndexDistal" => self.left_fingers.index.distal = Some(node),
+            "leftMiddleProximal" => self.left_fingers.middle.proximal = Some(node),
+            "leftMiddleIntermediate" => self.left_fingers.middle.intermediate = Some(node),
+            "leftMiddleDistal" => self.left_fingers.middle.distal = Some(node),
+            "leftRingProximal" => self.left_fingers.ring.proximal = Some(node),
+            "leftRingIntermediate" => self.left_fingers.ring.intermediate = Some(node),
+            "leftRingDistal" => self.left_fingers.ring.distal = Some(node),
+            "leftLittleProximal" => self.left_fingers.little.proximal = Some(node),
+            "leftLittleIntermediate" => self.left_fingers.little.intermediate = Some(node),
+            "leftLittleDistal" => self.left_fingers.little.distal = Some(node),
+            "rightThumbMetacarpal" => self.right_fingers.thumb.proximal = Some(node),
+            "rightThumbProximal" => self.right_fingers.thumb.intermediate = Some(node),
+            "rightThumbDistal" => self.right_fingers.thumb.distal = Some(node),
+            "rightIndexProximal" => self.right_fingers.index.proximal = Some(node),
+            "rightIndexIntermediate" => self.right_fingers.index.intermediate = Some(node),
+            "rightIndexDistal" => self.right_fingers.index.distal = Some(node),
+            "rightMiddleProximal" => self.right_fingers.middle.proximal = Some(node),
+            "rightMiddleIntermediate" => self.right_fingers.middle.intermediate = Some(node),
+            "rightMiddleDistal" => self.right_fingers.middle.distal = Some(node),
+            "rightRingProximal" => self.right_fingers.ring.proximal = Some(node),
+            "rightRingIntermediate" => self.right_fingers.ring.intermediate = Some(node),
+            "rightRingDistal" => self.right_fingers.ring.distal = Some(node),
+            "rightLittleProximal" => self.right_fingers.little.proximal = Some(node),
+            "rightLittleIntermediate" => self.right_fingers.little.intermediate = Some(node),
+            "rightLittleDistal" => self.right_fingers.little.distal = Some(node),
             _ => {}
         }
+    }
+
+    pub fn finger_bone_count(&self) -> usize {
+        self.left_fingers.count() + self.right_fingers.count()
+    }
+
+    pub fn has_eyes(&self) -> bool {
+        self.left_eye.is_some() || self.right_eye.is_some()
     }
 }
 
@@ -298,6 +378,10 @@ pub struct VrmModel {
     pub height_meters: f32,
     /// Minimum Y in rest pose so feet touch the ground at `y = 0`.
     pub min_y: f32,
+    /// Rest pose world-space Y coordinate of the hips bone.
+    pub rest_hips_y: f32,
+    /// Rest pose vertical distance from hips to average foot position (default 0.85m).
+    pub rest_leg_length: f32,
 }
 
 impl VrmModel {
@@ -492,8 +576,8 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
                         item.get("node").and_then(JsonValue::as_usize),
                     ) && node < nodes.len()
                     {
-                        humanoid.set_by_name(bone_name, node);
                         let canonical = normalize_humanoid_bone_name(bone_name, VrmVersion::Vrm0);
+                        humanoid.set_by_name(&canonical, node);
                         humanoid_map.insert(canonical, node);
                     }
                 }
@@ -504,6 +588,9 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
             expressions = parse_vrm0_expressions(vrm0);
         }
     }
+
+    let (rest_hips_y, rest_leg_length) =
+        compute_rest_pose_metrics(&nodes, &topo_order, &humanoid);
 
     let mut model = VrmModel {
         name,
@@ -531,6 +618,8 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
         expressions,
         height_meters: (max_y - min_y).max(0.25),
         min_y,
+        rest_hips_y,
+        rest_leg_length,
     };
     unify_skins(&mut model);
     preprocess_mesh_normals(&mut model);
@@ -2209,6 +2298,9 @@ pub fn build_procedural_test_avatar() -> VrmModel {
         humanoid_map.insert(k.to_owned(), v);
     }
 
+    let (rest_hips_y, rest_leg_length) =
+        compute_rest_pose_metrics(&nodes, &topo_order, &humanoid);
+
     let mut model = VrmModel {
         name: "procedural_test_avatar".to_owned(),
         version: VrmVersion::Vrm1,
@@ -2227,9 +2319,55 @@ pub fn build_procedural_test_avatar() -> VrmModel {
         expressions: Vec::new(),
         height_meters: 1.72,
         min_y: 0.0,
+        rest_hips_y,
+        rest_leg_length,
     };
     preprocess_mesh_normals(&mut model);
     model
+}
+
+fn compute_rest_pose_metrics(
+    nodes: &[VrmNode],
+    topo_order: &[usize],
+    humanoid: &HumanoidBones,
+) -> (f32, f32) {
+    let mut world_mats = vec![Mat4::IDENTITY; nodes.len()];
+    for &idx in topo_order {
+        let local = nodes[idx].rest_local_matrix();
+        world_mats[idx] = match nodes[idx].parent {
+            Some(p) if p < world_mats.len() => world_mats[p].mul(local),
+            _ => local,
+        };
+    }
+
+    let hips_y = humanoid
+        .hips
+        .and_then(|i| world_mats.get(i))
+        .map(|m| m.translation().y)
+        .filter(|y| y.is_finite());
+    let left_foot_y = humanoid
+        .left_foot
+        .and_then(|i| world_mats.get(i))
+        .map(|m| m.translation().y)
+        .filter(|y| y.is_finite());
+    let right_foot_y = humanoid
+        .right_foot
+        .and_then(|i| world_mats.get(i))
+        .map(|m| m.translation().y)
+        .filter(|y| y.is_finite());
+    let avg_foot_y = match (left_foot_y, right_foot_y) {
+        (Some(l), Some(r)) => Some(0.5 * (l + r)),
+        (Some(l), None) => Some(l),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    };
+
+    let rest_hips_y = hips_y.unwrap_or(0.85);
+    let rest_leg_length = match (hips_y, avg_foot_y) {
+        (Some(hy), Some(fy)) if (hy - fy) > 0.05 => hy - fy,
+        _ => 0.85,
+    };
+    (rest_hips_y, rest_leg_length)
 }
 
 fn orthogonal_fallback_tangent(n: Vec3) -> Vec3 {

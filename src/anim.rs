@@ -1,7 +1,7 @@
 //! Procedural humanoid pose evaluation mapping Minecraft player state to VRM bones.
 
 use crate::gltf_anim::{AnimController, VrmaLibrary};
-use crate::math::{Mat4, Quat, Vec3};
+use crate::math::{Mat4, Quat, Vec2, Vec3};
 use crate::spring_bone::{SpringBoneState, SpringConfig};
 use crate::vrm::{MAX_JOINTS, VrmModel, VrmVersion};
 
@@ -15,11 +15,22 @@ pub struct PoseInput {
     pub walk_speed: f32,
     pub age_ticks: f32,
     pub crouching: bool,
+    pub sprinting: bool,
+    pub blocking: bool,
     pub gliding: bool,
     pub swimming: bool,
     pub in_water: bool,
     pub riding: bool,
+    pub hurt_time: i32,
+    pub death_time: i32,
     pub on_ground: bool,
+    pub local_on_ground: bool,
+    pub is_rising: bool,
+    pub is_falling: bool,
+    pub landing_impulse: f32,
+    pub horiz_speed: f32,
+    /// World-space velocity in blocks/sec (m/s) from Horizon SDK (`deltaMovement * 20.0`).
+    pub sdk_velocity: Option<[f32; 3]>,
     pub vanilla_right_arm: Option<[f32; 3]>,
     pub vanilla_left_arm: Option<[f32; 3]>,
     pub vanilla_body_y_rot: f32,
@@ -41,11 +52,21 @@ impl Default for PoseInput {
             walk_speed: 0.0,
             age_ticks: 0.0,
             crouching: false,
+            sprinting: false,
+            blocking: false,
             gliding: false,
             swimming: false,
             in_water: false,
             riding: false,
+            hurt_time: 0,
+            death_time: 0,
             on_ground: false,
+            local_on_ground: false,
+            is_rising: false,
+            is_falling: false,
+            landing_impulse: 0.0,
+            horiz_speed: 0.0,
+            sdk_velocity: None,
             vanilla_right_arm: None,
             vanilla_left_arm: None,
             vanilla_body_y_rot: 0.0,
@@ -193,6 +214,294 @@ impl GroundTracker {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct KinematicsTracker {
+    prev_pos: Option<[f64; 3]>,
+    prev_yaw_deg: Option<f32>,
+    fallback_vel: Vec3,
+    ground_y: f64,
+    pub world_vel: Vec3,
+    pub local_vel: Vec2,
+    pub local_accel: Vec2,
+    pub body_yaw_vel: f32,
+    pub on_ground: bool,
+    pub is_rising: bool,
+    pub is_falling: bool,
+    pub peak_fall_vy: f32,
+    pub landing_impulse: f32,
+    pub distance_traveled: f32,
+}
+
+impl Default for KinematicsTracker {
+    fn default() -> Self {
+        Self {
+            prev_pos: None,
+            prev_yaw_deg: None,
+            fallback_vel: Vec3::ZERO,
+            ground_y: 0.0,
+            world_vel: Vec3::ZERO,
+            local_vel: Vec2::ZERO,
+            local_accel: Vec2::ZERO,
+            body_yaw_vel: 0.0,
+            on_ground: true,
+            is_rising: false,
+            is_falling: false,
+            peak_fall_vy: 0.0,
+            landing_impulse: 0.0,
+            distance_traveled: 0.0,
+        }
+    }
+}
+
+impl KinematicsTracker {
+    pub fn reset(&mut self) {
+        let dist = self.distance_traveled;
+        *self = Self::default();
+        self.distance_traveled = dist;
+    }
+
+    pub fn ground_y(&self) -> f64 {
+        self.ground_y
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        world_pos: [f64; 3],
+        body_yaw_deg: f32,
+        sdk_velocity: Option<[f32; 3]>,
+        local_on_ground: bool,
+        riding: bool,
+        swimming: bool,
+        dt_sec: f32,
+    ) -> bool {
+        if !world_pos[0].is_finite() || !world_pos[1].is_finite() || !world_pos[2].is_finite() {
+            return self.on_ground;
+        }
+        let dt = dt_sec.max(0.001);
+
+        let prev_pos = self.prev_pos;
+        self.prev_pos = Some(world_pos);
+
+        let mut teleported = false;
+        let disp_vel = if let Some(prev) = prev_pos {
+            let dx = (world_pos[0] - prev[0]) as f32;
+            let dy = (world_pos[1] - prev[1]) as f32;
+            let dz = (world_pos[2] - prev[2]) as f32;
+            let step_sq = dx * dx + dy * dy + dz * dz;
+            if step_sq > 64.0 || !step_sq.is_finite() {
+                teleported = true;
+                Vec3::ZERO
+            } else {
+                let horiz_step = (dx * dx + dz * dz).sqrt();
+                if horiz_step.is_finite() && horiz_step < 4.0 {
+                    self.distance_traveled += horiz_step;
+                }
+                Vec3::new(dx / dt, dy / dt, dz / dt)
+            }
+        } else {
+            self.ground_y = world_pos[1];
+            Vec3::ZERO
+        };
+
+        if teleported {
+            self.fallback_vel = Vec3::ZERO;
+            self.world_vel = Vec3::ZERO;
+            self.local_vel = Vec2::ZERO;
+            self.local_accel = Vec2::ZERO;
+            self.body_yaw_vel = 0.0;
+            self.peak_fall_vy = 0.0;
+            self.landing_impulse = 0.0;
+            self.ground_y = world_pos[1];
+            self.prev_yaw_deg = Some(body_yaw_deg);
+            self.on_ground = if riding || swimming {
+                !swimming
+            } else {
+                local_on_ground
+            };
+            self.is_rising = false;
+            self.is_falling = false;
+            return self.on_ground;
+        }
+
+        let vel_alpha = 1.0 - (-dt * 14.0).exp();
+        self.fallback_vel = self.fallback_vel.lerp(disp_vel, vel_alpha);
+
+        let sdk_valid = sdk_velocity.and_then(|v| {
+            let vec = Vec3::from_array(v);
+            vec.is_finite().then_some(vec)
+        });
+        self.world_vel = sdk_valid.unwrap_or(self.fallback_vel);
+
+        // Minecraft yaw=0 faces +Z, yaw=90 faces -X.
+        // Local frame: forward = (-sin(yaw), cos(yaw)), right/strafe = (-cos(yaw), -sin(yaw)).
+        let yaw_rad = body_yaw_deg.to_radians();
+        let (sin_y, cos_y) = yaw_rad.sin_cos();
+        let strafe = -self.world_vel.x * cos_y - self.world_vel.z * sin_y;
+        let forward = -self.world_vel.x * sin_y + self.world_vel.z * cos_y;
+        let prev_local_vel = self.local_vel;
+        self.local_vel = Vec2::new(strafe, forward);
+
+        let accel_alpha = 1.0 - (-dt * 12.0).exp();
+        let raw_ax = ((self.local_vel.x - prev_local_vel.x) / dt).clamp(-40.0, 40.0);
+        let raw_ay = ((self.local_vel.y - prev_local_vel.y) / dt).clamp(-40.0, 40.0);
+        self.local_accel = Vec2::new(
+            self.local_accel.x + (raw_ax - self.local_accel.x) * accel_alpha,
+            self.local_accel.y + (raw_ay - self.local_accel.y) * accel_alpha,
+        );
+
+        if let Some(prev_yaw) = self.prev_yaw_deg {
+            let mut dyaw_deg = body_yaw_deg - prev_yaw;
+            while dyaw_deg > 180.0 {
+                dyaw_deg -= 360.0;
+            }
+            while dyaw_deg <= -180.0 {
+                dyaw_deg += 360.0;
+            }
+            let raw_yaw_vel = (dyaw_deg.to_radians() / dt).clamp(-20.0, 20.0);
+            let yaw_alpha = 1.0 - (-dt * 16.0).exp();
+            self.body_yaw_vel += (raw_yaw_vel - self.body_yaw_vel) * yaw_alpha;
+        } else {
+            self.body_yaw_vel = 0.0;
+        }
+        self.prev_yaw_deg = Some(body_yaw_deg);
+
+        if riding || swimming {
+            self.on_ground = !swimming;
+            self.is_rising = false;
+            self.is_falling = false;
+            self.peak_fall_vy = 0.0;
+            self.landing_impulse = 0.0;
+            self.ground_y = world_pos[1];
+            return self.on_ground;
+        }
+
+        let vy = self.world_vel.y;
+        let prev_on_ground = self.on_ground;
+        let next_on_ground = local_on_ground && vy <= 2.0;
+
+        if !next_on_ground {
+            self.is_rising = vy > 0.3;
+            self.is_falling = vy < -0.5;
+            if vy < self.peak_fall_vy {
+                self.peak_fall_vy = vy;
+            }
+            self.landing_impulse *= (-dt / 0.07).exp();
+            if self.landing_impulse < 0.005 {
+                self.landing_impulse = 0.0;
+            }
+        } else {
+            self.ground_y = world_pos[1];
+            self.is_rising = false;
+            self.is_falling = false;
+            if !prev_on_ground {
+                let impulse = ((-self.peak_fall_vy - 2.0) / 10.0).clamp(0.0, 1.0);
+                self.landing_impulse = self.landing_impulse.max(impulse);
+                self.peak_fall_vy = 0.0;
+            } else {
+                self.landing_impulse *= (-dt / 0.07).exp();
+                if self.landing_impulse < 0.005 {
+                    self.landing_impulse = 0.0;
+                }
+            }
+        }
+
+        self.on_ground = next_on_ground;
+        self.on_ground
+    }
+}
+
+/// Critically damped spring scalar (Game Programming Gems 4 `SmoothDamp`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DampedScalar {
+    pub value: f32,
+    pub velocity: f32,
+}
+
+impl DampedScalar {
+    pub fn reset(&mut self, value: f32) {
+        self.value = value;
+        self.velocity = 0.0;
+    }
+
+    pub fn update(&mut self, target: f32, smooth_time: f32, dt: f32) -> f32 {
+        let dt = dt.clamp(0.0, 0.1);
+        if dt <= 1e-6 || !target.is_finite() {
+            return self.value;
+        }
+        let st = smooth_time.max(0.0001);
+        let omega = 2.0 / st;
+        let x = omega * dt;
+        let exp = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x);
+        let change = self.value - target;
+        let temp = (self.velocity + omega * change) * dt;
+        self.velocity = (self.velocity - omega * temp) * exp;
+        let mut output = target + (change + temp) * exp;
+        if (target - self.value > 0.0) == (output > target) {
+            output = target;
+            self.velocity = 0.0;
+        }
+        self.value = output;
+        output
+    }
+}
+
+/// Continuous damped posture weights for procedural pose evaluation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProceduralDampState {
+    pub crouch_w: DampedScalar,
+    pub move_speed_w: DampedScalar,
+    pub sprint_w: DampedScalar,
+    pub air_w: DampedScalar,
+    pub rise_w: DampedScalar,
+}
+
+impl ProceduralDampState {
+    pub fn reset(&mut self) {
+        self.crouch_w.reset(0.0);
+        self.move_speed_w.reset(0.0);
+        self.sprint_w.reset(0.0);
+        self.air_w.reset(0.0);
+        self.rise_w.reset(0.0);
+    }
+
+    pub fn update(&mut self, pose: &PoseInput, dt: f32) {
+        let gliding = pose.gliding;
+        let swimming = !gliding && pose.swimming;
+        let riding = !gliding && !swimming && pose.riding;
+        let treading_water = !gliding && !swimming && !riding && pose.in_water && !pose.on_ground;
+        let crouch_target = if !gliding && !swimming && !riding && pose.crouching {
+            1.0
+        } else {
+            0.0
+        };
+        let move_target = pose.walk_speed.clamp(0.0, 1.5);
+        let sprint_target = if pose.sprinting && move_target > 0.1 && crouch_target < 0.5 {
+            1.0
+        } else {
+            0.0
+        };
+        let air_target = if !pose.on_ground && !gliding && !swimming && !riding && !treading_water {
+            1.0
+        } else {
+            0.0
+        };
+        let rise_target = if pose.is_rising {
+            1.0
+        } else if pose.is_falling || pose.on_ground {
+            0.0
+        } else {
+            self.rise_w.value
+        };
+
+        self.crouch_w.update(crouch_target, 0.08, dt);
+        self.move_speed_w.update(move_target, 0.10, dt);
+        self.sprint_w.update(sprint_target, 0.12, dt);
+        self.air_w.update(air_target, 0.05, dt);
+        self.rise_w.update(rise_target, 0.06, dt);
+    }
+}
+
 pub(crate) fn detect_attack_swing(pose: &PoseInput) -> bool {
     if pose.gliding {
         return false;
@@ -324,6 +633,7 @@ pub fn evaluate_avatar(
 pub(crate) fn evaluate_procedural_pose(
     model: &VrmModel,
     pose: &PoseInput,
+    damp: &ProceduralDampState,
     world_mats: &mut [Mat4],
     local_trans: &mut [Vec3],
     local_rots: &mut [Quat],
@@ -341,8 +651,14 @@ pub(crate) fn evaluate_procedural_pose(
         VrmVersion::Vrm1 | VrmVersion::GenericGltf => 1.0,
     };
 
-    // Subtle idle breathing, walk swing, and posture priority
-    let speed = pose.walk_speed.clamp(0.0, 1.5);
+    // Continuous damped weights for smooth transitions
+    let crouch_w = damp.crouch_w.value.clamp(0.0, 1.0);
+    let speed = damp.move_speed_w.value.clamp(0.0, 1.5);
+    let _sprint_w = damp.sprint_w.value.clamp(0.0, 1.0);
+    let air_w = damp.air_w.value.clamp(0.0, 1.0);
+    let rise_w = damp.rise_w.value.clamp(0.0, 1.0);
+    let fall_w = 1.0 - rise_w;
+
     let walk_phase = pose.walk_position * 0.6662;
     let swing = walk_phase.cos() * speed;
     let walk_sin = walk_phase.sin() * speed;
@@ -351,15 +667,21 @@ pub(crate) fn evaluate_procedural_pose(
     let riding = !gliding && !swimming && pose.riding;
     let treading_water = !gliding && !swimming && !riding && pose.in_water && !pose.on_ground;
     let crouch_active = !gliding && !swimming && !riding && pose.crouching;
-    let walk_grounded = if pose.on_ground && !gliding && !swimming && !riding && !treading_water {
-        speed
+    let grounded_w = if !gliding && !swimming && !riding && !treading_water {
+        1.0 - air_w
     } else {
         0.0
     };
+    let land_w = if !gliding && !swimming && !riding && !treading_water {
+        pose.landing_impulse.clamp(0.0, 1.0) * grounded_w
+    } else {
+        0.0
+    };
+    let walk_grounded = speed * grounded_w;
     let pelvis_bob = (-(walk_phase * 2.0).cos() * 0.048 - 0.015) * walk_grounded.min(1.25);
     // +Y yaw advances the right hip forward for both VRM 0.x and VRM 1.0 (do NOT multiply by `sign`).
-    let pelvis_yaw = if walk_grounded > 0.0 {
-        swing * 0.16
+    let pelvis_yaw = if walk_grounded > 1e-4 {
+        swing * 0.16 * grounded_w
     } else {
         0.0
     };
@@ -377,7 +699,7 @@ pub(crate) fn evaluate_procedural_pose(
         extract_arm_swing_delta(
             pose.vanilla_right_arm,
             walk_phase,
-            speed,
+            pose.walk_speed.clamp(0.0, 1.5),
             pose.age_ticks,
             crouch_active,
             riding,
@@ -390,7 +712,7 @@ pub(crate) fn evaluate_procedural_pose(
         extract_arm_swing_delta(
             pose.vanilla_left_arm,
             walk_phase,
-            speed,
+            pose.walk_speed.clamp(0.0, 1.5),
             pose.age_ticks,
             crouch_active,
             riding,
@@ -418,10 +740,8 @@ pub(crate) fn evaluate_procedural_pose(
             if pelvis_yaw.abs() > 1e-5 {
                 local_rots[hips] = local_rots[hips].mul(Quat::from_axis_angle(Vec3::Y, pelvis_yaw));
             }
-            if crouch_active {
-                // Only lower hips vertically; torso lean belongs on spine/chest so legs stay planted.
-                local_trans[hips].y -= 0.11;
-            }
+            // Continuous crouch & landing cushion hip drop; torso lean stays on spine/chest.
+            local_trans[hips].y -= 0.11 * crouch_w + 0.07 * land_w;
         }
     }
     if let Some(spine) = hb.spine {
@@ -434,21 +754,21 @@ pub(crate) fn evaluate_procedural_pose(
         } else if let Some(chest) = hb.chest {
             let spine_twist =
                 Quat::from_axis_angle(Vec3::Y, -pelvis_yaw * 0.55 - body_swing_y * 0.45);
-            let spine_pitch = (breath + if crouch_active { 0.20 } else { 0.0 }) * sign;
+            let spine_pitch = (breath + 0.20 * crouch_w + 0.08 * land_w) * sign;
             local_rots[spine] = local_rots[spine]
                 .mul(spine_twist)
                 .mul(Quat::from_axis_angle(Vec3::X, spine_pitch));
 
             let chest_twist =
                 Quat::from_axis_angle(Vec3::Y, -pelvis_yaw * 0.55 - body_swing_y * 0.40);
-            let chest_pitch = if crouch_active { 0.12 * sign } else { 0.0 };
+            let chest_pitch = (0.12 * crouch_w + 0.05 * land_w) * sign;
             local_rots[chest] = local_rots[chest]
                 .mul(chest_twist)
                 .mul(Quat::from_axis_angle(Vec3::X, chest_pitch));
         } else {
             let spine_twist =
                 Quat::from_axis_angle(Vec3::Y, -pelvis_yaw * 0.85 - body_swing_y * 0.85);
-            let spine_pitch = (breath + if crouch_active { 0.30 } else { 0.0 }) * sign;
+            let spine_pitch = (breath + 0.30 * crouch_w + 0.12 * land_w) * sign;
             local_rots[spine] = local_rots[spine]
                 .mul(spine_twist)
                 .mul(Quat::from_axis_angle(Vec3::X, spine_pitch));
@@ -464,10 +784,8 @@ pub(crate) fn evaluate_procedural_pose(
             )
         } else if gliding {
             (base_hy, (base_hp - 0.55 * sign).clamp(-1.1, 1.1))
-        } else if crouch_active {
-            (base_hy, (base_hp - 0.24 * sign).clamp(-1.1, 1.1))
         } else {
-            (base_hy, base_hp)
+            (base_hy, (base_hp - 0.24 * crouch_w * sign).clamp(-1.1, 1.1))
         };
         local_rots[head] = local_rots[head].mul(Quat::from_euler_yxz(hy, hp, 0.0));
     }
@@ -485,10 +803,10 @@ pub(crate) fn evaluate_procedural_pose(
     );
     let arm_swing_scale = if gliding || swimming || riding {
         0.0
-    } else if treading_water || !pose.on_ground {
+    } else if treading_water {
         0.45
     } else {
-        1.0
+        1.0 - 0.65 * air_w
     };
     let lower_arm_down = |upper: usize, lower_opt: Option<usize>| -> Quat {
         let lower_z = lower_opt
@@ -517,6 +835,11 @@ pub(crate) fn evaluate_procedural_pose(
     let swim_t = (pose.walk_position * 0.55 + (pose.time_sec as f32) * 3.8) % std::f32::consts::TAU;
     let tread_paddle = (pose.time_sec as f32 * 4.2).sin() * 0.25;
 
+    // Airborne arm posture: JumpRise lifts arms slightly forward/up; FallLoop spreads arms outward for balance.
+    let air_arm_pitch = (-0.34 * rise_w - 0.16 * fall_w) * air_w * sign;
+    let air_arm_spread = (0.16 * rise_w + 0.52 * fall_w) * air_w;
+    let air_elbow_bend = (0.26 * rise_w + 0.30 * fall_w) * air_w;
+
     if let Some(lua) = hb.left_upper_arm {
         let q_down = lower_arm_down(lua, hb.left_lower_arm);
         let q_act = Quat::from_euler_yxz(-delta_l[1], delta_l[0] * sign, -delta_l[2] * sign);
@@ -539,9 +862,18 @@ pub(crate) fn evaluate_procedural_pose(
             local_rots[lua] = q_act.mul(q_tread.mul(q_down.mul(local_rots[lua]))).normalize();
             apply_elbow_bend(hb.left_lower_arm, q_down, 0.25_f32.max(swing_bend), local_rots);
         } else {
-            let q_walk = Quat::from_axis_angle(Vec3::X, -arm_pitch * arm_swing_scale);
+            let q_walk = Quat::from_axis_angle(Vec3::Z, air_arm_spread * sign)
+                .mul(Quat::from_axis_angle(
+                    Vec3::X,
+                    -arm_pitch * arm_swing_scale + air_arm_pitch,
+                ));
             local_rots[lua] = q_act.mul(q_walk.mul(q_down.mul(local_rots[lua]))).normalize();
-            apply_elbow_bend(hb.left_lower_arm, q_down, swing_bend, local_rots);
+            apply_elbow_bend(
+                hb.left_lower_arm,
+                q_down,
+                swing_bend.max(air_elbow_bend),
+                local_rots,
+            );
         }
     }
     if let Some(rua) = hb.right_upper_arm {
@@ -566,13 +898,22 @@ pub(crate) fn evaluate_procedural_pose(
             local_rots[rua] = q_act.mul(q_tread.mul(q_down.mul(local_rots[rua]))).normalize();
             apply_elbow_bend(hb.right_lower_arm, q_down, 0.25_f32.max(swing_bend), local_rots);
         } else {
-            let q_walk = Quat::from_axis_angle(Vec3::X, arm_pitch * arm_swing_scale);
+            let q_walk = Quat::from_axis_angle(Vec3::Z, -air_arm_spread * sign)
+                .mul(Quat::from_axis_angle(
+                    Vec3::X,
+                    arm_pitch * arm_swing_scale + air_arm_pitch,
+                ));
             local_rots[rua] = q_act.mul(q_walk.mul(q_down.mul(local_rots[rua]))).normalize();
-            apply_elbow_bend(hb.right_lower_arm, q_down, swing_bend, local_rots);
+            apply_elbow_bend(
+                hb.right_lower_arm,
+                q_down,
+                swing_bend.max(air_elbow_bend),
+                local_rots,
+            );
         }
     }
 
-    // Legs: riding, swimming, treading water, airborne tuck, or walk/crouch
+    // Legs: riding, swimming, treading water, or continuous blend of grounded walk/crouch/land + airborne JumpRise/FallLoop
     if riding {
         if let Some(lul) = hb.left_upper_leg {
             local_rots[lul] = Quat::from_axis_angle(Vec3::Y, 0.20)
@@ -643,52 +984,57 @@ pub(crate) fn evaluate_procedural_pose(
                 (0.45 + tread.max(0.0) * 0.45) * sign,
             ));
         }
-    } else if !pose.on_ground && !gliding {
-        if let Some(lul) = hb.left_upper_leg {
-            local_rots[lul] = local_rots[lul].mul(Quat::from_axis_angle(Vec3::X, -0.55 * sign));
-        }
-        if let Some(rul) = hb.right_upper_leg {
-            local_rots[rul] = local_rots[rul].mul(Quat::from_axis_angle(Vec3::X, 0.28 * sign));
-        }
-        if let Some(lll) = hb.left_lower_leg {
-            local_rots[lll] = local_rots[lll].mul(Quat::from_axis_angle(Vec3::X, 0.95 * sign));
-        }
-        if let Some(rll) = hb.right_lower_leg {
-            local_rots[rll] = local_rots[rll].mul(Quat::from_axis_angle(Vec3::X, 0.75 * sign));
-        }
     } else {
-        let crouch_thigh = if crouch_active { -0.52 * sign } else { 0.0 };
-        let crouch_knee = if crouch_active { 1.00 } else { 0.0 };
-        let crouch_foot = if crouch_active { -0.48 * sign } else { 0.0 };
-        let stride_scale = if crouch_active { 0.65 } else { 1.0 };
+        let crouch_thigh = (-0.52 * crouch_w - 0.16 * land_w) * sign;
+        let crouch_knee = 1.00 * crouch_w + 0.32 * land_w;
+        let crouch_foot = (-0.48 * crouch_w - 0.14 * land_w) * sign;
+        let stride_scale = 1.0 - 0.35 * crouch_w;
+
+        let g_left_thigh = crouch_thigh + leg_pitch * stride_scale;
+        let g_right_thigh = crouch_thigh - leg_pitch * stride_scale;
+        let g_left_knee = (crouch_knee
+            + (walk_sin.max(0.0) * 0.85 + swing.max(0.0) * 0.45) * stride_scale)
+            .min(1.55);
+        let g_right_knee = (crouch_knee
+            + ((-walk_sin).max(0.0) * 0.85 + (-swing).max(0.0) * 0.45) * stride_scale)
+            .min(1.55);
+
+        // Airborne legs: JumpRise (mild tucked takeoff) vs FallLoop (slightly spread & bent for balance)
+        let air_left_thigh = (-0.46 * rise_w - 0.24 * fall_w) * sign;
+        let air_right_thigh = (0.18 * rise_w + 0.12 * fall_w) * sign;
+        let air_left_knee = 0.74 * rise_w + 0.52 * fall_w;
+        let air_right_knee = 0.42 * rise_w + 0.44 * fall_w;
+        let air_leg_spread = 0.10 * fall_w * air_w;
+
+        let left_thigh = g_left_thigh * (1.0 - air_w) + air_left_thigh * air_w;
+        let right_thigh = g_right_thigh * (1.0 - air_w) + air_right_thigh * air_w;
+        let left_knee = g_left_knee * (1.0 - air_w) + air_left_knee * air_w;
+        let right_knee = g_right_knee * (1.0 - air_w) + air_right_knee * air_w;
 
         if let Some(lul) = hb.left_upper_leg {
             local_rots[lul] = local_rots[lul]
-                .mul(Quat::from_axis_angle(Vec3::X, crouch_thigh + leg_pitch * stride_scale));
+                .mul(Quat::from_axis_angle(Vec3::Z, -air_leg_spread * sign))
+                .mul(Quat::from_axis_angle(Vec3::X, left_thigh));
         }
         if let Some(rul) = hb.right_upper_leg {
             local_rots[rul] = local_rots[rul]
-                .mul(Quat::from_axis_angle(Vec3::X, crouch_thigh - leg_pitch * stride_scale));
+                .mul(Quat::from_axis_angle(Vec3::Z, air_leg_spread * sign))
+                .mul(Quat::from_axis_angle(Vec3::X, right_thigh));
         }
         if let Some(lll) = hb.left_lower_leg {
-            let left_knee = (crouch_knee
-                + (walk_sin.max(0.0) * 0.85 + swing.max(0.0) * 0.45) * stride_scale)
-                .min(1.55);
             local_rots[lll] = local_rots[lll].mul(Quat::from_axis_angle(Vec3::X, left_knee * sign));
         }
         if let Some(rll) = hb.right_lower_leg {
-            let right_knee = (crouch_knee
-                + ((-walk_sin).max(0.0) * 0.85 + (-swing).max(0.0) * 0.45) * stride_scale)
-                .min(1.55);
             local_rots[rll] =
                 local_rots[rll].mul(Quat::from_axis_angle(Vec3::X, right_knee * sign));
         }
-        if crouch_active {
+        if crouch_foot.abs() > 1e-4 {
+            let foot_pitch = crouch_foot * (1.0 - air_w);
             if let Some(lf) = hb.left_foot {
-                local_rots[lf] = local_rots[lf].mul(Quat::from_axis_angle(Vec3::X, crouch_foot));
+                local_rots[lf] = local_rots[lf].mul(Quat::from_axis_angle(Vec3::X, foot_pitch));
             }
             if let Some(rf) = hb.right_foot {
-                local_rots[rf] = local_rots[rf].mul(Quat::from_axis_angle(Vec3::X, crouch_foot));
+                local_rots[rf] = local_rots[rf].mul(Quat::from_axis_angle(Vec3::X, foot_pitch));
             }
         }
     }

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::anim::{PoseInput, detect_attack_swing, evaluate_procedural_pose};
+use crate::anim::{PoseInput, ProceduralDampState, detect_attack_swing, evaluate_procedural_pose};
 use crate::json::JsonValue;
 use crate::math::{Mat4, Quat, Vec3};
 use crate::vrm::{GltfReader, VrmModel, VrmNode, VrmVersion, build_topo_order, extract_glb_chunks, parse_nodes};
@@ -342,23 +342,35 @@ pub enum AnimState {
     Idle,
     Walk,
     Run,
-    Jump,
-    Fall,
+    CrouchIdle,
+    CrouchWalk,
+    JumpRise,
+    FallLoop,
+    Land,
     Attack,
     Swim,
-    Crouch,
+    TreadWater,
+    Glide,
+    Ride,
 }
 
 impl AnimState {
-    pub const ALL: [AnimState; 8] = [
+    pub const COUNT: usize = 13;
+
+    pub const ALL: [AnimState; Self::COUNT] = [
         AnimState::Idle,
         AnimState::Walk,
         AnimState::Run,
-        AnimState::Jump,
-        AnimState::Fall,
+        AnimState::CrouchIdle,
+        AnimState::CrouchWalk,
+        AnimState::JumpRise,
+        AnimState::FallLoop,
+        AnimState::Land,
         AnimState::Attack,
         AnimState::Swim,
-        AnimState::Crouch,
+        AnimState::TreadWater,
+        AnimState::Glide,
+        AnimState::Ride,
     ];
 
     pub const fn as_key(self) -> &'static str {
@@ -366,11 +378,16 @@ impl AnimState {
             AnimState::Idle => "idle",
             AnimState::Walk => "walk",
             AnimState::Run => "run",
-            AnimState::Jump => "jump",
-            AnimState::Fall => "fall",
+            AnimState::CrouchIdle => "crouch_idle",
+            AnimState::CrouchWalk => "crouch_walk",
+            AnimState::JumpRise => "jump_rise",
+            AnimState::FallLoop => "fall_loop",
+            AnimState::Land => "land",
             AnimState::Attack => "attack",
             AnimState::Swim => "swim",
-            AnimState::Crouch => "crouch",
+            AnimState::TreadWater => "tread_water",
+            AnimState::Glide => "glide",
+            AnimState::Ride => "ride",
         }
     }
 
@@ -379,17 +396,43 @@ impl AnimState {
             "idle" => Some(AnimState::Idle),
             "walk" => Some(AnimState::Walk),
             "run" => Some(AnimState::Run),
-            "jump" => Some(AnimState::Jump),
-            "fall" => Some(AnimState::Fall),
+            "crouch" | "crouch_idle" | "crouchidle" | "sneak" => Some(AnimState::CrouchIdle),
+            "crouch_walk" | "crouchwalk" | "sneak_walk" => Some(AnimState::CrouchWalk),
+            "jump" | "jump_rise" | "jumprise" => Some(AnimState::JumpRise),
+            "fall" | "fall_loop" | "fallloop" => Some(AnimState::FallLoop),
+            "land" | "landing" => Some(AnimState::Land),
             "attack" => Some(AnimState::Attack),
             "swim" => Some(AnimState::Swim),
-            "crouch" => Some(AnimState::Crouch),
+            "tread_water" | "treadwater" | "tread" => Some(AnimState::TreadWater),
+            "glide" | "elytra" => Some(AnimState::Glide),
+            "ride" | "riding" => Some(AnimState::Ride),
             _ => None,
         }
     }
 
     pub const fn is_looping(self) -> bool {
-        !matches!(self, AnimState::Attack | AnimState::Jump)
+        !matches!(
+            self,
+            AnimState::Attack | AnimState::JumpRise | AnimState::Land
+        )
+    }
+}
+
+pub fn transition_duration(from: AnimState, to: AnimState) -> f32 {
+    use AnimState::*;
+    if from == to {
+        return 0.0;
+    }
+    match (from, to) {
+        (_, JumpRise) => 0.06,
+        (JumpRise, FallLoop) => 0.14,
+        (_, Land) => 0.07,
+        (Land, Idle | Walk | Run) => 0.16,
+        (_, Attack) => 0.08,
+        (_, Swim | TreadWater | Glide | Ride) => 0.22,
+        (CrouchIdle | CrouchWalk, _) | (_, CrouchIdle | CrouchWalk) => 0.20,
+        (Idle | Walk | Run, Idle | Walk | Run) => 0.16,
+        _ => DEFAULT_CROSS_FADE_SEC,
     }
 }
 
@@ -407,25 +450,45 @@ fn state_keywords(state: AnimState) -> (&'static [&'static str], &'static [&'sta
             &["run", "running", "sprint", "sprinting", "dash", "dashing", "jog", "jogging", "gallop", "rush"],
             &["跑", "奔", "衝", "冲"],
         ),
-        AnimState::Jump => (
-            &["jump", "jumping", "leap", "hop", "takeoff", "launch", "rise"],
+        AnimState::CrouchIdle => (
+            &["crouch_idle", "crouch", "crouching", "sneak", "sneaking", "duck", "squat", "stealth"],
+            &["蹲", "潛行", "潜行", "伏"],
+        ),
+        AnimState::CrouchWalk => (
+            &["crouch_walk", "crouchwalk", "sneak_walk", "sneakwalk", "crawl"],
+            &["蹲走", "潛行移動", "潜行移动", "爬"],
+        ),
+        AnimState::JumpRise => (
+            &["jump_rise", "jump", "jumping", "leap", "hop", "takeoff", "launch", "rise"],
             &["跳", "躍", "跃"],
         ),
-        AnimState::Fall => (
-            &["fall", "falling", "air", "airborne", "inair", "drop", "descent", "glide", "gliding", "fly", "flying", "float", "hover"],
-            &["落", "掉", "墜", "坠", "飛", "飞"],
+        AnimState::FallLoop => (
+            &["fall_loop", "fall", "falling", "air", "airborne", "inair", "drop", "descent"],
+            &["落", "掉", "墜", "坠"],
+        ),
+        AnimState::Land => (
+            &["land", "landing", "touchdown"],
+            &["落地", "著陸", "着陆"],
         ),
         AnimState::Attack => (
             &["attack", "atk", "hit", "strike", "slash", "swing", "punch", "kick", "bite", "claw", "shoot", "cast", "fire", "combat", "melee", "skill"],
             &["攻", "擊", "击", "打", "斬", "斩", "揮", "挥"],
         ),
         AnimState::Swim => (
-            &["swim", "swimming", "dive", "diving", "paddle", "water", "tread"],
+            &["swim", "swimming", "dive", "diving"],
             &["游", "泳", "潛", "潜"],
         ),
-        AnimState::Crouch => (
-            &["crouch", "crouching", "sneak", "sneaking", "duck", "crawl", "squat", "stealth", "sit"],
-            &["蹲", "潛行", "潜行", "伏"],
+        AnimState::TreadWater => (
+            &["tread_water", "tread", "paddle", "float"],
+            &["踩水", "浮水"],
+        ),
+        AnimState::Glide => (
+            &["glide", "gliding", "elytra", "fly", "flying", "soar", "hover"],
+            &["滑翔", "飛", "飞"],
+        ),
+        AnimState::Ride => (
+            &["ride", "riding", "sit", "sitting", "mount", "mounted"],
+            &["騎", "骑", "坐"],
         ),
     }
 }
@@ -1081,7 +1144,7 @@ struct ResolvedBinding {
 
 #[derive(Clone, Copy, Debug)]
 enum ActiveLayer {
-    Procedural,
+    Procedural(AnimState),
     Clip {
         state: AnimState,
         binding: ResolvedBinding,
@@ -1090,9 +1153,16 @@ enum ActiveLayer {
 }
 
 impl ActiveLayer {
+    fn state(&self) -> AnimState {
+        match *self {
+            ActiveLayer::Procedural(s) => s,
+            ActiveLayer::Clip { state, .. } => state,
+        }
+    }
+
     fn matches_target(&self, state: AnimState, binding: Option<ResolvedBinding>) -> bool {
         match (*self, binding) {
-            (ActiveLayer::Procedural, None) => true,
+            (ActiveLayer::Procedural(s), None) => s == state,
             (ActiveLayer::Clip { state: s, binding: b, .. }, Some(tb)) => {
                 s == state && b.source == tb.source
             }
@@ -1101,26 +1171,18 @@ impl ActiveLayer {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum OutgoingLayer {
-    Active(ActiveLayer),
-    Snapshot,
-}
-
 pub struct AnimController {
     enabled: bool,
-    cross_fade_sec: f32,
+    cross_fade_override: Option<f32>,
     target_rig: TargetRigCache,
-    bindings: [Option<ResolvedBinding>; 8],
+    bindings: [Option<ResolvedBinding>; AnimState::COUNT],
     current_state: AnimState,
     current_layer: ActiveLayer,
-    outgoing_layer: Option<OutgoingLayer>,
+    blend_active: bool,
+    has_last_pose: bool,
     fade_elapsed: f32,
     fade_duration: f32,
-    // Reusable scratch buffers
-    prev_trans: Vec<Vec3>,
-    prev_rots: Vec<Quat>,
-    prev_scales: Vec<Vec3>,
+    // Full-skeleton Pose Snapshot & scratch buffers
     snap_trans: Vec<Vec3>,
     snap_rots: Vec<Quat>,
     snap_scales: Vec<Vec3>,
@@ -1128,13 +1190,17 @@ pub struct AnimController {
     last_rots: Vec<Quat>,
     last_scales: Vec<Vec3>,
     scratch_world: Vec<Mat4>,
-    // Kinematics tracking for state machine hysteresis
+    // Procedural critically damped posture weights
+    proc_damp: ProceduralDampState,
+    // State machine hysteresis & landing timer
     prev_world_pos: Option<[f64; 3]>,
     smoothed_vy: f32,
     smoothed_horiz_speed: f32,
     was_running: bool,
     was_walking: bool,
     was_swinging: bool,
+    was_on_ground: bool,
+    land_timer: f32,
     last_source_label: String,
     active_clip_count: usize,
     active_vrma_count: usize,
@@ -1150,17 +1216,15 @@ impl AnimController {
     pub fn new() -> Self {
         Self {
             enabled: true,
-            cross_fade_sec: DEFAULT_CROSS_FADE_SEC,
+            cross_fade_override: None,
             target_rig: TargetRigCache::default(),
-            bindings: [None; 8],
+            bindings: [None; AnimState::COUNT],
             current_state: AnimState::Idle,
-            current_layer: ActiveLayer::Procedural,
-            outgoing_layer: None,
+            current_layer: ActiveLayer::Procedural(AnimState::Idle),
+            blend_active: false,
+            has_last_pose: false,
             fade_elapsed: 0.0,
             fade_duration: DEFAULT_CROSS_FADE_SEC,
-            prev_trans: Vec::new(),
-            prev_rots: Vec::new(),
-            prev_scales: Vec::new(),
             snap_trans: Vec::new(),
             snap_rots: Vec::new(),
             snap_scales: Vec::new(),
@@ -1168,12 +1232,15 @@ impl AnimController {
             last_rots: Vec::new(),
             last_scales: Vec::new(),
             scratch_world: Vec::new(),
+            proc_damp: ProceduralDampState::default(),
             prev_world_pos: None,
             smoothed_vy: 0.0,
             smoothed_horiz_speed: 0.0,
             was_running: false,
             was_walking: false,
             was_swinging: false,
+            was_on_ground: true,
+            land_timer: 0.0,
             last_source_label: "procedural".to_owned(),
             active_clip_count: 0,
             active_vrma_count: 0,
@@ -1200,31 +1267,34 @@ impl AnimController {
     }
 
     pub fn cross_fade_sec(&self) -> f32 {
-        self.cross_fade_sec
+        self.cross_fade_override.unwrap_or(DEFAULT_CROSS_FADE_SEC)
     }
 
     pub fn reset(&mut self) {
         self.current_state = AnimState::Idle;
-        self.current_layer = ActiveLayer::Procedural;
-        self.outgoing_layer = None;
+        self.current_layer = ActiveLayer::Procedural(AnimState::Idle);
+        self.blend_active = false;
+        self.has_last_pose = false;
         self.fade_elapsed = 0.0;
+        self.proc_damp.reset();
         self.prev_world_pos = None;
         self.smoothed_vy = 0.0;
         self.smoothed_horiz_speed = 0.0;
         self.was_running = false;
         self.was_walking = false;
         self.was_swinging = false;
+        self.was_on_ground = true;
+        self.land_timer = 0.0;
         self.last_source_label = "procedural".to_owned();
     }
 
     /// Recomputes target rig cache and state -> clip bindings for `model` and `vrma_lib`.
     pub fn rebuild(&mut self, model: &VrmModel, vrma_lib: &VrmaLibrary) {
         self.target_rig = TargetRigCache::build(model);
-        self.cross_fade_sec = model
+        self.cross_fade_override = model
             .anim_overrides
             .as_ref()
-            .and_then(|c| c.cross_fade_sec)
-            .unwrap_or(DEFAULT_CROSS_FADE_SEC);
+            .and_then(|c| c.cross_fade_sec);
         let use_vrma = self.target_rig.has_humanoid
             && model
                 .anim_overrides
@@ -1236,7 +1306,7 @@ impl AnimController {
         let vrma_names: Vec<String> = vrma_lib.clips.iter().map(VrmaClip::match_name).collect();
         let has_embedded = !model.animations.is_empty();
 
-        let mut bindings: [Option<ResolvedBinding>; 8] = [None; 8];
+        let mut bindings: [Option<ResolvedBinding>; AnimState::COUNT] = [None; AnimState::COUNT];
         let mut any_embedded_matched = false;
 
         for (slot, state) in AnimState::ALL.iter().copied().enumerate() {
@@ -1320,6 +1390,19 @@ impl AnimController {
             });
         }
 
+        // Fallback: if CrouchWalk has no direct clip, reuse CrouchIdle clip.
+        let crouch_idle_slot = AnimState::CrouchIdle as usize;
+        let crouch_walk_slot = AnimState::CrouchWalk as usize;
+        if bindings[crouch_walk_slot].is_none()
+            && !model
+                .anim_overrides
+                .as_ref()
+                .is_some_and(|c| c.states.contains_key(&AnimState::CrouchWalk))
+            && let Some(crouch_bind) = bindings[crouch_idle_slot]
+        {
+            bindings[crouch_walk_slot] = Some(crouch_bind);
+        }
+
         // For non-humanoid `.glb` models with embedded clips, guarantee animation playback
         // even when clip names do not match keywords or some states are missing.
         if has_embedded && !self.target_rig.has_humanoid {
@@ -1344,9 +1427,18 @@ impl AnimController {
                 }
                 if bindings[slot].is_none() {
                     bindings[slot] = match state {
-                        AnimState::Idle | AnimState::Crouch => fallback_idle,
-                        AnimState::Walk | AnimState::Run | AnimState::Swim => fallback_move,
-                        AnimState::Jump | AnimState::Fall => fallback_move.or(fallback_idle),
+                        AnimState::Idle
+                        | AnimState::CrouchIdle
+                        | AnimState::Land
+                        | AnimState::Ride => fallback_idle,
+                        AnimState::Walk
+                        | AnimState::Run
+                        | AnimState::CrouchWalk
+                        | AnimState::Swim
+                        | AnimState::TreadWater => fallback_move,
+                        AnimState::JumpRise | AnimState::FallLoop | AnimState::Glide => {
+                            fallback_move.or(fallback_idle)
+                        }
                         AnimState::Attack => None,
                     };
                 }
@@ -1363,7 +1455,7 @@ impl AnimController {
         let mut lines = vec![format!(
             "§b[VRM] 動畫系統: §f{} §7| §fCross-Fade={:.2}s §7| §f內嵌={} §7| §fVRMA={}",
             if self.enabled { "開" } else { "關" },
-            self.cross_fade_sec,
+            self.cross_fade_sec(),
             self.active_clip_count,
             self.active_vrma_count
         )];
@@ -1426,19 +1518,25 @@ impl AnimController {
         self.prev_world_pos = Some(pose.world_pos);
     }
 
-    fn select_state(&mut self, pose: &PoseInput) -> (AnimState, Option<ResolvedBinding>) {
+    fn select_state(&mut self, pose: &PoseInput, dt: f32) -> (AnimState, Option<ResolvedBinding>) {
         let speed = pose.walk_speed;
-        let h = self.smoothed_horiz_speed;
+        let h = if pose.horiz_speed > 1e-4 {
+            pose.horiz_speed
+        } else {
+            self.smoothed_horiz_speed
+        };
         let walking = if self.was_walking {
             speed > 0.04 || h > 0.25
         } else {
             speed > 0.08 || h > 0.45
         };
-        let running = if self.was_running {
-            walking && h > 4.55
-        } else {
-            walking && (h > 4.95 || (speed > 0.92 && h > 4.75))
-        };
+        let running = walking
+            && (pose.sprinting
+                || if self.was_running {
+                    h > 4.55
+                } else {
+                    h > 4.95 || (speed > 0.92 && h > 4.75)
+                });
         self.was_walking = walking;
         self.was_running = running;
 
@@ -1452,7 +1550,21 @@ impl AnimController {
         let treading_water = !gliding && !swimming && !riding && pose.in_water && !pose.on_ground;
         let crouch_active = !gliding && !swimming && !riding && pose.crouching;
 
-        let attack_bind = self.bindings[AnimState::Attack as usize];
+        // Detect landing moment with meaningful impact impulse
+        if !self.was_on_ground && pose.on_ground && pose.landing_impulse > 0.15 && !riding && !swimming && !gliding {
+            self.land_timer = 0.18;
+        } else if !pose.on_ground || riding || swimming || gliding {
+            self.land_timer = 0.0;
+        } else {
+            self.land_timer = (self.land_timer - dt).max(0.0);
+        }
+        self.was_on_ground = pose.on_ground;
+
+        let attack_bind = if self.enabled {
+            self.bindings[AnimState::Attack as usize]
+        } else {
+            None
+        };
         let attack_active = if attack_bind.is_some() {
             if let ActiveLayer::Clip {
                 state: AnimState::Attack,
@@ -1473,46 +1585,56 @@ impl AnimController {
             false
         };
 
-        let (state, allow_riding_proc) = if riding {
-            (AnimState::Idle, self.target_rig.has_humanoid)
-        } else if swimming {
-            (AnimState::Swim, false)
+        let state = if riding {
+            AnimState::Ride
         } else if gliding {
-            (AnimState::Fall, false)
+            AnimState::Glide
+        } else if swimming {
+            AnimState::Swim
         } else if attack_active {
-            (AnimState::Attack, false)
-        } else if !pose.on_ground && !treading_water {
-            if self.smoothed_vy > 0.35 {
-                (AnimState::Jump, false)
-            } else {
-                (AnimState::Fall, false)
-            }
+            AnimState::Attack
         } else if treading_water {
-            (AnimState::Swim, false)
+            AnimState::TreadWater
+        } else if !pose.on_ground {
+            if pose.is_rising || (!pose.is_falling && self.smoothed_vy > 0.35) {
+                AnimState::JumpRise
+            } else {
+                AnimState::FallLoop
+            }
+        } else if self.land_timer > 0.0 && !crouch_active {
+            AnimState::Land
         } else if crouch_active {
-            (AnimState::Crouch, false)
+            if walking {
+                AnimState::CrouchWalk
+            } else {
+                AnimState::CrouchIdle
+            }
         } else if running {
-            (AnimState::Run, false)
+            AnimState::Run
         } else if walking {
-            (AnimState::Walk, false)
+            AnimState::Walk
         } else {
-            (AnimState::Idle, false)
+            AnimState::Idle
         };
 
-        if allow_riding_proc {
-            return (state, None);
-        }
-        (state, self.bindings[state as usize])
+        let binding = if self.enabled {
+            if state == AnimState::Ride && self.target_rig.has_humanoid && self.bindings[state as usize].is_none() {
+                None
+            } else {
+                self.bindings[state as usize]
+            }
+        } else {
+            None
+        };
+        (state, binding)
     }
 
     fn last_clip_hint_duration(&self) -> f32 {
-        // One-shot attack duration is tracked explicitly during evaluate() below;
-        // this helper is used only when choosing whether to stay in Attack.
         0.35
     }
 
-    /// Evaluates the current animation state (with 0.15s Cross-Fade blending) into
-    /// `(local_trans, local_rots, local_scales)`.
+    /// Evaluates the current animation state with full-skeleton Pose Snapshot Cross-Fade
+    /// (Cubic Ease-Out) into `(local_trans, local_rots, local_scales)`.
     pub fn evaluate(
         &mut self,
         model: &VrmModel,
@@ -1523,9 +1645,6 @@ impl AnimController {
         local_scales: &mut [Vec3],
     ) {
         let n = model.nodes.len();
-        self.prev_trans.resize(n, Vec3::ZERO);
-        self.prev_rots.resize(n, Quat::IDENTITY);
-        self.prev_scales.resize(n, Vec3::new(1.0, 1.0, 1.0));
         self.snap_trans.resize(n, Vec3::ZERO);
         self.snap_rots.resize(n, Quat::IDENTITY);
         self.snap_scales.resize(n, Vec3::new(1.0, 1.0, 1.0));
@@ -1536,26 +1655,30 @@ impl AnimController {
 
         let dt = pose.dt_sec.clamp(0.0, 0.1);
         self.update_kinematics(pose);
+        self.proc_damp.update(pose, dt);
 
-        let (next_state, next_binding) = if !self.enabled {
-            (AnimState::Idle, None)
-        } else {
-            let mut sel = self.select_state(pose);
-            // Refine one-shot Attack completion using the actual clip duration.
-            if sel.0 == AnimState::Attack
-                && let ActiveLayer::Clip {
-                    state: AnimState::Attack,
-                    binding,
-                    time,
-                } = self.current_layer
-            {
-                let dur = clip_duration(binding.source, model, vrma_lib).max(0.15);
-                if time >= dur && !detect_attack_swing(pose) {
-                    sel = (AnimState::Idle, self.bindings[AnimState::Idle as usize]);
-                }
+        let mut sel = self.select_state(pose, dt);
+        // Refine one-shot Attack completion using the actual clip duration.
+        if sel.0 == AnimState::Attack
+            && let ActiveLayer::Clip {
+                state: AnimState::Attack,
+                binding,
+                time,
+            } = self.current_layer
+        {
+            let dur = clip_duration(binding.source, model, vrma_lib).max(0.15);
+            if time >= dur && !detect_attack_swing(pose) {
+                sel = (
+                    AnimState::Idle,
+                    if self.enabled {
+                        self.bindings[AnimState::Idle as usize]
+                    } else {
+                        None
+                    },
+                );
             }
-            sel
-        };
+        }
+        let (next_state, next_binding) = sel;
 
         self.current_state = next_state;
 
@@ -1570,14 +1693,23 @@ impl AnimController {
             );
 
         if !self.current_layer.matches_target(next_state, next_binding) || retrigger_attack {
-            let fading = self.outgoing_layer.is_some() && self.fade_elapsed < self.fade_duration;
-            if fading {
-                self.snap_trans.copy_from_slice(&self.last_trans[..n]);
-                self.snap_rots.copy_from_slice(&self.last_rots[..n]);
-                self.snap_scales.copy_from_slice(&self.last_scales[..n]);
-                self.outgoing_layer = Some(OutgoingLayer::Snapshot);
+            let prev_state = self.current_layer.state();
+            let dur = self
+                .cross_fade_override
+                .unwrap_or_else(|| transition_duration(prev_state, next_state));
+            if self.has_last_pose && dur > 1e-4 {
+                // Always snapshot the actual final blended pose from the previous frame,
+                // so mid-fade interrupts (e.g. rapid crouch spam) never snap back to rest pose.
+                self.snap_trans[..n].copy_from_slice(&self.last_trans[..n]);
+                self.snap_rots[..n].copy_from_slice(&self.last_rots[..n]);
+                self.snap_scales[..n].copy_from_slice(&self.last_scales[..n]);
+                self.blend_active = true;
+                self.fade_elapsed = 0.0;
+                self.fade_duration = dur;
             } else {
-                self.outgoing_layer = Some(OutgoingLayer::Active(self.current_layer));
+                self.blend_active = false;
+                self.fade_elapsed = 0.0;
+                self.fade_duration = dur;
             }
             self.current_layer = match next_binding {
                 Some(binding) => ActiveLayer::Clip {
@@ -1585,19 +1717,12 @@ impl AnimController {
                     binding,
                     time: 0.0,
                 },
-                None => ActiveLayer::Procedural,
+                None => ActiveLayer::Procedural(next_state),
             };
-            self.fade_elapsed = 0.0;
-            self.fade_duration = self.cross_fade_sec;
         }
 
-        // Advance playback timers.
+        // Advance playback timer for clip layers.
         if let ActiveLayer::Clip { binding, time, .. } = &mut self.current_layer {
-            *time += dt * binding.speed;
-        }
-        if let Some(OutgoingLayer::Active(ActiveLayer::Clip { binding, time, .. })) =
-            &mut self.outgoing_layer
-        {
             *time += dt * binding.speed;
         }
 
@@ -1609,61 +1734,36 @@ impl AnimController {
             vrma_lib,
             &self.target_rig,
             pose,
+            &self.proc_damp,
             &mut self.scratch_world,
             local_trans,
             local_rots,
             local_scales,
         );
 
-        // Blend outgoing layer during Cross-Fade window.
-        if let Some(outgoing) = self.outgoing_layer
-            && self.fade_duration > 1e-4
-            && self.fade_elapsed < self.fade_duration
-        {
-            let raw_t = (self.fade_elapsed / self.fade_duration).clamp(0.0, 1.0);
-            let alpha = raw_t * raw_t * (3.0 - 2.0 * raw_t);
-            let (out_t, out_r, out_s) = match outgoing {
-                OutgoingLayer::Snapshot => (
-                    &self.snap_trans[..n],
-                    &self.snap_rots[..n],
-                    &self.snap_scales[..n],
-                ),
-                OutgoingLayer::Active(layer) => {
-                    evaluate_layer(
-                        layer,
-                        model,
-                        vrma_lib,
-                        &self.target_rig,
-                        pose,
-                        &mut self.scratch_world,
-                        &mut self.prev_trans,
-                        &mut self.prev_rots,
-                        &mut self.prev_scales,
-                    );
-                    (
-                        &self.prev_trans[..n],
-                        &self.prev_rots[..n],
-                        &self.prev_scales[..n],
-                    )
-                }
-            };
-            for i in 0..n {
-                local_trans[i] = out_t[i].lerp(local_trans[i], alpha);
-                local_rots[i] = out_r[i].slerp(local_rots[i], alpha);
-                local_scales[i] = out_s[i].lerp(local_scales[i], alpha);
-            }
+        // Blend from full-skeleton Pose Snapshot using Cubic Ease-Out.
+        if self.blend_active && self.fade_duration > 1e-4 && self.fade_elapsed < self.fade_duration {
             self.fade_elapsed += dt;
+            let u = (self.fade_elapsed / self.fade_duration).clamp(0.0, 1.0);
+            let inv = 1.0 - u;
+            let alpha = 1.0 - inv * inv * inv;
+            for i in 0..n {
+                local_trans[i] = self.snap_trans[i].lerp(local_trans[i], alpha);
+                local_rots[i] = self.snap_rots[i].slerp(local_rots[i], alpha);
+                local_scales[i] = self.snap_scales[i].lerp(local_scales[i], alpha);
+            }
             if self.fade_elapsed >= self.fade_duration {
-                self.outgoing_layer = None;
+                self.blend_active = false;
             }
         } else {
-            self.outgoing_layer = None;
+            self.blend_active = false;
         }
 
-        // Snapshot blended local pose for pop-free mid-fade interrupts.
+        // Snapshot final blended local pose for pop-free transitions & mid-fade interrupts.
         self.last_trans[..n].copy_from_slice(&local_trans[..n]);
         self.last_rots[..n].copy_from_slice(&local_rots[..n]);
         self.last_scales[..n].copy_from_slice(&local_scales[..n]);
+        self.has_last_pose = true;
     }
 }
 
@@ -1684,7 +1784,7 @@ fn clip_duration(source: ClipSource, model: &VrmModel, vrma_lib: &VrmaLibrary) -
 
 fn format_layer_label(layer: ActiveLayer, model: &VrmModel, vrma_lib: &VrmaLibrary) -> String {
     match layer {
-        ActiveLayer::Procedural => "procedural".to_owned(),
+        ActiveLayer::Procedural(_) => "procedural".to_owned(),
         ActiveLayer::Clip { binding, .. } => match binding.source {
             ClipSource::Embedded(i) => {
                 let n = model.animations.get(i).map_or("?", |c| c.name.as_str());
@@ -1708,16 +1808,18 @@ fn evaluate_layer(
     vrma_lib: &VrmaLibrary,
     target_rig: &TargetRigCache,
     pose: &PoseInput,
+    proc_damp: &ProceduralDampState,
     scratch_world: &mut [Mat4],
     local_trans: &mut [Vec3],
     local_rots: &mut [Quat],
     local_scales: &mut [Vec3],
 ) {
     match layer {
-        ActiveLayer::Procedural => {
+        ActiveLayer::Procedural(_) => {
             evaluate_procedural_pose(
                 model,
                 pose,
+                proc_damp,
                 scratch_world,
                 local_trans,
                 local_rots,
@@ -1815,7 +1917,7 @@ mod tests {
         assert_eq!(best_match_index(&names, AnimState::Run), Some(1));
         assert_eq!(best_match_index(&names, AnimState::Walk), Some(3));
         assert_eq!(best_match_index(&names, AnimState::Attack), Some(4));
-        assert_eq!(best_match_index(&names, AnimState::Jump), Some(5));
+        assert_eq!(best_match_index(&names, AnimState::JumpRise), Some(5));
 
         let json = r#"{
             "cross_fade_sec": 0.2,
@@ -1837,7 +1939,10 @@ mod tests {
         assert_eq!(cfg.states[&AnimState::Walk].selector, ClipSelector::Index(2));
         assert!((cfg.states[&AnimState::Walk].speed - 1.5).abs() < 1e-5);
         assert_eq!(cfg.states[&AnimState::Run].selector, ClipSelector::Disabled);
-        assert_eq!(cfg.states[&AnimState::Jump].selector, ClipSelector::Disabled);
+        assert_eq!(
+            cfg.states[&AnimState::JumpRise].selector,
+            ClipSelector::Disabled
+        );
     }
 
     #[test]
