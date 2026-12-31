@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use crate::anim::{
     PoseInput, ProceduralDampState, apply_breathing_overlay, apply_distributed_look_at,
-    apply_inertia_and_impact_overlay, apply_vanilla_upper_body_swing, detect_attack_swing,
-    evaluate_procedural_pose,
+    apply_inertia_and_impact_overlay, apply_item_use_overlay, apply_vanilla_upper_body_swing,
+    detect_attack_swing, evaluate_procedural_pose,
 };
 use crate::hand_pose::{
     HandPoseController, hand_bones_contains, is_left_finger_bone_name, is_right_finger_bone_name,
@@ -1256,6 +1256,10 @@ pub struct VrmaCorrection {
     pub yaw_offset_deg: f32,
     pub hips_y_offset: f32,
     pub auto_ground: bool,
+    /// When `true` (e.g. Emote playback), anti-sink lifting is preserved while
+    /// downward clamping of lifted/jumping feet is disabled so jump/dance emotes
+    /// can naturally leave the ground.
+    pub allow_airborne_lift: bool,
 }
 
 impl Default for VrmaCorrection {
@@ -1264,6 +1268,7 @@ impl Default for VrmaCorrection {
             yaw_offset_deg: 0.0,
             hips_y_offset: 0.0,
             auto_ground: true,
+            allow_airborne_lift: false,
         }
     }
 }
@@ -1512,7 +1517,8 @@ pub fn evaluate_vrma_clip(
         {
             if min_foot_y < target_rig.rest_min_foot_y - 0.01 {
                 dy_world = target_rig.rest_min_foot_y - min_foot_y;
-            } else if matches!(state, AnimState::Idle | AnimState::CrouchIdle)
+            } else if !correction.allow_airborne_lift
+                && matches!(state, AnimState::Idle | AnimState::CrouchIdle)
                 && min_foot_y > target_rig.rest_min_foot_y + 0.02
             {
                 let excess = min_foot_y - (target_rig.rest_min_foot_y + 0.02);
@@ -1675,11 +1681,12 @@ impl ResolvedBinding {
         }
     }
 
-    fn correction(self) -> VrmaCorrection {
+    fn correction(self, allow_airborne_lift: bool) -> VrmaCorrection {
         VrmaCorrection {
             yaw_offset_deg: self.yaw_offset_deg,
             hips_y_offset: self.hips_y_offset,
             auto_ground: self.auto_ground,
+            allow_airborne_lift,
         }
     }
 }
@@ -1873,6 +1880,26 @@ impl AnimController {
 
     pub fn is_emote_playing(&self) -> bool {
         self.requested_emote.is_some() || matches!(self.current_layer, ActiveLayer::Emote { .. })
+    }
+
+    /// Returns the canonical query key (`pack:<file>` / `glb:<name>` / `global:<file>`) of the
+    /// currently active or pending Emote, matching `UiEmoteItem.query`.
+    pub fn active_emote_query(
+        &self,
+        model: &VrmModel,
+        pack_vrma: &VrmaLibrary,
+        global_vrma: &VrmaLibrary,
+    ) -> Option<String> {
+        let binding = self.requested_emote.or(match self.current_layer {
+            ActiveLayer::Emote { binding, .. } => Some(binding),
+            _ => None,
+        })?;
+        Some(format_source_short(
+            binding.source,
+            model,
+            pack_vrma,
+            global_vrma,
+        ))
     }
 
     /// Starts an Emote / preview playback from Pack VRMA -> Global VRMA -> Embedded clips.
@@ -2425,7 +2452,7 @@ impl AnimController {
         self.update_kinematics(pose);
         self.proc_damp.update(pose, model.rest_leg_length, dt);
         self.hand_ctrl.update(pose, dt);
-        if pose.death_time > 0 {
+        if pose.death_time > 0 || pose.sleeping {
             self.eye_ctrl.update(0.0, 0.0, 0.0, true, dt);
         } else {
             self.eye_ctrl.update(
@@ -2448,6 +2475,7 @@ impl AnimController {
         let emote_interrupted = h_speed > 0.25
             || !pose.on_ground
             || pose.crouching
+            || pose.sleeping
             || pose.hurt_time > 0
             || pose.death_time > 0
             || pose.swimming
@@ -2481,7 +2509,11 @@ impl AnimController {
         }
 
         let emote_active_binding = self.requested_emote;
-        let (mut next_state, mut next_binding, swinging, just_swung) = self.select_state(pose, dt);
+        let (mut next_state, mut next_binding, swinging, just_swung) = if pose.sleeping {
+            (AnimState::Idle, None, false, false)
+        } else {
+            self.select_state(pose, dt)
+        };
 
         let mut handoff_attack = None;
         if let Some(emote_bind) = emote_active_binding {
@@ -2681,7 +2713,9 @@ impl AnimController {
         if !disable_overlays {
             let breath_scale = match self.current_layer {
                 ActiveLayer::Procedural(_) => {
-                    if pose.gliding {
+                    if pose.sleeping {
+                        0.55
+                    } else if pose.gliding {
                         0.35
                     } else if pose.swimming {
                         0.45
@@ -2693,7 +2727,7 @@ impl AnimController {
             };
             apply_breathing_overlay(model, &self.proc_damp, breath_scale, local_rots);
 
-            if !is_emote {
+            if !is_emote && !pose.sleeping {
                 let inertia_scale = match self.current_layer {
                     ActiveLayer::Procedural(_) => 1.0,
                     ActiveLayer::Clip { .. } | ActiveLayer::Emote { .. } => 0.72,
@@ -2812,6 +2846,17 @@ impl AnimController {
             } else if matches!(self.current_layer, ActiveLayer::Clip { .. }) {
                 apply_vanilla_upper_body_swing(model, pose, self.upper_action.weight, local_rots);
             }
+        }
+
+        // === Layer 2.6 (Item-Use & Held-Item Upper-Body Overlay) ===
+        if !is_emote && !pose.sleeping && !pose.gliding {
+            apply_item_use_overlay(
+                model,
+                &self.proc_damp,
+                pose,
+                &self.target_rig.rest_world_mats,
+                local_rots,
+            );
         }
 
         // === Layer 3 (Hand & Eye Layer): Independent Hand Pose + Cross-Fade + Eye Look-At ===
@@ -3292,6 +3337,7 @@ fn evaluate_layer(
             evaluate_clip_binding(
                 state,
                 binding,
+                false,
                 time,
                 model,
                 pack_vrma,
@@ -3308,6 +3354,7 @@ fn evaluate_layer(
             evaluate_clip_binding(
                 AnimState::Idle,
                 binding,
+                true,
                 time,
                 model,
                 pack_vrma,
@@ -3327,6 +3374,7 @@ fn evaluate_layer(
 fn evaluate_clip_binding(
     state: AnimState,
     binding: ResolvedBinding,
+    is_emote: bool,
     time: f32,
     model: &VrmModel,
     pack_vrma: &VrmaLibrary,
@@ -3371,7 +3419,7 @@ fn evaluate_clip_binding(
                     target_rig,
                     pose,
                     state,
-                    binding.correction(),
+                    binding.correction(is_emote),
                     proc_damp.effective_head_yaw_rel_deg,
                     time,
                     binding.looping,
@@ -3806,6 +3854,7 @@ mod tests {
                 yaw_offset_deg: 180.0,
                 hips_y_offset: 0.04,
                 auto_ground: true,
+                allow_airborne_lift: false,
             },
             0.0,
             0.0,

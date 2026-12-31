@@ -19,17 +19,101 @@ pub mod ui;
 pub mod vrm;
 
 use mod_api::{
-    ClientHost, ClientSetupEvent, Command, CommandEvent, Flow, Hooks, HumanoidPart, InputKeyEvent,
-    KeyAction, KeyConflictContext, KeyRegistration, ModToast, RegisterClientCommandsEvent,
-    Registrar, RegistrationContext, RenderPlayerPreEvent, ScreenFilesDroppedEvent,
+    ClientHost, ClientSetupEvent, ClientTickPreEvent, Command, CommandEvent, Flow, Hand, Hooks,
+    HumanoidPart, InputKeyEvent, ItemDisplayContext, KeyAction, KeyConflictContext,
+    KeyRegistration, MainHand, ModToast, RegisterClientCommandsEvent, Registrar,
+    RegistrationContext, RenderPlayerPreEvent, ScreenFilesDroppedEvent,
     ScreenMouseButtonPressedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
-    SetPlayerPoseEvent, Text,
+    SetPlayerPoseEvent, Text, UseAnimation,
 };
+use anim::ItemUseKind;
+use math::{Quat, Vec3};
 use render_bridge::{FramePlayerState, VanillaPoseSnapshot};
 
 pub const MOD_ID: &str = "horizon_vrm_avatar";
 pub const KEY_MENU_ID: &str = "open_menu";
 pub const KEY_WHEEL_ID: &str = "radial_wheel";
+
+fn matches_registered_key(
+    host: &dyn ClientHost,
+    key_id: &str,
+    event_key: &str,
+    event_mods: u32,
+    require_mods: bool,
+) -> bool {
+    let Some((bound_key, bound_mods)) = host.mod_key(MOD_ID, key_id) else {
+        return false;
+    };
+    if bound_key != event_key {
+        return false;
+    }
+    if require_mods {
+        const MOD_MASK: u32 = 0xF; // Shift | Ctrl | Alt | Super (ignore CapsLock/NumLock)
+        (event_mods & MOD_MASK) == (bound_mods.bits & MOD_MASK)
+    } else {
+        true
+    }
+}
+
+fn map_use_animation(anim: UseAnimation, blocking: bool) -> ItemUseKind {
+    match anim {
+        UseAnimation::None => {
+            if blocking {
+                ItemUseKind::Block
+            } else {
+                ItemUseKind::None
+            }
+        }
+        UseAnimation::Eat => ItemUseKind::Eat,
+        UseAnimation::Drink => ItemUseKind::Drink,
+        UseAnimation::Block => ItemUseKind::Block,
+        UseAnimation::Bow => ItemUseKind::Bow,
+        UseAnimation::Crossbow => ItemUseKind::Crossbow,
+        UseAnimation::Trident => ItemUseKind::Trident,
+        UseAnimation::Spyglass => ItemUseKind::Spyglass,
+        _ => ItemUseKind::Other,
+    }
+}
+
+fn bed_facing_to_sleep_yaw(facing: &str) -> Option<f32> {
+    // Bed `facing` points from foot -> pillow (head). Lying back pitches head opposite to entity yaw,
+    // so entity yaw points toward the foot of the bed (opposite of `facing`).
+    match facing {
+        "north" => Some(0.0),
+        "south" => Some(180.0),
+        "east" => Some(90.0),
+        "west" => Some(270.0),
+        _ => None,
+    }
+}
+
+fn extract_facing_from_state_string(state_str: &str) -> Option<&str> {
+    let props = state_str.split_once('[')?.1.strip_suffix(']')?;
+    for pair in props.split(',') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.trim() == "facing"
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+fn quat_to_axis_angle_deg(q: Quat) -> Option<([f32; 3], f32)> {
+    let q = q.normalize();
+    let q = if q.w < 0.0 {
+        Quat::from_xyzw(-q.x, -q.y, -q.z, -q.w)
+    } else {
+        q
+    };
+    let sin_half = (q.x * q.x + q.y * q.y + q.z * q.z).sqrt();
+    if sin_half < 1e-5 {
+        return None;
+    }
+    let angle_rad = 2.0 * sin_half.atan2(q.w);
+    let inv = 1.0 / sin_half;
+    Some(([q.x * inv, q.y * inv, q.z * inv], angle_rad.to_degrees()))
+}
 
 #[derive(Default)]
 pub struct VrmAvatarMod;
@@ -55,6 +139,10 @@ impl Hooks for VrmAvatarMod {
         render_bridge::init();
     }
 
+    fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
+        ui::sync_pending_previews_if_dirty(host);
+    }
+
     fn register_client_commands(
         &self,
         _host: &mut dyn ClientHost,
@@ -65,6 +153,7 @@ impl Hooks for VrmAvatarMod {
         event.commands.push(Command::new("vrm info"));
         event.commands.push(Command::new("vrm toggle"));
         event.commands.push(Command::new("vrm physics"));
+        event.commands.push(Command::new("vrm items"));
         event.commands.push(Command::new("vrm reload"));
         event.commands.push(Command::new("vrm open"));
         event.commands.push(Command::new("vrm anim"));
@@ -141,6 +230,15 @@ impl Hooks for VrmAvatarMod {
                     "§a[VRM] 已開啟 SpringBone 物理擺動"
                 } else {
                     "§e[VRM] 已關閉 SpringBone 物理擺動"
+                };
+                let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
+            }
+            "items" => {
+                let on = render_bridge::toggle_items();
+                let msg = if on {
+                    "§a[VRM] 已開啟第三人稱 VRM 手骨 3D 手持物品顯示"
+                } else {
+                    "§e[VRM] 已關閉第三人稱手持物品顯示 (純空手模式)"
                 };
                 let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
             }
@@ -431,15 +529,64 @@ impl Hooks for VrmAvatarMod {
         let sprinting = entity.is_sprinting(host).unwrap_or(false);
         let velocity = entity.velocity(host);
         let local_on_ground = host.local_is_on_ground();
-        let blocking = host
-            .living(entity)
-            .and_then(|l| l.is_blocking(host))
-            .unwrap_or(false);
+        let living = host.living(entity);
+        let blocking = living.and_then(|l| l.is_blocking(host)).unwrap_or(false);
         let gliding = host.local_is_fall_flying();
         let pose_str = entity.pose(host);
         let swimming = host.local_is_swimming() || pose_str == Some("swimming");
         let in_water = entity.is_in_water(host).unwrap_or(false);
         let riding = entity.is_passenger(host).unwrap_or(false) || entity.vehicle(host).is_some();
+
+        // Held items, main arm, and active item-use state
+        let main_stack = host.local_held_stack(Hand::Main);
+        let off_stack = host.local_held_stack(Hand::Off);
+        let has_main_hand_item = main_stack.as_ref().is_some_and(|s| s.count() > 0);
+        let has_off_hand_item = off_stack.as_ref().is_some_and(|s| s.count() > 0);
+        let main_arm_left = entity.main_arm(host) == Some(MainHand::Left);
+
+        let (item_use_kind, item_use_is_offhand, item_use_ticks) =
+            if let Some(iu) = host.local_item_use() {
+                let is_off = iu.hand == Hand::Off;
+                let ticks = (iu.ticks_used.max(0) as f32) + event.player.partial;
+                let active_stack = host.local_item_in_use().or_else(|| match iu.hand {
+                    Hand::Main => main_stack.clone(),
+                    Hand::Off => off_stack.clone(),
+                });
+                let kind = active_stack
+                    .as_ref()
+                    .map(|s| map_use_animation(s.use_animation(host), blocking))
+                    .unwrap_or(if blocking {
+                        ItemUseKind::Block
+                    } else {
+                        ItemUseKind::None
+                    });
+                (kind, is_off, ticks)
+            } else if blocking {
+                let off_blocks = off_stack
+                    .as_ref()
+                    .is_some_and(|s| s.use_animation(host) == UseAnimation::Block);
+                (ItemUseKind::Block, off_blocks || !has_main_hand_item, 0.0)
+            } else {
+                (ItemUseKind::None, false, 0.0)
+            };
+
+        // Sleeping state & bed orientation (client-side via sleeping_pos + block_state facing)
+        let sleeping = host.local_sleep_timer().is_some_and(|t| t > 0 && t <= 100)
+            || living.and_then(|l| l.is_sleeping(host)).unwrap_or(false);
+        let sleep_yaw_deg = if sleeping {
+            let bed_yaw = living
+                .and_then(|l| l.sleeping_pos(host))
+                .and_then(|pos| {
+                    let lvl = host.client_session().client_level()?;
+                    let bs = lvl.block_state(host, pos)?;
+                    let s = host.block_state_string(bs)?;
+                    extract_facing_from_state_string(&s).and_then(bed_facing_to_sleep_yaw)
+                });
+            Some(bed_yaw.unwrap_or(event.player.body_yaw))
+        } else {
+            None
+        };
+
         let packed_light = event.draw.light();
 
         render_bridge::record_player_frame(FramePlayerState {
@@ -457,6 +604,14 @@ impl Hooks for VrmAvatarMod {
             swimming,
             in_water,
             riding,
+            has_main_hand_item,
+            has_off_hand_item,
+            main_arm_left,
+            item_use_kind,
+            item_use_is_offhand,
+            item_use_ticks,
+            sleeping,
+            sleep_yaw_deg,
             hurt_time: event.player.hurt_time,
             death_time: event.player.death_time,
             on_ground: event.player.on_ground,
@@ -464,6 +619,65 @@ impl Hooks for VrmAvatarMod {
             velocity,
             packed_light,
         });
+
+        // Attach vanilla 3D held items directly to the VRM hand bones via `event.draw.item`.
+        // Verified in `native_mob_draw.rs`: `event.draw` geometry is committed to the entity
+        // vertex buffer BEFORE `Flow::Cancel` skips the vanilla player model & vanilla layers.
+        if render_bridge::is_items_enabled() && !sleeping {
+            let attach = render_bridge::latest_hand_attachment();
+            if attach.model_scale > 1e-4 {
+                let (right_stack, left_stack) = if main_arm_left {
+                    (off_stack.as_ref(), main_stack.as_ref())
+                } else {
+                    (main_stack.as_ref(), off_stack.as_ref())
+                };
+                // `event.draw` starts posed at player feet and rotated by `-body_yaw`;
+                // undo `body_yaw` so our world-oriented VRM hand transform lands accurately.
+                let inv_body_rot =
+                    Quat::from_axis_angle(Vec3::Y, (-event.player.body_yaw).to_radians())
+                        .conjugate();
+                let item_scale = (attach.model_scale * 0.92).clamp(0.35, 2.5);
+                let seed = event.player.id as i32;
+
+                let draw_hand_item = |draw: &mut dyn mod_api::BlockEntityDrawContext,
+                                      stack_opt: Option<&mod_api::ItemStack>,
+                                      pos_opt: Option<[f32; 3]>,
+                                      rot_opt: Option<[f32; 4]>,
+                                      ctx: ItemDisplayContext| {
+                    let Some(stack) = stack_opt.filter(|s| s.count() > 0) else {
+                        return;
+                    };
+                    let (Some(pos_rel), Some(rot_w)) = (pos_opt, rot_opt) else {
+                        return;
+                    };
+                    let pos_draw = inv_body_rot.rotate_vec3(Vec3::from_array(pos_rel));
+                    let rot_draw = inv_body_rot.mul(Quat::from_array(rot_w)).normalize();
+                    draw.push();
+                    draw.translate(pos_draw.to_array());
+                    if let Some((axis, deg)) = quat_to_axis_angle_deg(rot_draw) {
+                        draw.rotate_about(axis, deg, [0.0, 0.0, 0.0]);
+                    }
+                    draw.scale([item_scale, item_scale, item_scale]);
+                    let _ = draw.item(stack, ctx, Some(event.player.body_yaw), seed);
+                    draw.pop();
+                };
+
+                draw_hand_item(
+                    event.draw,
+                    right_stack,
+                    attach.right_pos_rel,
+                    attach.right_rot_world,
+                    ItemDisplayContext::ThirdPersonRightHand,
+                );
+                draw_hand_item(
+                    event.draw,
+                    left_stack,
+                    attach.left_pos_rel,
+                    attach.left_rot_world,
+                    ItemDisplayContext::ThirdPersonLeftHand,
+                );
+            }
+        }
 
         Flow::Cancel
     }
@@ -475,13 +689,27 @@ impl Hooks for VrmAvatarMod {
             match ui::active_mode() {
                 ui::ScreenMode::Wheel => {
                     if event.action == KeyAction::Release
-                        && ui::matches_wheel_trigger_key(event.key)
+                        && (ui::matches_wheel_trigger_key(event.key)
+                            || matches_registered_key(
+                                host,
+                                KEY_WHEEL_ID,
+                                event.key,
+                                event.modifiers,
+                                false,
+                            ))
                     {
                         ui::commit_wheel_and_close(host);
                         return;
                     }
                     if event.action == KeyAction::Press
-                        && ui::matches_menu_trigger_key(event.key)
+                        && (ui::matches_menu_trigger_key(event.key)
+                            || matches_registered_key(
+                                host,
+                                KEY_MENU_ID,
+                                event.key,
+                                event.modifiers,
+                                true,
+                            ))
                     {
                         ui::open_menu(host, event.key);
                         return;
@@ -490,6 +718,13 @@ impl Hooks for VrmAvatarMod {
                 ui::ScreenMode::Menu => {
                     if event.action == KeyAction::Press
                         && (ui::matches_menu_trigger_key(event.key)
+                            || matches_registered_key(
+                                host,
+                                KEY_MENU_ID,
+                                event.key,
+                                event.modifiers,
+                                true,
+                            )
                             || host.key_mapping_matches(
                                 MOD_ID,
                                 KEY_MENU_ID,
@@ -561,6 +796,7 @@ impl Hooks for VrmAvatarMod {
         if report.is_empty() {
             return;
         }
+        ui::on_files_imported();
         let _ = host.add_toast(
             ModToast::new(Text::literal(report.summary_title()))
                 .description(Text::literal(report.summary_detail()))

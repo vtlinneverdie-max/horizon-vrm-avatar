@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use crate::anim::{KinematicsTracker, PoseInput, evaluate_avatar};
+use crate::anim::{ItemUseKind, KinematicsTracker, PoseInput, evaluate_avatar};
 use crate::avatar_pack::{
     AvatarEntry, AvatarPackMeta, scan_avatar_entries, scan_global_anim_packs,
 };
@@ -100,12 +100,33 @@ pub struct FramePlayerState {
     pub swimming: bool,
     pub in_water: bool,
     pub riding: bool,
+    pub has_main_hand_item: bool,
+    pub has_off_hand_item: bool,
+    pub main_arm_left: bool,
+    pub item_use_kind: ItemUseKind,
+    pub item_use_is_offhand: bool,
+    pub item_use_ticks: f32,
+    pub sleeping: bool,
+    pub sleep_yaw_deg: Option<f32>,
     pub hurt_time: i32,
     pub death_time: i32,
     pub on_ground: bool,
     pub local_on_ground: bool,
     pub velocity: Option<[f64; 3]>,
     pub packed_light: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HandAttachment {
+    /// Right hand palm position relative to player feet in world-oriented meters (already scaled).
+    pub right_pos_rel: Option<[f32; 3]>,
+    /// Right hand grip orientation quaternion `[x, y, z, w]` in world space.
+    pub right_rot_world: Option<[f32; 4]>,
+    /// Left hand palm position relative to player feet in world-oriented meters (already scaled).
+    pub left_pos_rel: Option<[f32; 3]>,
+    /// Left hand grip orientation quaternion `[x, y, z, w]` in world space.
+    pub left_rot_world: Option<[f32; 4]>,
+    pub model_scale: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -297,6 +318,7 @@ struct BridgeState {
     revision: u64,
     enabled: bool,
     physics_enabled: bool,
+    items_enabled: bool,
     scale_override: Option<f32>,
     head_scale: f32,
     spring_config: SpringConfig,
@@ -307,6 +329,7 @@ struct BridgeState {
     expr_ctrl: ExpressionController,
     pending_player: Option<FramePlayerState>,
     latest_vanilla_pose: Option<VanillaPoseSnapshot>,
+    hand_attachment: HandAttachment,
     kinematics: KinematicsTracker,
     springs: SpringBoneState,
     world_mats: Vec<Mat4>,
@@ -466,6 +489,7 @@ fn state() -> &'static Mutex<BridgeState> {
             revision: 1,
             enabled: true,
             physics_enabled: true,
+            items_enabled: true,
             scale_override,
             head_scale,
             spring_config,
@@ -476,6 +500,7 @@ fn state() -> &'static Mutex<BridgeState> {
             expr_ctrl,
             pending_player: None,
             latest_vanilla_pose: None,
+            hand_attachment: HandAttachment::default(),
             kinematics: KinematicsTracker::default(),
             springs: SpringBoneState::default(),
             world_mats: Vec::new(),
@@ -585,6 +610,25 @@ pub fn is_enabled() -> bool {
     state().lock().map(|s| s.enabled).unwrap_or(false)
 }
 
+pub fn is_items_enabled() -> bool {
+    state().lock().map(|s| s.items_enabled).unwrap_or(true)
+}
+
+pub fn toggle_items() -> bool {
+    let Ok(mut s) = state().lock() else {
+        return true;
+    };
+    s.items_enabled = !s.items_enabled;
+    s.items_enabled
+}
+
+pub fn latest_hand_attachment() -> HandAttachment {
+    state()
+        .lock()
+        .map(|s| s.hand_attachment)
+        .unwrap_or_default()
+}
+
 pub fn record_player_frame(player: FramePlayerState) {
     if let Ok(mut s) = state().lock() {
         s.pending_player = Some(player);
@@ -662,6 +706,14 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
         swimming: player.swimming,
         in_water: player.in_water,
         riding: player.riding,
+        has_main_hand_item: player.has_main_hand_item,
+        has_off_hand_item: player.has_off_hand_item,
+        main_arm_left: player.main_arm_left,
+        item_use_kind: player.item_use_kind,
+        item_use_is_offhand: player.item_use_is_offhand,
+        item_use_ticks: player.item_use_ticks,
+        sleeping: player.sleeping,
+        sleep_yaw_deg: player.sleep_yaw_deg,
         hurt_time: player.hurt_time,
         death_time: player.death_time,
         on_ground,
@@ -731,7 +783,7 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
     let expr_weights = expr_ctrl.update(model, &pose, kinematics, dt_sec);
     let morph_uploads = morph_state.evaluate_morphs(model, expr_weights, needs_full_upload);
 
-    let contact_shadow_strength = if player.swimming || player.gliding || player.riding {
+    let contact_shadow_strength = if player.swimming || player.gliding || player.riding || player.sleeping {
         0.0
     } else if on_ground {
         1.0
@@ -739,6 +791,17 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
         let h = (player.world_pos[1] - kinematics.ground_y()).max(0.0) as f32;
         let t = (1.0 - h / 2.2).clamp(0.0, 1.0);
         t * t
+    };
+
+    let scale_pos = |opt: Option<[f32; 3]>| -> Option<[f32; 3]> {
+        opt.map(|p| [p[0] * scale, p[1] * scale, p[2] * scale])
+    };
+    s.hand_attachment = HandAttachment {
+        right_pos_rel: scale_pos(evaluated.right_hand_pos_local),
+        right_rot_world: evaluated.right_hand_rot_world,
+        left_pos_rel: scale_pos(evaluated.left_hand_pos_local),
+        left_rot_world: evaluated.left_hand_rot_world,
+        model_scale: scale,
     };
 
     let left_foot_world = [
@@ -1534,9 +1597,10 @@ pub fn info_lines() -> Vec<String> {
     vec![
         model_header,
         format!(
-            "§b[VRM] 狀態: §f渲染={} §7| §f物理={} §7| §f縮放={:.2} §7| §f頭比例={:.2}",
+            "§b[VRM] 狀態: §f渲染={} §7| §f物理={} §7| §f手持物品={} §7| §f縮放={:.2} §7| §f頭比例={:.2}",
             if s.enabled { "開" } else { "關" },
             if s.physics_enabled { "開" } else { "關" },
+            if s.items_enabled { "開" } else { "關" },
             scale,
             s.head_scale
         ),
@@ -1581,7 +1645,7 @@ pub fn info_lines() -> Vec<String> {
             s.anim_ctrl.current_state().as_key(),
             s.anim_ctrl.current_source_label()
         ),
-        "§7指令: /vrm list | load <名稱|builtin> | reload | open | toggle | physics | anim [list|status|play|stop|bind|pack|toggle|reload] | expr [...] | scale | headscale | spring".to_owned(),
+        "§7指令: /vrm list | load <名稱|builtin> | reload | open | toggle | physics | items | anim [list|status|play|stop|bind|pack|toggle|reload] | expr [...] | scale | headscale | spring".to_owned(),
     ]
 }
 
@@ -1606,6 +1670,7 @@ pub struct UiAvatarItem {
     pub license: Option<String>,
     pub description: Option<String>,
     pub preview_path: Option<PathBuf>,
+    pub model_path: PathBuf,
     pub anim_count: usize,
     pub is_active: bool,
 }
@@ -1646,6 +1711,7 @@ pub struct UiWheelSnapshot {
     pub expressions: Vec<UiExprItem>,
     pub emotes: Vec<UiEmoteItem>,
     pub emote_playing: bool,
+    pub active_emote_query: Option<String>,
 }
 
 fn strip_vrma_ext(file_name: &str) -> String {
@@ -1692,7 +1758,12 @@ pub fn ui_menu_snapshot() -> UiMenuSnapshot {
     let avatars = entries
         .into_iter()
         .map(|entry| match entry {
-            AvatarEntry::SingleFile { id, file_name, .. } => {
+            AvatarEntry::SingleFile {
+                id,
+                file_name,
+                path,
+                preview_path,
+            } => {
                 let is_active = s.model_source == file_name;
                 UiAvatarItem {
                     load_key: file_name,
@@ -1701,13 +1772,15 @@ pub fn ui_menu_snapshot() -> UiMenuSnapshot {
                     author: None,
                     license: None,
                     description: None,
-                    preview_path: None,
+                    preview_path,
+                    model_path: path,
                     anim_count: 0,
                     is_active,
                 }
             }
             AvatarEntry::Pack {
                 meta,
+                model_path,
                 preview_path,
                 anim_count,
                 ..
@@ -1721,6 +1794,7 @@ pub fn ui_menu_snapshot() -> UiMenuSnapshot {
                     license: meta.license,
                     description: meta.description,
                     preview_path,
+                    model_path,
                     anim_count,
                     is_active,
                 }
@@ -1756,6 +1830,7 @@ pub fn ui_wheel_snapshot() -> UiWheelSnapshot {
             expressions: Vec::new(),
             emotes: Vec::new(),
             emote_playing: false,
+            active_emote_query: None,
         };
     };
 
@@ -1809,6 +1884,11 @@ pub fn ui_wheel_snapshot() -> UiWheelSnapshot {
         expressions,
         emotes,
         emote_playing: s.anim_ctrl.is_emote_playing(),
+        active_emote_query: s.anim_ctrl.active_emote_query(
+            &s.model,
+            &s.pack_vrma_lib,
+            &s.global_vrma_lib,
+        ),
     }
 }
 

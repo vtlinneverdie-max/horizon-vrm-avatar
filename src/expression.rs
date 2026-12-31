@@ -6,7 +6,7 @@
 //! anti-eyelid-clipping mutual exclusion, and manual `/vrm expr` overrides with optional
 //! timed smooth decay.
 
-use crate::anim::{DampedScalar, KinematicsTracker, PoseInput, detect_attack_swing, wrap_deg};
+use crate::anim::{DampedScalar, ItemUseKind, KinematicsTracker, PoseInput, detect_attack_swing, wrap_deg};
 use crate::look_at::EyeLookWeights;
 use crate::vrm::{StandardExpression, VrmModel};
 
@@ -176,6 +176,7 @@ pub struct ExpressionController {
     idle_calm_w: DampedScalar,
     hurt_w: DampedScalar,
     death_w: DampedScalar,
+    sleep_w: DampedScalar,
     sprint_w: DampedScalar,
     fall_w: DampedScalar,
     prev_attack_swing: bool,
@@ -214,6 +215,7 @@ impl ExpressionController {
             idle_calm_w: DampedScalar::default(),
             hurt_w: DampedScalar::default(),
             death_w: DampedScalar::default(),
+            sleep_w: DampedScalar::default(),
             sprint_w: DampedScalar::default(),
             fall_w: DampedScalar::default(),
             prev_attack_swing: false,
@@ -247,6 +249,7 @@ impl ExpressionController {
         self.idle_calm_w.reset(0.0);
         self.hurt_w.reset(0.0);
         self.death_w.reset(0.0);
+        self.sleep_w.reset(0.0);
         self.sprint_w.reset(0.0);
         self.fall_w.reset(0.0);
         self.prev_attack_swing = false;
@@ -360,14 +363,19 @@ impl ExpressionController {
         let mut raw_blink = 0.0_f32;
         let mut hurt_blink = 0.0_f32;
         let mut death_blink = 0.0_f32;
+        let mut sleep_blink = 0.0_f32;
 
         if self.auto_enabled {
             let is_dead = pose.death_time > 0;
             let is_hurt = pose.hurt_time > 0 && !is_dead;
+            let is_sleeping = pose.sleeping && !is_dead && !is_hurt;
             let is_sprinting_focus =
-                pose.sprinting && pose.horiz_speed > 3.5 && !is_dead && !is_hurt;
-            let is_high_fall =
-                kinematics.world_vel.y < -8.0 && !pose.on_ground && !is_dead && !is_hurt;
+                pose.sprinting && pose.horiz_speed > 3.5 && !is_dead && !is_hurt && !is_sleeping;
+            let is_high_fall = kinematics.world_vel.y < -8.0
+                && !pose.on_ground
+                && !is_dead
+                && !is_hurt
+                && !is_sleeping;
 
             // Hurt: fast pull-up (~0.04s) when hit, gentle fade-out (~0.25s) after hurt_time ends.
             let hurt_target = if is_hurt { 1.0 } else { 0.0 };
@@ -378,12 +386,17 @@ impl ExpressionController {
             let death_target = if is_dead { 1.0 } else { 0.0 };
             let death_w = self.death_w.update(death_target, 0.04, dt).clamp(0.0, 1.0);
 
-            // Idle calm: gentle relaxed/happy expression, suspended during hurt/death/sprint/fall.
-            let idle_target = if !is_dead && !is_hurt && !is_sprinting_focus && !is_high_fall {
-                1.0
-            } else {
-                0.0
-            };
+            // Sleeping: smooth closed eyes + gentle relaxed smile.
+            let sleep_target = if is_sleeping { 1.0 } else { 0.0 };
+            let sleep_w = self.sleep_w.update(sleep_target, 0.08, dt).clamp(0.0, 1.0);
+
+            // Idle calm: gentle relaxed/happy expression, suspended during hurt/death/sleep/sprint/fall.
+            let idle_target =
+                if !is_dead && !is_hurt && !is_sleeping && !is_sprinting_focus && !is_high_fall {
+                    1.0
+                } else {
+                    0.0
+                };
             let idle_smooth = if is_hurt || is_dead { 0.02 } else { 0.22 };
             let idle_w = self
                 .idle_calm_w
@@ -476,8 +489,49 @@ impl ExpressionController {
                 death_blink = 1.0 * death_w;
             }
 
-            // Mode-B blendshape eye look-at fallback (zeroed when model has eye bones).
-            if !is_dead {
+            // Sleeping: Relaxed 0.25, Blink 1.00.
+            if sleep_w > 1e-4 {
+                if let Some(idx) = self.resolved.relaxed {
+                    self.accumulate_weight(idx, 0.25 * sleep_w);
+                }
+                sleep_blink = 1.0 * sleep_w;
+            }
+
+            // Item-use facial expressions (Eat chewing, Drink sipping, Bow/Block focus).
+            if !is_dead && !is_hurt && !is_sleeping {
+                match pose.item_use_kind {
+                    ItemUseKind::Eat => {
+                        let chew = 0.5
+                            + 0.5
+                                * (pose.item_use_ticks * 0.2 * std::f32::consts::TAU).sin();
+                        if let Some(idx) = self.resolved.aa {
+                            self.accumulate_weight(idx, 0.15 + 0.40 * chew);
+                        }
+                    }
+                    ItemUseKind::Drink => {
+                        if let Some(idx) = self
+                            .resolved
+                            .oh
+                            .or(self.resolved.ou)
+                            .or(self.resolved.aa)
+                        {
+                            self.accumulate_weight(idx, 0.35);
+                        }
+                    }
+                    ItemUseKind::Bow
+                    | ItemUseKind::Crossbow
+                    | ItemUseKind::Block
+                    | ItemUseKind::Trident => {
+                        if let Some(idx) = self.resolved.angry {
+                            self.accumulate_weight(idx, 0.14);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Mode-B blendshape eye look-at fallback (zeroed when model has eye bones or sleeping).
+            if !is_dead && !is_sleeping {
                 if self.eye_look.left > 1e-4 {
                     if let Some(idx) = self.resolved.look_left {
                         self.accumulate_weight(idx, self.eye_look.left);
@@ -501,7 +555,7 @@ impl ExpressionController {
             }
 
             // Advance natural auto-blink engine.
-            raw_blink = self.step_auto_blink(pose, kinematics, dt, is_dead || is_hurt);
+            raw_blink = self.step_auto_blink(pose, kinematics, dt, is_dead || is_hurt || is_sleeping);
         } else {
             self.prev_head_yaw_rel_deg = Some(pose.head_yaw_rel_deg);
             self.prev_attack_swing = false;
@@ -562,6 +616,7 @@ impl ExpressionController {
         let auto_blink_total = effective_auto_blink
             .max(hurt_blink)
             .max(death_blink)
+            .max(sleep_blink)
             .max(clip_blink);
 
         // 5. Write final blink weight(s), honoring manual blink overrides if present.

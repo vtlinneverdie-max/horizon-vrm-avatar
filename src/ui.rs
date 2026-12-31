@@ -5,7 +5,7 @@
 //! - **Step 3 (Hold-`V` Radial Wheel)**: 8-sector smooth ring wheel for expressions and emotes
 //!   with tab switching, scroll pagination, release-to-trigger, and click-to-preview.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -56,6 +56,8 @@ struct UiState {
     wheel_emote_loop: bool,
     wheel_hovered_sector: Option<usize>,
     previews: HashMap<PathBuf, PreviewEntry>,
+    previews_dirty: bool,
+    menu_snapshot_cache: Option<UiMenuSnapshot>,
     next_preview_seq: u32,
 }
 
@@ -72,6 +74,8 @@ impl Default for UiState {
             wheel_emote_loop: true,
             wheel_hovered_sector: None,
             previews: HashMap::new(),
+            previews_dirty: false,
+            menu_snapshot_cache: None,
             next_preview_seq: 0,
         }
     }
@@ -105,14 +109,51 @@ pub fn matches_wheel_trigger_key(key: &str) -> bool {
         .is_some_and(|k| k == key)
 }
 
+fn preview_cache_key(preview_path: Option<&PathBuf>, model_path: &Path) -> Option<PathBuf> {
+    if let Some(p) = preview_path {
+        Some(p.clone())
+    } else if !model_path.as_os_str().is_empty() {
+        Some(model_path.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn refresh_menu_cache(clear_failed_previews: bool) -> UiMenuSnapshot {
+    let snap = render_bridge::ui_menu_snapshot();
+    if let Ok(mut s) = ui_state().lock() {
+        if clear_failed_previews {
+            s.previews
+                .retain(|_, v| !matches!(v, PreviewEntry::Failed));
+        }
+        s.menu_snapshot_cache = Some(snap.clone());
+        s.previews_dirty = true;
+    }
+    snap
+}
+
+fn cached_menu_snapshot() -> UiMenuSnapshot {
+    if let Ok(s) = ui_state().lock()
+        && let Some(ref snap) = s.menu_snapshot_cache
+    {
+        return snap.clone();
+    }
+    refresh_menu_cache(false)
+}
+
+pub fn on_files_imported() {
+    let _ = refresh_menu_cache(true);
+}
+
 pub fn open_menu(host: &mut dyn ClientHost, trigger_key: &str) {
+    let snap = refresh_menu_cache(false);
     if let Ok(mut s) = ui_state().lock() {
         s.mode = ScreenMode::Menu;
         s.menu_trigger_key = Some(trigger_key.to_owned());
         s.wheel_trigger_key = None;
         s.wheel_hovered_sector = None;
+        s.previews_dirty = false;
     }
-    let snap = render_bridge::ui_menu_snapshot();
     sync_preview_textures(host, &snap.avatars);
     host.mod_screen_open(MOD_ID);
 }
@@ -153,18 +194,12 @@ pub fn commit_wheel_and_close(host: &mut dyn ClientHost) {
 // Preview image decoding & dynamic texture upload (PNG / JPEG via existing deps)
 // ---------------------------------------------------------------------------
 
-fn decode_preview_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
-    let bytes = std::fs::read(path).ok()?;
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-
+fn decode_preview_bytes_rgba(bytes: &[u8], ext_hint: Option<&str>) -> Option<(u32, u32, Vec<u8>)> {
+    let ext = ext_hint.unwrap_or("");
     let (w, h, rgba) = if ext == "png" || bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        decode_png_rgba(&bytes)?
+        decode_png_rgba(bytes)?
     } else if ext == "jpg" || ext == "jpeg" || bytes.starts_with(&[0xFF, 0xD8]) {
-        decode_jpeg_rgba(&bytes)?
+        decode_jpeg_rgba(bytes)?
     } else {
         return None;
     };
@@ -180,6 +215,29 @@ fn decode_preview_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     let nw = ((w as f32 * scale).round() as u32).max(1);
     let nh = ((h as f32 * scale).round() as u32).max(1);
     Some((nw, nh, resize_rgba_nearest(w, h, &rgba, nw, nh)))
+}
+
+fn decode_avatar_preview_rgba(
+    preview_path: Option<&Path>,
+    model_path: &Path,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if let Some(p) = preview_path
+        && let Ok(bytes) = std::fs::read(p)
+    {
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(decoded) = decode_preview_bytes_rgba(&bytes, ext.as_deref()) {
+            return Some(decoded);
+        }
+    }
+    if !model_path.as_os_str().is_empty()
+        && let Some(bytes) = crate::vrm::extract_vrm_thumbnail_bytes(model_path)
+    {
+        return decode_preview_bytes_rgba(&bytes, None);
+    }
+    None
 }
 
 fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
@@ -273,23 +331,78 @@ fn resize_rgba_nearest(sw: u32, sh: u32, src: &[u8], dw: u32, dh: u32) -> Vec<u8
     out
 }
 
-pub fn sync_preview_textures(host: &mut dyn ClientHost, avatars: &[UiAvatarItem]) {
-    let pending: Vec<PathBuf> = {
-        let Ok(s) = ui_state().lock() else {
+pub fn sync_pending_previews_if_dirty(host: &mut dyn ClientHost) {
+    let avatars = {
+        let Ok(mut s) = ui_state().lock() else {
             return;
         };
-        avatars
-            .iter()
-            .filter_map(|a| a.preview_path.as_ref())
-            .filter(|p| !s.previews.contains_key(*p))
+        if !s.previews_dirty {
+            return;
+        }
+        s.previews_dirty = false;
+        s.menu_snapshot_cache
+            .as_ref()
+            .map(|snap| snap.avatars.clone())
+    };
+    let avatars = avatars.unwrap_or_else(|| {
+        let snap = refresh_menu_cache(false);
+        if let Ok(mut s) = ui_state().lock() {
+            s.previews_dirty = false;
+        }
+        snap.avatars
+    });
+    sync_preview_textures(host, &avatars);
+}
+
+pub fn sync_preview_textures(host: &mut dyn ClientHost, avatars: &[UiAvatarItem]) {
+    let active_keys: HashSet<PathBuf> = avatars
+        .iter()
+        .filter_map(|a| preview_cache_key(a.preview_path.as_ref(), &a.model_path))
+        .collect();
+
+    let (stale_sprite_ids, pending): (Vec<String>, Vec<(PathBuf, Option<PathBuf>, PathBuf)>) = {
+        let Ok(mut s) = ui_state().lock() else {
+            return;
+        };
+
+        let stale_keys: Vec<PathBuf> = s
+            .previews
+            .keys()
+            .filter(|k| !active_keys.contains(*k))
             .cloned()
-            .collect()
+            .collect();
+        let mut stale_ids = Vec::new();
+        for k in stale_keys {
+            if let Some(PreviewEntry::Ready { sprite_id, .. }) = s.previews.remove(&k) {
+                stale_ids.push(sprite_id);
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut pending = Vec::new();
+        for a in avatars {
+            let Some(key) = preview_cache_key(a.preview_path.as_ref(), &a.model_path) else {
+                continue;
+            };
+            if !s.previews.contains_key(&key) && seen.insert(key.clone()) {
+                pending.push((key, a.preview_path.clone(), a.model_path.clone()));
+            }
+        }
+        (stale_ids, pending)
     };
 
-    for path in pending {
-        let Some((w, h, rgba)) = decode_preview_rgba(&path) else {
+    for sprite_id in stale_sprite_ids {
+        if let Ok(id) = Identifier::parse(&sprite_id) {
+            let _ = host.free_dynamic_texture(&id);
+        }
+    }
+
+    for (key, preview_path, model_path) in pending {
+        let Some((w, h, rgba)) =
+            decode_avatar_preview_rgba(preview_path.as_deref(), &model_path)
+        else {
             if let Ok(mut s) = ui_state().lock() {
-                s.previews.insert(path, PreviewEntry::Failed);
+                s.previews.insert(key, PreviewEntry::Failed);
             }
             continue;
         };
@@ -320,7 +433,7 @@ pub fn sync_preview_textures(host: &mut dyn ClientHost, avatars: &[UiAvatarItem]
             Err(_) => PreviewEntry::Failed,
         };
         if let Ok(mut s) = ui_state().lock() {
-            s.previews.insert(path, entry);
+            s.previews.insert(key, entry);
         }
     }
 }
@@ -418,6 +531,7 @@ struct MenuCardItem {
     badge: &'static str,
     accent_color: u32,
     preview_path: Option<PathBuf>,
+    model_path: PathBuf,
     is_active: bool,
 }
 
@@ -444,6 +558,7 @@ fn build_menu_cards(snap: &UiMenuSnapshot) -> Vec<MenuCardItem> {
             badge,
             accent_color,
             preview_path: av.preview_path.clone(),
+            model_path: av.model_path.clone(),
             is_active: av.is_active,
         });
     }
@@ -454,6 +569,7 @@ fn build_menu_cards(snap: &UiMenuSnapshot) -> Vec<MenuCardItem> {
         badge: "BUILTIN",
         accent_color: 0xFF34D399,
         preview_path: None,
+        model_path: PathBuf::new(),
         is_active: snap.active_load_key == "builtin:procedural",
     });
     cards
@@ -701,7 +817,7 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     let [sw, sh] = draw.size();
     let layout = compute_menu_layout(sw, sh);
     let [mx, my] = mouse;
-    let snap = render_bridge::ui_menu_snapshot();
+    let snap = cached_menu_snapshot();
     let cards = build_menu_cards(&snap);
     let total_pages = cards.len().div_ceil(CARDS_PER_PAGE).max(1);
 
@@ -775,10 +891,8 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
         let card_rect = layout.cards[slot];
         if let Some(item) = cards.get(start_idx + slot) {
             let hovered = rect_contains(card_rect, mx, my);
-            let preview = item
-                .preview_path
-                .as_ref()
-                .and_then(|p| preview_lookup.get(p))
+            let preview = preview_cache_key(item.preview_path.as_ref(), &item.model_path)
+                .and_then(|k| preview_lookup.get(&k))
                 .map(|(id, w, h)| (id.as_str(), *w, *h));
             draw_avatar_card(draw, card_rect, item, hovered, preview);
         } else {
@@ -936,11 +1050,15 @@ fn handle_menu_click(
     my: f32,
     button: i32,
 ) -> Flow {
-    if button != 0 {
-        return Flow::Continue;
-    }
     let layout = compute_menu_layout(sw, sh);
-    let snap = render_bridge::ui_menu_snapshot();
+    if button != 0 {
+        return if rect_contains(layout.panel, mx, my) {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        };
+    }
+    let snap = cached_menu_snapshot();
     let cards = build_menu_cards(&snap);
     let total_pages = cards.len().div_ceil(CARDS_PER_PAGE).max(1);
     let page = ui_state()
@@ -956,6 +1074,7 @@ fn handle_menu_click(
         {
             match render_bridge::load_model(&item.load_key) {
                 Ok(msg) => {
+                    let _ = refresh_menu_cache(false);
                     let _ = host.add_toast(
                         ModToast::new(Text::literal(format!("已切換角色: {}", item.display_name)))
                             .description(Text::literal(msg))
@@ -995,6 +1114,7 @@ fn handle_menu_click(
     // Quick toggles
     if rect_contains(layout.btn_toggle_render, mx, my) {
         let on = render_bridge::toggle_enabled();
+        let _ = refresh_menu_cache(false);
         let _ = host.add_toast(
             ModToast::new(Text::literal(if on {
                 "VRM 渲染已開啟"
@@ -1007,6 +1127,7 @@ fn handle_menu_click(
     }
     if rect_contains(layout.btn_toggle_physics, mx, my) {
         let on = render_bridge::toggle_physics();
+        let _ = refresh_menu_cache(false);
         let _ = host.add_toast(
             ModToast::new(Text::literal(if on {
                 "SpringBone 物理已開啟"
@@ -1019,6 +1140,7 @@ fn handle_menu_click(
     }
     if rect_contains(layout.btn_toggle_anim, mx, my) {
         let on = render_bridge::toggle_anim();
+        let _ = refresh_menu_cache(false);
         let _ = host.add_toast(
             ModToast::new(Text::literal(if on {
                 "關鍵幀動畫已開啟"
@@ -1031,6 +1153,7 @@ fn handle_menu_click(
     }
     if rect_contains(layout.btn_scale_auto, mx, my) {
         let msg = render_bridge::reset_scale();
+        let _ = refresh_menu_cache(false);
         let _ = host.add_toast(
             ModToast::new(Text::literal("縮放已重設"))
                 .description(Text::literal(msg))
@@ -1041,11 +1164,13 @@ fn handle_menu_click(
     if rect_contains(layout.btn_scale_minus, mx, my) {
         let next = ((snap.scale - 0.1) * 10.0).round() / 10.0;
         let _ = render_bridge::set_scale(next.clamp(0.1, 10.0));
+        let _ = refresh_menu_cache(false);
         return Flow::Cancel;
     }
     if rect_contains(layout.btn_scale_plus, mx, my) {
         let next = ((snap.scale + 0.1) * 10.0).round() / 10.0;
         let _ = render_bridge::set_scale(next.clamp(0.1, 10.0));
+        let _ = refresh_menu_cache(false);
         return Flow::Cancel;
     }
 
@@ -1092,7 +1217,7 @@ fn handle_menu_click(
     }
     if rect_contains(layout.btn_rescan, mx, my) {
         let _ = render_bridge::reload_animations();
-        let fresh = render_bridge::ui_menu_snapshot();
+        let fresh = refresh_menu_cache(true);
         let wheel = render_bridge::ui_wheel_snapshot();
         let _ = host.add_toast(
             ModToast::new(Text::literal("已重新掃描 VRM 資料夾"))
@@ -1106,6 +1231,9 @@ fn handle_menu_click(
         return Flow::Cancel;
     }
 
+    if rect_contains(layout.panel, mx, my) {
+        return Flow::Cancel;
+    }
     Flow::Continue
 }
 
@@ -1113,7 +1241,7 @@ fn handle_menu_scroll(delta_y: f64) -> Flow {
     if delta_y.abs() < 1e-4 {
         return Flow::Continue;
     }
-    let snap = render_bridge::ui_menu_snapshot();
+    let snap = cached_menu_snapshot();
     let total_pages = (snap.avatars.len() + 1).div_ceil(CARDS_PER_PAGE).max(1);
     if let Ok(mut s) = ui_state().lock() {
         if delta_y < 0.0 && s.menu_page + 1 < total_pages {
@@ -1279,11 +1407,37 @@ fn push_filled_disc(
     }
 }
 
+fn rect_contains_padded(rect: [f32; 4], px: f32, py: f32, pad: f32) -> bool {
+    px >= rect[0] - pad
+        && px <= rect[0] + rect[2] + pad
+        && py >= rect[1] - pad
+        && py <= rect[1] + rect[3] + pad
+}
+
+fn wheel_point_in_controls(layout: &WheelLayout, mx: f32, my: f32) -> bool {
+    let tab_bar = [
+        layout.tab_expr[0],
+        layout.tab_expr[1],
+        (layout.tab_emote[0] + layout.tab_emote[2]) - layout.tab_expr[0],
+        layout.tab_expr[3],
+    ];
+    let bottom_bar = [
+        layout.btn_prev_page[0],
+        layout.btn_prev_page[1],
+        (layout.btn_next_page[0] + layout.btn_next_page[2]) - layout.btn_prev_page[0],
+        layout.btn_prev_page[3],
+    ];
+    rect_contains_padded(tab_bar, mx, my, 2.0) || rect_contains_padded(bottom_bar, mx, my, 2.0)
+}
+
 fn wheel_sector_from_mouse(layout: &WheelLayout, mx: f32, my: f32) -> Option<usize> {
+    if wheel_point_in_controls(layout, mx, my) {
+        return None;
+    }
     let dx = mx - layout.cx;
     let dy = my - layout.cy;
     let dist = (dx * dx + dy * dy).sqrt();
-    if dist < layout.inner_r || dist > layout.outer_r + 22.0 {
+    if dist < layout.inner_r || dist > layout.outer_r + 8.0 {
         return None;
     }
     let step = TAU / WHEEL_SECTORS as f32;
@@ -1363,7 +1517,11 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
                 .expressions
                 .get(idx)
                 .is_some_and(|e| e.is_manual && e.weight > 0.05),
-            WheelTab::Emotes => false,
+            WheelTab::Emotes => wheel
+                .emotes
+                .get(idx)
+                .zip(wheel.active_emote_query.as_deref())
+                .is_some_and(|(em, active)| em.query == active),
         };
 
         let r0 = layout.inner_r + 3.0;
@@ -1457,15 +1615,25 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
             }
             WheelTab::Emotes => {
                 if let Some(emote) = wheel.emotes.get(idx) {
+                    let is_active = wheel
+                        .active_emote_query
+                        .as_deref()
+                        .is_some_and(|active| emote.query == active);
                     let label = truncate_to_width(draw, &emote.label, max_label_w);
-                    let fg = if is_hovered { 0xFFFFFFFF } else { 0xFFE2E8F0 };
+                    let fg = if is_hovered {
+                        0xFFFFFFFF
+                    } else if is_active {
+                        0xFF7DD3FC
+                    } else {
+                        0xFFE2E8F0
+                    };
                     draw_centered_text(draw, &label, lx, (ly - 5.0).floor(), fg);
                     draw_centered_text(
                         draw,
-                        &emote.source_tag,
+                        if is_active { "播放中" } else { &emote.source_tag },
                         lx,
                         (ly + 5.0).floor(),
-                        0xFF94A3B8,
+                        if is_active { 0xFFBAE6FD } else { 0xFF94A3B8 },
                     );
                 }
             }

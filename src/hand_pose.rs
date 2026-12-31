@@ -4,7 +4,7 @@
 //! model's rest pose, guaranteeing anatomically correct curling across VRM 0.x, VRM 1.0, VRoid,
 //! and converted MMD/anime rigs.
 
-use crate::anim::{DampedScalar, PoseInput, detect_arm_swings};
+use crate::anim::{DampedScalar, ItemUseKind, PoseInput, detect_arm_swings};
 use crate::math::{Mat4, Quat, Vec3};
 use crate::vrm::{FingerBones, HandBones, VrmModel, VrmVersion};
 
@@ -18,6 +18,8 @@ pub enum HandGesture {
     Fist,
     /// Cylindrical grip for holding items, blocking, or riding.
     HoldItem,
+    /// Pinch / half-grip for drawing a bowstring.
+    BowString,
     /// Slightly opened hand for balance while jumping, falling, gliding, or crouching.
     OpenBalance,
     /// Gently cupped, fingers brought together for swimming strokes.
@@ -68,6 +70,18 @@ impl HandGesture {
                 ],
                 spread: [0.0, -0.015, 0.0, 0.010, 0.020],
                 breath_scale: 0.4,
+            },
+            HandGesture::BowString => HandPoseTargets {
+                // Pinching/hooking bowstring with index & middle, ring/little half-curled.
+                curl: [
+                    [0.24, 0.30, 0.25], // thumb
+                    [0.55, 0.85, 0.70], // index hook
+                    [0.58, 0.88, 0.72], // middle hook
+                    [0.45, 0.60, 0.45], // ring
+                    [0.50, 0.65, 0.48], // little
+                ],
+                spread: [0.0, -0.02, 0.0, 0.02, 0.04],
+                breath_scale: 0.3,
             },
             HandGesture::OpenBalance => HandPoseTargets {
                 // Relaxed * 0.45 with slightly wider natural spread.
@@ -420,6 +434,12 @@ impl HandPoseController {
 
     /// Selects independent left/right hand gestures from `PoseInput` and advances damped weights.
     pub fn update(&mut self, pose: &PoseInput, dt: f32) {
+        if pose.sleeping {
+            self.left.update(HandGesture::Relaxed, dt);
+            self.right.update(HandGesture::Relaxed, dt);
+            return;
+        }
+
         let base = if pose.swimming {
             HandGesture::Swim
         } else if pose.riding {
@@ -431,19 +451,56 @@ impl HandPoseController {
         };
 
         let (left_swing, right_swing) = detect_arm_swings(pose);
+        let right_has_item = if pose.main_arm_left {
+            pose.has_off_hand_item
+        } else {
+            pose.has_main_hand_item
+        };
+        let left_has_item = if pose.main_arm_left {
+            pose.has_main_hand_item
+        } else {
+            pose.has_off_hand_item
+        };
+        let use_is_right = pose.item_use_is_offhand == pose.main_arm_left;
 
-        let left_gesture = if left_swing {
-            HandGesture::Fist
-        } else if pose.blocking {
-            HandGesture::HoldItem
-        } else {
-            base
-        };
-        let right_gesture = if right_swing {
-            HandGesture::Fist
-        } else {
-            base
-        };
+        let (left_gesture, right_gesture) =
+            if matches!(pose.item_use_kind, ItemUseKind::Bow | ItemUseKind::Crossbow) {
+                if use_is_right {
+                    (HandGesture::BowString, HandGesture::HoldItem)
+                } else {
+                    (HandGesture::HoldItem, HandGesture::BowString)
+                }
+            } else {
+                let left_g = if left_swing {
+                    if left_has_item {
+                        HandGesture::HoldItem
+                    } else {
+                        HandGesture::Fist
+                    }
+                } else if left_has_item
+                    || (pose.blocking && !use_is_right)
+                    || (pose.item_use_kind != ItemUseKind::None && !use_is_right)
+                {
+                    HandGesture::HoldItem
+                } else {
+                    base
+                };
+                let right_g = if right_swing {
+                    if right_has_item {
+                        HandGesture::HoldItem
+                    } else {
+                        HandGesture::Fist
+                    }
+                } else if right_has_item
+                    || (pose.blocking && use_is_right)
+                    || (pose.item_use_kind != ItemUseKind::None && use_is_right)
+                {
+                    HandGesture::HoldItem
+                } else {
+                    base
+                };
+                (left_g, right_g)
+            };
 
         self.left.update(left_gesture, dt);
         self.right.update(right_gesture, dt);

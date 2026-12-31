@@ -5,6 +5,20 @@ use crate::math::{Mat4, Quat, Vec2, Vec3};
 use crate::spring_bone::{SpringBoneState, SpringConfig};
 use crate::vrm::{MAX_JOINTS, VrmModel, VrmVersion};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ItemUseKind {
+    #[default]
+    None,
+    Eat,
+    Drink,
+    Block,
+    Bow,
+    Crossbow,
+    Trident,
+    Spyglass,
+    Other,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PoseInput {
     pub world_pos: [f64; 3],
@@ -21,6 +35,14 @@ pub struct PoseInput {
     pub swimming: bool,
     pub in_water: bool,
     pub riding: bool,
+    pub has_main_hand_item: bool,
+    pub has_off_hand_item: bool,
+    pub main_arm_left: bool,
+    pub item_use_kind: ItemUseKind,
+    pub item_use_is_offhand: bool,
+    pub item_use_ticks: f32,
+    pub sleeping: bool,
+    pub sleep_yaw_deg: Option<f32>,
     pub hurt_time: i32,
     pub death_time: i32,
     pub on_ground: bool,
@@ -66,6 +88,14 @@ impl Default for PoseInput {
             swimming: false,
             in_water: false,
             riding: false,
+            has_main_hand_item: false,
+            has_off_hand_item: false,
+            main_arm_left: false,
+            item_use_kind: ItemUseKind::None,
+            item_use_is_offhand: false,
+            item_use_ticks: 0.0,
+            sleeping: false,
+            sleep_yaw_deg: None,
             hurt_time: 0,
             death_time: 0,
             on_ground: false,
@@ -510,6 +540,15 @@ pub struct ProceduralDampState {
     pub sprint_w: DampedScalar,
     pub air_w: DampedScalar,
     pub rise_w: DampedScalar,
+    /// Damped weights for MC item-use & sleeping poses (`smooth_time ~0.06..0.10s`).
+    pub bow_w: DampedScalar,
+    pub block_w: DampedScalar,
+    pub eat_w: DampedScalar,
+    pub trident_w: DampedScalar,
+    pub spyglass_w: DampedScalar,
+    pub held_left_w: DampedScalar,
+    pub held_right_w: DampedScalar,
+    pub sleep_w: DampedScalar,
     /// Weight (`0.0..=1.0`) for rhythmic sprint-jumping / running-jump (vs vertical jump or deep fall).
     pub sprint_jump_w: DampedScalar,
     /// Smoothed normalized vertical velocity (`-1.0..=1.0`) driving continuous jump arc poses.
@@ -574,6 +613,14 @@ impl ProceduralDampState {
         self.sprint_w.reset(0.0);
         self.air_w.reset(0.0);
         self.rise_w.reset(0.0);
+        self.bow_w.reset(0.0);
+        self.block_w.reset(0.0);
+        self.eat_w.reset(0.0);
+        self.trident_w.reset(0.0);
+        self.spyglass_w.reset(0.0);
+        self.held_left_w.reset(0.0);
+        self.held_right_w.reset(0.0);
+        self.sleep_w.reset(0.0);
         self.sprint_jump_w.reset(0.0);
         self.air_vy_norm.reset(0.0);
         self.jump_lead_left = true;
@@ -605,11 +652,12 @@ impl ProceduralDampState {
 
     pub fn update(&mut self, pose: &PoseInput, rest_leg_length: f32, dt: f32) {
         let dt_clamped = dt.clamp(0.0, 0.1);
-        let gliding = pose.gliding;
-        let swimming = !gliding && pose.swimming;
-        let riding = !gliding && !swimming && pose.riding;
-        let treading_water = !gliding && !swimming && !riding && pose.in_water && !pose.on_ground;
-        let special_locomotion = gliding || swimming || riding;
+        let gliding = !pose.sleeping && pose.gliding;
+        let swimming = !pose.sleeping && !gliding && pose.swimming;
+        let riding = !pose.sleeping && !gliding && !swimming && pose.riding;
+        let treading_water =
+            !pose.sleeping && !gliding && !swimming && !riding && pose.in_water && !pose.on_ground;
+        let special_locomotion = pose.sleeping || gliding || swimming || riding;
         let crouch_target = if !special_locomotion && pose.crouching {
             1.0
         } else {
@@ -647,6 +695,70 @@ impl ProceduralDampState {
         self.sprint_w.update(sprint_target, 0.12, dt_clamped);
         self.air_w.update(air_target, 0.05, dt_clamped);
         self.rise_w.update(rise_target, 0.06, dt_clamped);
+
+        let sleep_target = if pose.sleeping { 1.0 } else { 0.0 };
+        self.sleep_w.update(sleep_target, 0.08, dt_clamped);
+
+        let allow_item_use = !pose.sleeping && !gliding;
+        let bow_target = if allow_item_use
+            && matches!(pose.item_use_kind, ItemUseKind::Bow | ItemUseKind::Crossbow)
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let block_target = if allow_item_use
+            && (pose.item_use_kind == ItemUseKind::Block || pose.blocking)
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let eat_target = if allow_item_use
+            && matches!(pose.item_use_kind, ItemUseKind::Eat | ItemUseKind::Drink)
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let trident_target = if allow_item_use && pose.item_use_kind == ItemUseKind::Trident {
+            1.0
+        } else {
+            0.0
+        };
+        let spyglass_target = if allow_item_use && pose.item_use_kind == ItemUseKind::Spyglass {
+            1.0
+        } else {
+            0.0
+        };
+        let right_has_item = if pose.main_arm_left {
+            pose.has_off_hand_item
+        } else {
+            pose.has_main_hand_item
+        };
+        let left_has_item = if pose.main_arm_left {
+            pose.has_main_hand_item
+        } else {
+            pose.has_off_hand_item
+        };
+        let held_right_target = if !special_locomotion && !treading_water && right_has_item {
+            1.0
+        } else {
+            0.0
+        };
+        let held_left_target = if !special_locomotion && !treading_water && left_has_item {
+            1.0
+        } else {
+            0.0
+        };
+
+        self.bow_w.update(bow_target, 0.07, dt_clamped);
+        self.block_w.update(block_target, 0.06, dt_clamped);
+        self.eat_w.update(eat_target, 0.07, dt_clamped);
+        self.trident_w.update(trident_target, 0.07, dt_clamped);
+        self.spyglass_w.update(spyglass_target, 0.07, dt_clamped);
+        self.held_right_w.update(held_right_target, 0.09, dt_clamped);
+        self.held_left_w.update(held_left_target, 0.09, dt_clamped);
 
         // Sprint-jump detection & alternating lead leg:
         // Active during airborne running hops (non-cliff fall, vy > -9.5 m/s, air_time < 0.72s).
@@ -835,8 +947,10 @@ impl ProceduralDampState {
             let decay = dt_clamped * (0.11 + 0.12 * self.exertion);
             self.exertion = (self.exertion - decay).clamp(0.0, 1.0);
         }
-        let breath_freq = Self::BREATH_FREQ_CALM_HZ
+        let base_breath_freq = Self::BREATH_FREQ_CALM_HZ
             + (Self::BREATH_FREQ_EXERTED_HZ - Self::BREATH_FREQ_CALM_HZ) * self.exertion;
+        let sleep_blend = self.sleep_w.value.clamp(0.0, 1.0);
+        let breath_freq = base_breath_freq * (1.0 - sleep_blend) + 0.18 * sleep_blend;
         self.breath_phase = (self.breath_phase + dt_clamped * breath_freq * std::f32::consts::TAU)
             .rem_euclid(std::f32::consts::TAU);
 
@@ -844,6 +958,26 @@ impl ProceduralDampState {
     }
 
     fn update_body_yaw(&mut self, pose: &PoseInput, dt: f32, special_locomotion: bool) {
+        if pose.sleeping {
+            let sleep_yaw = wrap_deg(pose.sleep_yaw_deg.unwrap_or(pose.body_yaw_deg));
+            if !self.yaw_initialized {
+                self.smoothed_body_yaw_deg = sleep_yaw;
+                self.smoothed_body_yaw_vel = 0.0;
+                self.yaw_initialized = true;
+            } else {
+                damp_angle_deg(
+                    &mut self.smoothed_body_yaw_deg,
+                    &mut self.smoothed_body_yaw_vel,
+                    sleep_yaw,
+                    0.06,
+                    dt.clamp(0.0, 0.1),
+                );
+            }
+            self.turn_in_place_phase = 0.0;
+            self.turn_in_place_dir = 0.0;
+            self.effective_head_yaw_rel_deg = 0.0;
+            return;
+        }
         let body_yaw = wrap_deg(pose.body_yaw_deg);
         let target_look_yaw = wrap_deg(pose.body_yaw_deg + pose.head_yaw_rel_deg);
 
@@ -1094,6 +1228,419 @@ pub(crate) fn apply_vanilla_upper_body_swing(
     }
 }
 
+/// Upper-body overlay for Minecraft item-use actions (bow/crossbow draw, shield blocking,
+/// eating/drinking, spyglass, trident charge) and subtle idle/walk held-item grip posture.
+/// Compatible with both procedural and `.vrma` lower-body locomotion without locking legs.
+pub(crate) fn apply_item_use_overlay(
+    model: &VrmModel,
+    damp: &ProceduralDampState,
+    pose: &PoseInput,
+    rest_world_mats: &[Mat4],
+    local_rots: &mut [Quat],
+) {
+    let bow_w = damp.bow_w.value.clamp(0.0, 1.0);
+    let block_w = damp.block_w.value.clamp(0.0, 1.0);
+    let eat_w = damp.eat_w.value.clamp(0.0, 1.0);
+    let trident_w = damp.trident_w.value.clamp(0.0, 1.0);
+    let spyglass_w = damp.spyglass_w.value.clamp(0.0, 1.0);
+    let held_l_w = damp.held_left_w.value.clamp(0.0, 1.0);
+    let held_r_w = damp.held_right_w.value.clamp(0.0, 1.0);
+
+    if bow_w <= 1e-4
+        && block_w <= 1e-4
+        && eat_w <= 1e-4
+        && trident_w <= 1e-4
+        && spyglass_w <= 1e-4
+        && held_l_w <= 1e-4
+        && held_r_w <= 1e-4
+    {
+        return;
+    }
+
+    let sign = match model.version {
+        VrmVersion::Vrm0 => -1.0,
+        VrmVersion::Vrm1 | VrmVersion::GenericGltf => 1.0,
+    };
+    let hb = model.humanoid;
+
+    let lower_arm_down = |upper: usize, lower_opt: Option<usize>| -> Quat {
+        let lower_z = lower_opt
+            .filter(|&la| la < rest_world_mats.len() && upper < rest_world_mats.len())
+            .map(|la| {
+                let d = rest_world_mats[la].translation() - rest_world_mats[upper].translation();
+                let len = d.length();
+                if len > 1e-4 && d.x.abs() > len * 0.75 {
+                    if d.x < 0.0 { 1.22 } else { -1.22 }
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+        Quat::from_axis_angle(Vec3::Z, lower_z)
+    };
+
+    let blend_arm_target = |upper_opt: Option<usize>,
+                            lower_opt: Option<usize>,
+                            hand_opt: Option<usize>,
+                            q_upper_target_rel_down: Quat,
+                            elbow_bend: f32,
+                            wrist_rot: Quat,
+                            w: f32,
+                            local_rots: &mut [Quat]| {
+        if w <= 1e-4 {
+            return;
+        }
+        let Some(ua) = upper_opt.filter(|&i| i < local_rots.len()) else {
+            return;
+        };
+        let q_down = lower_arm_down(ua, lower_opt);
+        let rest_ua = model.nodes[ua].rest_rotation;
+        let target_ua = q_upper_target_rel_down.mul(q_down.mul(rest_ua)).normalize();
+        local_rots[ua] = local_rots[ua].slerp(target_ua, w).normalize();
+
+        if let Some(la) = lower_opt.filter(|&i| i < local_rots.len()) {
+            let flex_axis = q_down.conjugate().rotate_vec3(Vec3::X);
+            let target_la = Quat::from_axis_angle(flex_axis, -elbow_bend * sign)
+                .mul(model.nodes[la].rest_rotation)
+                .normalize();
+            local_rots[la] = local_rots[la].slerp(target_la, w).normalize();
+        }
+        if let Some(ha) = hand_opt.filter(|&i| i < local_rots.len()) {
+            let target_ha = wrist_rot.mul(model.nodes[ha].rest_rotation).normalize();
+            local_rots[ha] = local_rots[ha].slerp(target_ha, w).normalize();
+        }
+    };
+
+    // Active use hand in physical left/right coordinates.
+    let use_is_right = pose.item_use_is_offhand == pose.main_arm_left;
+    let head_pitch_rad = pose.head_pitch_deg.to_radians().clamp(-1.05, 1.05);
+
+    // 1. Subtle held-item posture when not actively using an item or swinging that arm.
+    let active_use_w = bow_w.max(block_w).max(eat_w).max(trident_w).max(spyglass_w);
+    let (l_swing, r_swing) = detect_arm_swings(pose);
+    let idle_hold_scale = (1.0 - active_use_w).clamp(0.0, 1.0);
+    if held_r_w > 1e-4 && !r_swing && idle_hold_scale > 1e-4 {
+        let w = held_r_w * idle_hold_scale;
+        if let Some(rua) = hb.right_upper_arm.filter(|&i| i < local_rots.len()) {
+            let q_hold = Quat::from_axis_angle(Vec3::X, -0.14 * w * sign);
+            local_rots[rua] = q_hold.mul(local_rots[rua]).normalize();
+            if let Some(rla) = hb.right_lower_arm.filter(|&i| i < local_rots.len()) {
+                let q_down = lower_arm_down(rua, Some(rla));
+                let flex_axis = q_down.conjugate().rotate_vec3(Vec3::X);
+                local_rots[rla] = Quat::from_axis_angle(flex_axis, -0.18 * w * sign)
+                    .mul(local_rots[rla])
+                    .normalize();
+            }
+        }
+    }
+    if held_l_w > 1e-4 && !l_swing && idle_hold_scale > 1e-4 {
+        let w = held_l_w * idle_hold_scale;
+        if let Some(lua) = hb.left_upper_arm.filter(|&i| i < local_rots.len()) {
+            let q_hold = Quat::from_axis_angle(Vec3::X, -0.14 * w * sign);
+            local_rots[lua] = q_hold.mul(local_rots[lua]).normalize();
+            if let Some(lla) = hb.left_lower_arm.filter(|&i| i < local_rots.len()) {
+                let q_down = lower_arm_down(lua, Some(lla));
+                let flex_axis = q_down.conjugate().rotate_vec3(Vec3::X);
+                local_rots[lla] = Quat::from_axis_angle(flex_axis, -0.18 * w * sign)
+                    .mul(local_rots[lla])
+                    .normalize();
+            }
+        }
+    }
+
+    // 2. Bow / Crossbow draw
+    if bow_w > 1e-4 {
+        let draw_t = (pose.item_use_ticks / 20.0).clamp(0.0, 1.0);
+        let tremor = if draw_t > 0.9 {
+            ((pose.time_sec as f32) * 38.0).sin() * 0.008 * ((draw_t - 0.9) / 0.1)
+        } else {
+            0.0
+        };
+        // The hand holding the 3D bow aims straight forward at crosshair height; opposite hand pulls string.
+        let aim_is_right = use_is_right;
+        let stance_dir = if aim_is_right { 1.0 } else { -1.0 };
+
+        // Side-stance torso twist (+Y twists left, -Y twists right)
+        if let Some(sp) = hb.spine.filter(|&i| i < local_rots.len()) {
+            local_rots[sp] = local_rots[sp]
+                .mul(Quat::from_axis_angle(Vec3::Y, -0.14 * stance_dir * bow_w))
+                .normalize();
+        }
+        if let Some(ch) = hb.chest.filter(|&i| i < local_rots.len()) {
+            local_rots[ch] = local_rots[ch]
+                .mul(Quat::from_axis_angle(Vec3::Y, -0.14 * stance_dir * bow_w))
+                .normalize();
+        }
+        if let Some(hd) = hb.head.filter(|&i| i < local_rots.len()) {
+            local_rots[hd] = local_rots[hd]
+                .mul(Quat::from_axis_angle(Vec3::Y, 0.25 * stance_dir * bow_w))
+                .normalize();
+        }
+
+        let aim_pitch = (-1.48 + head_pitch_rad * 0.85 + tremor) * sign;
+        let aim_yaw = 0.24 * stance_dir;
+        let q_aim = Quat::from_axis_angle(Vec3::Y, aim_yaw)
+            .mul(Quat::from_axis_angle(Vec3::X, aim_pitch));
+
+        let pull_pitch = (-1.18 - 0.22 * draw_t + head_pitch_rad * 0.65 - tremor) * sign;
+        let pull_yaw = -0.34 * stance_dir * (1.0 - 0.35 * draw_t);
+        let pull_spread = -0.22 * stance_dir * draw_t * sign;
+        let q_pull = Quat::from_axis_angle(Vec3::Y, pull_yaw)
+            .mul(Quat::from_axis_angle(Vec3::Z, pull_spread))
+            .mul(Quat::from_axis_angle(Vec3::X, pull_pitch));
+        let pull_elbow = 0.85 + 0.82 * draw_t;
+
+        if aim_is_right {
+            blend_arm_target(
+                hb.right_upper_arm,
+                hb.right_lower_arm,
+                hb.right_hand,
+                q_aim,
+                0.08,
+                Quat::IDENTITY,
+                bow_w,
+                local_rots,
+            );
+            blend_arm_target(
+                hb.left_upper_arm,
+                hb.left_lower_arm,
+                hb.left_hand,
+                q_pull,
+                pull_elbow,
+                Quat::IDENTITY,
+                bow_w,
+                local_rots,
+            );
+        } else {
+            blend_arm_target(
+                hb.left_upper_arm,
+                hb.left_lower_arm,
+                hb.left_hand,
+                q_aim,
+                0.08,
+                Quat::IDENTITY,
+                bow_w,
+                local_rots,
+            );
+            blend_arm_target(
+                hb.right_upper_arm,
+                hb.right_lower_arm,
+                hb.right_hand,
+                q_pull,
+                pull_elbow,
+                Quat::IDENTITY,
+                bow_w,
+                local_rots,
+            );
+        }
+    }
+
+    // 3. Shield Block (supports both main hand and offhand)
+    if block_w > 1e-4 {
+        let shield_is_right = use_is_right;
+        let s_dir = if shield_is_right { 1.0 } else { -1.0 };
+
+        // Slight defensive forward brace on upper torso
+        if let Some(sp) = hb.spine.filter(|&i| i < local_rots.len()) {
+            local_rots[sp] = local_rots[sp]
+                .mul(Quat::from_axis_angle(Vec3::X, 0.10 * block_w * sign))
+                .mul(Quat::from_axis_angle(Vec3::Y, -0.10 * s_dir * block_w))
+                .normalize();
+        }
+        if let Some(ch) = hb.chest.filter(|&i| i < local_rots.len()) {
+            local_rots[ch] = local_rots[ch]
+                .mul(Quat::from_axis_angle(Vec3::X, 0.08 * block_w * sign))
+                .normalize();
+        }
+
+        let q_shield = Quat::from_axis_angle(Vec3::Y, 0.52 * s_dir)
+            .mul(Quat::from_axis_angle(Vec3::Z, -0.16 * s_dir * sign))
+            .mul(Quat::from_axis_angle(Vec3::X, -0.88 * sign));
+        let q_guard = Quat::from_axis_angle(Vec3::Z, 0.12 * s_dir * sign)
+            .mul(Quat::from_axis_angle(Vec3::X, 0.18 * sign));
+
+        if shield_is_right {
+            blend_arm_target(
+                hb.right_upper_arm,
+                hb.right_lower_arm,
+                hb.right_hand,
+                q_shield,
+                1.05,
+                Quat::from_axis_angle(Vec3::Z, 0.25 * sign),
+                block_w,
+                local_rots,
+            );
+            blend_arm_target(
+                hb.left_upper_arm,
+                hb.left_lower_arm,
+                hb.left_hand,
+                q_guard,
+                0.45,
+                Quat::IDENTITY,
+                block_w * 0.75,
+                local_rots,
+            );
+        } else {
+            blend_arm_target(
+                hb.left_upper_arm,
+                hb.left_lower_arm,
+                hb.left_hand,
+                q_shield,
+                1.05,
+                Quat::from_axis_angle(Vec3::Z, -0.25 * sign),
+                block_w,
+                local_rots,
+            );
+            blend_arm_target(
+                hb.right_upper_arm,
+                hb.right_lower_arm,
+                hb.right_hand,
+                q_guard,
+                0.45,
+                Quat::IDENTITY,
+                block_w * 0.75,
+                local_rots,
+            );
+        }
+    }
+
+    // 4. Eat / Drink
+    if eat_w > 1e-4 {
+        let is_drink = pose.item_use_kind == ItemUseKind::Drink;
+        // 4 Hz chew cycle (20 MC ticks/sec => 4 Hz = ticks * 0.2 * TAU)
+        let chew = if !is_drink {
+            (pose.item_use_ticks * 0.2 * std::f32::consts::TAU).sin()
+        } else {
+            0.0
+        };
+        let e_dir = if use_is_right { 1.0 } else { -1.0 };
+        let arm_pitch = if is_drink {
+            -1.32
+        } else {
+            -1.02 + 0.10 * chew
+        };
+        let elbow = if is_drink { 1.28 } else { 1.18 + 0.12 * chew };
+        let q_arm = Quat::from_axis_angle(Vec3::Y, 0.44 * e_dir)
+            .mul(Quat::from_axis_angle(Vec3::Z, -0.10 * e_dir * sign))
+            .mul(Quat::from_axis_angle(Vec3::X, arm_pitch * sign));
+        let q_wrist = Quat::from_axis_angle(Vec3::Z, 0.22 * e_dir * sign);
+
+        if use_is_right {
+            blend_arm_target(
+                hb.right_upper_arm,
+                hb.right_lower_arm,
+                hb.right_hand,
+                q_arm,
+                elbow,
+                q_wrist,
+                eat_w,
+                local_rots,
+            );
+        } else {
+            blend_arm_target(
+                hb.left_upper_arm,
+                hb.left_lower_arm,
+                hb.left_hand,
+                q_arm,
+                elbow,
+                q_wrist,
+                eat_w,
+                local_rots,
+            );
+        }
+
+        if let Some(hd) = hb.head.filter(|&i| i < local_rots.len()) {
+            let head_pitch = if is_drink {
+                -0.18 * eat_w
+            } else {
+                0.05 * chew * eat_w
+            };
+            local_rots[hd] = local_rots[hd]
+                .mul(Quat::from_axis_angle(Vec3::X, head_pitch * sign))
+                .normalize();
+        }
+    }
+
+    // 5. Spyglass
+    if spyglass_w > 1e-4 {
+        let s_dir = if use_is_right { 1.0 } else { -1.0 };
+        let q_arm = Quat::from_axis_angle(Vec3::Y, 0.28 * s_dir)
+            .mul(Quat::from_axis_angle(
+                Vec3::X,
+                (-1.46 + head_pitch_rad * 0.75) * sign,
+            ));
+        if use_is_right {
+            blend_arm_target(
+                hb.right_upper_arm,
+                hb.right_lower_arm,
+                hb.right_hand,
+                q_arm,
+                1.18,
+                Quat::IDENTITY,
+                spyglass_w,
+                local_rots,
+            );
+        } else {
+            blend_arm_target(
+                hb.left_upper_arm,
+                hb.left_lower_arm,
+                hb.left_hand,
+                q_arm,
+                1.18,
+                Quat::IDENTITY,
+                spyglass_w,
+                local_rots,
+            );
+        }
+        if let Some(hd) = hb.head.filter(|&i| i < local_rots.len()) {
+            local_rots[hd] = local_rots[hd]
+                .mul(Quat::from_axis_angle(Vec3::Z, -0.08 * s_dir * spyglass_w * sign))
+                .normalize();
+        }
+    }
+
+    // 6. Trident charge
+    if trident_w > 1e-4 {
+        let charge_t = (pose.item_use_ticks / 12.0).clamp(0.0, 1.0);
+        let t_dir = if use_is_right { 1.0 } else { -1.0 };
+        if let Some(sp) = hb.spine.filter(|&i| i < local_rots.len()) {
+            local_rots[sp] = local_rots[sp]
+                .mul(Quat::from_axis_angle(Vec3::X, -0.10 * charge_t * trident_w * sign))
+                .mul(Quat::from_axis_angle(Vec3::Y, -0.18 * t_dir * charge_t * trident_w))
+                .normalize();
+        }
+        let q_arm = Quat::from_axis_angle(Vec3::Y, -0.22 * t_dir * charge_t)
+            .mul(Quat::from_axis_angle(Vec3::Z, -0.18 * t_dir * sign))
+            .mul(Quat::from_axis_angle(
+                Vec3::X,
+                (-2.40 - 0.25 * charge_t + head_pitch_rad * 0.45) * sign,
+            ));
+        if use_is_right {
+            blend_arm_target(
+                hb.right_upper_arm,
+                hb.right_lower_arm,
+                hb.right_hand,
+                q_arm,
+                0.55 + 0.15 * charge_t,
+                Quat::IDENTITY,
+                trident_w,
+                local_rots,
+            );
+        } else {
+            blend_arm_target(
+                hb.left_upper_arm,
+                hb.left_lower_arm,
+                hb.left_hand,
+                q_arm,
+                0.55 + 0.15 * charge_t,
+                Quat::IDENTITY,
+                trident_w,
+                local_rots,
+            );
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EvaluatedAvatar {
     pub joint_matrices: Vec<[f32; 16]>,
@@ -1103,8 +1650,134 @@ pub struct EvaluatedAvatar {
     pub left_foot_local: [f32; 3],
     /// Right foot position in world-oriented unscaled character space (origin at player feet).
     pub right_foot_local: [f32; 3],
+    /// Right hand grip position in world-oriented unscaled character space (origin at player feet).
+    pub right_hand_pos_local: Option<[f32; 3]>,
+    /// Right hand grip orientation quaternion `[x, y, z, w]` in world space (aligned to MC ThirdPersonRightHand).
+    pub right_hand_rot_world: Option<[f32; 4]>,
+    /// Left hand grip position in world-oriented unscaled character space (origin at player feet).
+    pub left_hand_pos_local: Option<[f32; 3]>,
+    /// Left hand grip orientation quaternion `[x, y, z, w]` in world space (aligned to MC ThirdPersonLeftHand).
+    pub left_hand_rot_world: Option<[f32; 4]>,
     /// Root transform matrix (`translate(0, -min_y, 0) * root_rot`) for mesh bounds sorting.
     pub root_mat: [f32; 16],
+}
+
+/// Extracts rig-independent world-oriented palm grip position & MC-aligned quaternion `[x, y, z, w]`
+/// for a VRM hand from live FK world matrices (`root_mat * world_mats[node]`).
+fn extract_hand_grip(
+    model: &VrmModel,
+    root_mat: Mat4,
+    world_mats: &[Mat4],
+    hand_node: Option<usize>,
+    lower_arm_node: Option<usize>,
+    fingers: crate::vrm::HandBones,
+    is_left: bool,
+) -> (Option<[f32; 3]>, Option<[f32; 4]>) {
+    let Some(h_idx) = hand_node.filter(|&i| i < world_mats.len()) else {
+        return (None, None);
+    };
+    let hand_w = root_mat.mul(world_mats[h_idx]);
+    let hand_pos = hand_w.translation();
+    if !hand_pos.is_finite() {
+        return (None, None);
+    }
+
+    let pos_of = |opt: Option<usize>| -> Option<Vec3> {
+        opt.filter(|&i| i < world_mats.len())
+            .map(|i| root_mat.mul(world_mats[i]).translation())
+            .filter(|p| p.is_finite())
+    };
+    let mid_pos = pos_of(fingers.middle.proximal);
+    let idx_pos = pos_of(fingers.index.proximal);
+    let rng_pos = pos_of(fingers.ring.proximal);
+    let lit_pos = pos_of(fingers.little.proximal);
+
+    // 1. Finger direction `f_axis` (wrist -> knuckles)
+    let mut f_axis = mid_pos
+        .map(|mp| (mp - hand_pos).normalize_or_zero())
+        .unwrap_or(Vec3::ZERO);
+    if f_axis.length_sq() < 1e-6 {
+        let mut sum = Vec3::ZERO;
+        let mut cnt = 0.0;
+        for p in [idx_pos, rng_pos, lit_pos].into_iter().flatten() {
+            sum += p - hand_pos;
+            cnt += 1.0;
+        }
+        if cnt > 0.0 {
+            f_axis = (sum * (1.0 / cnt)).normalize_or_zero();
+        }
+    }
+    if f_axis.length_sq() < 1e-6
+        && let Some(la_pos) = pos_of(lower_arm_node)
+    {
+        f_axis = (hand_pos - la_pos).normalize_or_zero();
+    }
+    if f_axis.length_sq() < 1e-6 {
+        let fallback_f = match (model.version, is_left) {
+            (VrmVersion::Vrm0, true) => Vec3::new(-1.0, 0.0, 0.0),
+            (VrmVersion::Vrm0, false) => Vec3::new(1.0, 0.0, 0.0),
+            (_, true) => Vec3::new(1.0, 0.0, 0.0),
+            (_, false) => Vec3::new(-1.0, 0.0, 0.0),
+        };
+        f_axis = hand_w.transform_dir(fallback_f).normalize_or_zero();
+    }
+    if f_axis.length_sq() < 1e-6 {
+        return (Some(hand_pos.to_array()), None);
+    }
+
+    // 2. Across-knuckle vector `s_axis` (index -> pinky), orthogonalized to `f_axis`
+    let raw_s = match (idx_pos, lit_pos) {
+        (Some(i), Some(l)) => l - i,
+        _ => match (idx_pos, rng_pos) {
+            (Some(i), Some(r)) => r - i,
+            _ => match (mid_pos, lit_pos) {
+                (Some(m), Some(l)) => l - m,
+                _ => {
+                    let fallback_s = match model.version {
+                        VrmVersion::Vrm0 => Vec3::new(0.0, 0.0, 1.0),
+                        VrmVersion::Vrm1 | VrmVersion::GenericGltf => Vec3::new(0.0, 0.0, -1.0),
+                    };
+                    hand_w.transform_dir(fallback_s)
+                }
+            },
+        },
+    };
+    let mut s_axis = (raw_s - f_axis * raw_s.dot(f_axis)).normalize_or_zero();
+    if s_axis.length_sq() < 1e-6 {
+        let up_ref = if f_axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+        s_axis = f_axis.cross(up_ref).normalize_or_zero();
+    }
+
+    // 3. Palm normal `n_palm` & MC-aligned grip basis:
+    //    y_axis = -s_axis (up out of thumb/index), z_axis = -f_axis (-Z points forward along fingers),
+    //    x_axis = y_axis × z_axis (right-handed).
+    let n_palm = if is_left {
+        s_axis.cross(f_axis).normalize_or_zero()
+    } else {
+        f_axis.cross(s_axis).normalize_or_zero()
+    };
+    let y_axis = -s_axis;
+    let z_axis = -f_axis;
+    let x_axis = y_axis.cross(z_axis).normalize_or_zero();
+    let y_ortho = z_axis.cross(x_axis).normalize_or_zero();
+
+    let basis_mat = Mat4::from_cols_array([
+        x_axis.x, x_axis.y, x_axis.z, 0.0,
+        y_ortho.x, y_ortho.y, y_ortho.z, 0.0,
+        z_axis.x, z_axis.y, z_axis.z, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]);
+    let rot_q = basis_mat.rotation_quat().normalize();
+
+    // 4. Palm grip center: midpoint between wrist & middle proximal (or +0.055m along fingers),
+    //    nudged slightly toward the palm interior (+0.022m) so weapon hilts sit inside the fist.
+    let palm_center = if let Some(mp) = mid_pos {
+        hand_pos.lerp(mp, 0.55) + n_palm * 0.022
+    } else {
+        hand_pos + f_axis * 0.055 + n_palm * 0.022
+    };
+
+    (Some(palm_center.to_array()), Some(rot_q.to_array()))
 }
 
 /// Evaluates node local transforms, runs the glTF/VRMA animation controller
@@ -1274,12 +1947,35 @@ pub fn evaluate_avatar(
     let left_foot_local = foot_pos(hb.left_foot);
     let right_foot_local = foot_pos(hb.right_foot);
 
+    let (right_hand_pos_local, right_hand_rot_world) = extract_hand_grip(
+        model,
+        root_mat,
+        world_mats,
+        hb.right_hand,
+        hb.right_lower_arm,
+        hb.right_fingers,
+        false,
+    );
+    let (left_hand_pos_local, left_hand_rot_world) = extract_hand_grip(
+        model,
+        root_mat,
+        world_mats,
+        hb.left_hand,
+        hb.left_lower_arm,
+        hb.left_fingers,
+        true,
+    );
+
     EvaluatedAvatar {
         joint_matrices: palette,
         head_forward: head_forward.to_array(),
         head_right: head_right.to_array(),
         left_foot_local,
         right_foot_local,
+        right_hand_pos_local,
+        right_hand_rot_world,
+        left_hand_pos_local,
+        left_hand_rot_world,
         root_mat: root_mat.to_cols_array(),
     }
 }
@@ -1799,6 +2495,109 @@ pub(crate) fn evaluate_procedural_pose(
         VrmVersion::Vrm0 => -1.0,
         VrmVersion::Vrm1 | VrmVersion::GenericGltf => 1.0,
     };
+
+    // Sleeping supine pose takes priority over locomotion when `sleep_w > 0.01`.
+    let sleep_w = damp.sleep_w.value.clamp(0.0, 1.0);
+    if sleep_w > 0.01 {
+        let hb = model.humanoid;
+        compute_world_matrices(
+            model,
+            local_trans,
+            local_rots,
+            local_scales,
+            hb.head,
+            pose.head_scale,
+            world_mats,
+        );
+        let lower_arm_down = |upper: usize, lower_opt: Option<usize>| -> Quat {
+            let lower_z = lower_opt
+                .map(|la| {
+                    let d = world_mats[la].translation() - world_mats[upper].translation();
+                    let len = d.length();
+                    if len > 1e-4 && d.x.abs() > len * 0.75 {
+                        if d.x < 0.0 { 1.22 } else { -1.22 }
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
+            Quat::from_axis_angle(Vec3::Z, lower_z)
+        };
+
+        if let Some(hips) = hb.hips {
+            let drop_y = (model.rest_hips_y - 0.18).max(0.0) * sleep_w;
+            local_trans[hips].y -= drop_y;
+            local_rots[hips] = local_rots[hips]
+                .mul(Quat::from_axis_angle(
+                    Vec3::X,
+                    -std::f32::consts::FRAC_PI_2 * sleep_w * sign,
+                ))
+                .normalize();
+        }
+        if let Some(hd) = hb.head {
+            local_rots[hd] = local_rots[hd]
+                .mul(Quat::from_axis_angle(Vec3::Y, 0.12 * sleep_w))
+                .mul(Quat::from_axis_angle(Vec3::Z, 0.06 * sleep_w * sign))
+                .normalize();
+        }
+        if let Some(lua) = hb.left_upper_arm {
+            let q_down = lower_arm_down(lua, hb.left_lower_arm);
+            let q_sleep = Quat::from_axis_angle(Vec3::Z, 0.14 * sleep_w * sign)
+                .mul(Quat::from_axis_angle(Vec3::X, -0.06 * sleep_w * sign));
+            local_rots[lua] = q_sleep.mul(q_down.mul(local_rots[lua])).normalize();
+            if let Some(lla) = hb.left_lower_arm {
+                let flex_axis = q_down.conjugate().rotate_vec3(Vec3::X);
+                local_rots[lla] = Quat::from_axis_angle(flex_axis, -0.22 * sleep_w * sign)
+                    .mul(local_rots[lla])
+                    .normalize();
+            }
+        }
+        if let Some(rua) = hb.right_upper_arm {
+            let q_down = lower_arm_down(rua, hb.right_lower_arm);
+            let q_sleep = Quat::from_axis_angle(Vec3::Z, -0.14 * sleep_w * sign)
+                .mul(Quat::from_axis_angle(Vec3::X, -0.06 * sleep_w * sign));
+            local_rots[rua] = q_sleep.mul(q_down.mul(local_rots[rua])).normalize();
+            if let Some(rla) = hb.right_lower_arm {
+                let flex_axis = q_down.conjugate().rotate_vec3(Vec3::X);
+                local_rots[rla] = Quat::from_axis_angle(flex_axis, -0.22 * sleep_w * sign)
+                    .mul(local_rots[rla])
+                    .normalize();
+            }
+        }
+        if let Some(lul) = hb.left_upper_leg {
+            local_rots[lul] = local_rots[lul]
+                .mul(Quat::from_axis_angle(Vec3::Z, 0.04 * sleep_w * sign))
+                .mul(Quat::from_axis_angle(Vec3::X, -0.06 * sleep_w * sign))
+                .normalize();
+        }
+        if let Some(rul) = hb.right_upper_leg {
+            local_rots[rul] = local_rots[rul]
+                .mul(Quat::from_axis_angle(Vec3::Z, -0.04 * sleep_w * sign))
+                .mul(Quat::from_axis_angle(Vec3::X, -0.04 * sleep_w * sign))
+                .normalize();
+        }
+        if let Some(lll) = hb.left_lower_leg {
+            local_rots[lll] = local_rots[lll]
+                .mul(Quat::from_axis_angle(Vec3::X, 0.12 * sleep_w * sign))
+                .normalize();
+        }
+        if let Some(rll) = hb.right_lower_leg {
+            local_rots[rll] = local_rots[rll]
+                .mul(Quat::from_axis_angle(Vec3::X, 0.08 * sleep_w * sign))
+                .normalize();
+        }
+        if let Some(lf) = hb.left_foot {
+            local_rots[lf] = local_rots[lf]
+                .mul(Quat::from_axis_angle(Vec3::X, 0.22 * sleep_w * sign))
+                .normalize();
+        }
+        if let Some(rf) = hb.right_foot {
+            local_rots[rf] = local_rots[rf]
+                .mul(Quat::from_axis_angle(Vec3::X, 0.22 * sleep_w * sign))
+                .normalize();
+        }
+        return;
+    }
 
     // Continuous damped weights for smooth transitions
     let crouch_w = damp.crouch_w.value.clamp(0.0, 1.0);

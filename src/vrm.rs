@@ -820,6 +820,123 @@ pub fn load_vrm_file(path: &std::path::Path) -> Result<VrmModel, String> {
     Ok(model)
 }
 
+fn decode_base64_std(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut buf = [0u8; 4];
+    let mut count = 0usize;
+    let mut pad = 0usize;
+
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            buf[count] = 0;
+            count += 1;
+            pad += 1;
+        } else {
+            if pad > 0 {
+                return None;
+            }
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
+                _ => return None,
+            };
+            buf[count] = val;
+            count += 1;
+        }
+
+        if count == 4 {
+            let n = ((buf[0] as u32) << 18)
+                | ((buf[1] as u32) << 12)
+                | ((buf[2] as u32) << 6)
+                | (buf[3] as u32);
+            out.push(((n >> 16) & 0xFF) as u8);
+            if pad < 2 {
+                out.push(((n >> 8) & 0xFF) as u8);
+            }
+            if pad == 0 {
+                out.push((n & 0xFF) as u8);
+            }
+            count = 0;
+            pad = 0;
+        }
+    }
+
+    if count != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Lightweight extractor that reads only the GLB header, JSON chunk, and BIN chunk
+/// to return the embedded VRM 1.0 (`VRMC_vrm.meta.thumbnailImage`) or VRM 0.x
+/// (`VRM.meta.texture` -> `textures[i].source`) thumbnail image bytes without parsing
+/// meshes, skins, or skeletons.
+pub fn extract_vrm_thumbnail_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    let (root, bin_bytes) = extract_glb_chunks(&bytes).ok()?;
+
+    let ext = root.get("extensions")?;
+    let img_idx = ext
+        .get("VRMC_vrm")
+        .and_then(|v| v.get("meta"))
+        .and_then(|m| m.get("thumbnailImage"))
+        .and_then(JsonValue::as_usize)
+        .or_else(|| {
+            let tex_idx = ext
+                .get("VRM")
+                .and_then(|v| v.get("meta"))
+                .and_then(|m| m.get("texture"))
+                .and_then(JsonValue::as_usize)?;
+            root.get("textures")
+                .and_then(JsonValue::as_array)
+                .and_then(|ts| ts.get(tex_idx))
+                .and_then(|t| t.get("source"))
+                .and_then(JsonValue::as_usize)
+        })?;
+
+    let img = root
+        .get("images")
+        .and_then(JsonValue::as_array)
+        .and_then(|imgs| imgs.get(img_idx))?;
+
+    if let Some(bv_idx) = img.get("bufferView").and_then(JsonValue::as_usize) {
+        let gltf = GltfReader {
+            root: &root,
+            bin: bin_bytes,
+        };
+        if let Some(raw) = gltf.buffer_view_bytes(bv_idx)
+            && !raw.is_empty()
+        {
+            return Some(raw.to_vec());
+        }
+    }
+
+    if let Some(uri) = img.get("uri").and_then(JsonValue::as_str).map(str::trim) {
+        if let Some(after_data) = uri.strip_prefix("data:") {
+            if let Some((meta, payload)) = after_data.split_once(',')
+                && meta.to_ascii_lowercase().contains(";base64")
+            {
+                return decode_base64_std(payload).filter(|b| !b.is_empty());
+            }
+        } else if !uri.is_empty()
+            && !uri.contains("://")
+            && let Some(parent) = path.parent()
+            && let Some(rel_path) = crate::avatar_pack::resolve_safe_rel_path(parent, uri)
+            && rel_path.is_file()
+        {
+            return std::fs::read(rel_path).ok().filter(|b| !b.is_empty());
+        }
+    }
+
+    None
+}
+
 pub(crate) fn extract_glb_chunks(bytes: &[u8]) -> Result<(JsonValue, &[u8]), String> {
     if bytes.len() < 20 {
         return Err("GLB too short".to_owned());

@@ -174,6 +174,7 @@ pub enum AvatarEntry {
         id: String,
         file_name: String,
         path: PathBuf,
+        preview_path: Option<PathBuf>,
     },
     Pack {
         meta: AvatarPackMeta,
@@ -216,10 +217,15 @@ pub fn scan_avatar_entries(dir: &Path) -> Vec<AvatarEntry> {
                 .and_then(|s| s.to_str())
                 .unwrap_or(&file_name)
                 .to_owned();
+            let preview_path = ["png", "jpg", "jpeg"]
+                .into_iter()
+                .map(|ext| dir.join(format!("{id}.{ext}")))
+                .find(|p| p.is_file());
             entries.push(AvatarEntry::SingleFile {
                 id,
                 file_name,
                 path,
+                preview_path,
             });
         } else if path.is_dir() {
             let Some(folder_id) = path
