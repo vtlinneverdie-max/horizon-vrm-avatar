@@ -7,6 +7,7 @@
 pub mod anim;
 pub mod avatar_pack;
 pub mod expression;
+pub mod file_import;
 pub mod gltf_anim;
 pub mod hand_pose;
 pub mod json;
@@ -14,19 +15,42 @@ pub mod look_at;
 pub mod math;
 pub mod render_bridge;
 pub mod spring_bone;
+pub mod ui;
 pub mod vrm;
 
 use mod_api::{
-    ClientHost, ClientSetupEvent, Command, CommandEvent, Flow, Hooks, HumanoidPart,
-    RegisterClientCommandsEvent, RenderPlayerPreEvent, SetPlayerPoseEvent, Text,
+    ClientHost, ClientSetupEvent, Command, CommandEvent, Flow, Hooks, HumanoidPart, InputKeyEvent,
+    KeyAction, KeyConflictContext, KeyRegistration, ModToast, RegisterClientCommandsEvent,
+    Registrar, RegistrationContext, RenderPlayerPreEvent, ScreenFilesDroppedEvent,
+    ScreenMouseButtonPressedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
+    SetPlayerPoseEvent, Text,
 };
 use render_bridge::{FramePlayerState, VanillaPoseSnapshot};
+
+pub const MOD_ID: &str = "horizon_vrm_avatar";
+pub const KEY_MENU_ID: &str = "open_menu";
+pub const KEY_WHEEL_ID: &str = "radial_wheel";
 
 #[derive(Default)]
 pub struct VrmAvatarMod;
 
 #[mod_api::horizon_mod]
 impl Hooks for VrmAvatarMod {
+    fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+        r.register_key_mapping(
+            KeyRegistration::new(KEY_MENU_ID, "key.keyboard.k")
+                .label("VRM 角色選單")
+                .category("VRM Avatar")
+                .context(KeyConflictContext::InGame),
+        );
+        r.register_key_mapping(
+            KeyRegistration::new(KEY_WHEEL_ID, "key.keyboard.v")
+                .label("VRM 表情/動作輪盤 (長按)")
+                .category("VRM Avatar")
+                .context(KeyConflictContext::InGame),
+        );
+    }
+
     fn client_setup(&self, _host: &mut dyn ClientHost, _event: &mut ClientSetupEvent) {
         render_bridge::init();
     }
@@ -42,6 +66,7 @@ impl Hooks for VrmAvatarMod {
         event.commands.push(Command::new("vrm toggle"));
         event.commands.push(Command::new("vrm physics"));
         event.commands.push(Command::new("vrm reload"));
+        event.commands.push(Command::new("vrm open"));
         event.commands.push(Command::new("vrm anim"));
         event.commands.push(Command::new("vrm anim list"));
         event.commands.push(Command::new("vrm anim status"));
@@ -125,6 +150,18 @@ impl Hooks for VrmAvatarMod {
                 }
                 Err(err) => {
                     let _ = host.chat_line(Text::literal(format!("§c[VRM] 重載失敗: {err}")));
+                }
+            },
+            "open" => match render_bridge::open_avatar_dir() {
+                Ok(()) => {
+                    let dir = render_bridge::avatar_dir_path();
+                    let _ = host.chat_line_tagged(
+                        "vrm_status",
+                        Text::literal(format!("§a[VRM] 已開啟角色資料夾: {}", dir.display())),
+                    );
+                }
+                Err(err) => {
+                    let _ = host.chat_line(Text::literal(format!("§c[VRM] {err}")));
                 }
             },
             "anim" => {
@@ -429,5 +466,105 @@ impl Hooks for VrmAvatarMod {
         });
 
         Flow::Cancel
+    }
+
+    fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
+        // Handle active mod screen keys BEFORE checking `host.playing()`, because
+        // `host.playing()` is `false` whenever `Screen::Mod` is open.
+        if host.mod_screen() == Some(MOD_ID) {
+            match ui::active_mode() {
+                ui::ScreenMode::Wheel => {
+                    if event.action == KeyAction::Release
+                        && ui::matches_wheel_trigger_key(event.key)
+                    {
+                        ui::commit_wheel_and_close(host);
+                        return;
+                    }
+                    if event.action == KeyAction::Press
+                        && ui::matches_menu_trigger_key(event.key)
+                    {
+                        ui::open_menu(host, event.key);
+                        return;
+                    }
+                }
+                ui::ScreenMode::Menu => {
+                    if event.action == KeyAction::Press
+                        && (ui::matches_menu_trigger_key(event.key)
+                            || host.key_mapping_matches(
+                                MOD_ID,
+                                KEY_MENU_ID,
+                                event.key,
+                                event.modifiers,
+                            ))
+                    {
+                        host.mod_screen_close(MOD_ID);
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        if !host.playing() {
+            return;
+        }
+
+        if event.action == KeyAction::Press
+            && host.current_screen().is_none()
+            && host.key_mapping_matches(MOD_ID, KEY_MENU_ID, event.key, event.modifiers)
+        {
+            ui::open_menu(host, event.key);
+            return;
+        }
+
+        if event.action == KeyAction::Press
+            && host.current_screen().is_none()
+            && host.key_mapping_matches(MOD_ID, KEY_WHEEL_ID, event.key, event.modifiers)
+        {
+            ui::open_wheel(host, event.key);
+        }
+    }
+
+    fn screen_render_post(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenRenderPostEvent<'_>,
+    ) {
+        ui::on_screen_render_post(host, event);
+    }
+
+    fn screen_mouse_button_pressed_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseButtonPressedPreEvent<'_>,
+    ) -> Flow {
+        ui::on_screen_mouse_pressed(host, event)
+    }
+
+    fn screen_mouse_scrolled_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseScrolledPreEvent<'_>,
+    ) -> Flow {
+        ui::on_screen_mouse_scrolled(host, event)
+    }
+
+    fn screen_files_dropped(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenFilesDroppedEvent<'_>,
+    ) {
+        if host.mod_screen() != Some(MOD_ID) {
+            return;
+        }
+        let report = render_bridge::import_dropped_files(event.paths);
+        if report.is_empty() {
+            return;
+        }
+        let _ = host.add_toast(
+            ModToast::new(Text::literal(report.summary_title()))
+                .description(Text::literal(report.summary_detail()))
+                .token("vrm_import"),
+        );
     }
 }

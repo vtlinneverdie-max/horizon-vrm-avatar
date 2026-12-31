@@ -1581,6 +1581,252 @@ pub fn info_lines() -> Vec<String> {
             s.anim_ctrl.current_state().as_key(),
             s.anim_ctrl.current_source_label()
         ),
-        "§7指令: /vrm list | load <名稱|builtin> | reload | toggle | physics | anim [list|status|play|stop|bind|pack|toggle|reload] | expr [...] | scale | headscale | spring".to_owned(),
+        "§7指令: /vrm list | load <名稱|builtin> | reload | open | toggle | physics | anim [list|status|play|stop|bind|pack|toggle|reload] | expr [...] | scale | headscale | spring".to_owned(),
     ]
+}
+
+// ---------------------------------------------------------------------------
+// UI structured snapshots, drag-and-drop import bridge & folder launchers
+// ---------------------------------------------------------------------------
+
+pub fn avatar_dir_path() -> PathBuf {
+    avatar_dir()
+}
+
+pub fn anim_dir_path() -> PathBuf {
+    anim_dir()
+}
+
+#[derive(Clone, Debug)]
+pub struct UiAvatarItem {
+    pub load_key: String,
+    pub display_name: String,
+    pub is_pack: bool,
+    pub author: Option<String>,
+    pub license: Option<String>,
+    pub description: Option<String>,
+    pub preview_path: Option<PathBuf>,
+    pub anim_count: usize,
+    pub is_active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct UiExprItem {
+    pub name: String,
+    pub weight: f32,
+    pub is_manual: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct UiEmoteItem {
+    pub query: String,
+    pub label: String,
+    pub source_tag: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct UiMenuSnapshot {
+    pub enabled: bool,
+    pub physics_enabled: bool,
+    pub anim_enabled: bool,
+    pub active_load_key: String,
+    pub active_display_name: String,
+    pub scale: f32,
+    pub head_scale: f32,
+    pub active_global_anim_pack: Option<String>,
+    pub global_anim_packs: Vec<String>,
+    pub avatars: Vec<UiAvatarItem>,
+    pub avatar_dir: PathBuf,
+    pub anim_dir: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct UiWheelSnapshot {
+    pub expr_auto: bool,
+    pub expressions: Vec<UiExprItem>,
+    pub emotes: Vec<UiEmoteItem>,
+    pub emote_playing: bool,
+}
+
+fn strip_vrma_ext(file_name: &str) -> String {
+    Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(file_name)
+        .to_owned()
+}
+
+pub fn ui_menu_snapshot() -> UiMenuSnapshot {
+    let Ok(s) = state().lock() else {
+        let av_dir = avatar_dir();
+        let an_dir = anim_dir();
+        return UiMenuSnapshot {
+            enabled: false,
+            physics_enabled: false,
+            anim_enabled: false,
+            active_load_key: String::new(),
+            active_display_name: String::new(),
+            scale: 1.0,
+            head_scale: 1.0,
+            active_global_anim_pack: None,
+            global_anim_packs: Vec::new(),
+            avatars: Vec::new(),
+            avatar_dir: av_dir,
+            anim_dir: an_dir,
+        };
+    };
+
+    let scale = s
+        .scale_override
+        .unwrap_or_else(|| (1.8 / s.model.height_meters).clamp(0.3, 4.0));
+    let active_display_name = if let Some(meta) = &s.active_pack {
+        meta.name.clone()
+    } else if s.model_source == "builtin:procedural" {
+        "內建測試角色".to_owned()
+    } else {
+        s.model_source.clone()
+    };
+
+    let entries = scan_avatar_entries(&s.avatar_dir);
+    let avatars = entries
+        .into_iter()
+        .map(|entry| match entry {
+            AvatarEntry::SingleFile { id, file_name, .. } => {
+                let is_active = s.model_source == file_name;
+                UiAvatarItem {
+                    load_key: file_name,
+                    display_name: id,
+                    is_pack: false,
+                    author: None,
+                    license: None,
+                    description: None,
+                    preview_path: None,
+                    anim_count: 0,
+                    is_active,
+                }
+            }
+            AvatarEntry::Pack {
+                meta,
+                preview_path,
+                anim_count,
+                ..
+            } => {
+                let is_active = s.model_source == meta.id;
+                UiAvatarItem {
+                    load_key: meta.id,
+                    display_name: meta.name,
+                    is_pack: true,
+                    author: meta.author,
+                    license: meta.license,
+                    description: meta.description,
+                    preview_path,
+                    anim_count,
+                    is_active,
+                }
+            }
+        })
+        .collect();
+
+    let global_anim_packs = scan_global_anim_packs(&s.anim_dir)
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+
+    UiMenuSnapshot {
+        enabled: s.enabled,
+        physics_enabled: s.physics_enabled,
+        anim_enabled: s.anim_ctrl.is_enabled(),
+        active_load_key: s.model_source.clone(),
+        active_display_name,
+        scale,
+        head_scale: s.head_scale,
+        active_global_anim_pack: s.active_global_anim_pack.clone(),
+        global_anim_packs,
+        avatars,
+        avatar_dir: s.avatar_dir.clone(),
+        anim_dir: s.anim_dir.clone(),
+    }
+}
+
+pub fn ui_wheel_snapshot() -> UiWheelSnapshot {
+    let Ok(s) = state().lock() else {
+        return UiWheelSnapshot {
+            expr_auto: true,
+            expressions: Vec::new(),
+            emotes: Vec::new(),
+            emote_playing: false,
+        };
+    };
+
+    let active_weights = s.expr_ctrl.current_weights();
+    let expressions = s
+        .model
+        .expressions
+        .iter()
+        .enumerate()
+        .map(|(i, expr)| {
+            let manual = s.expr_ctrl.manual_info(i);
+            let is_manual = manual.is_some();
+            let weight = manual
+                .map(|(w, _)| w)
+                .unwrap_or_else(|| active_weights.get(i).copied().unwrap_or(0.0));
+            UiExprItem {
+                name: expr.name.clone(),
+                weight,
+                is_manual,
+            }
+        })
+        .collect();
+
+    let mut emotes = Vec::with_capacity(
+        s.pack_vrma_lib.clips.len() + s.model.animations.len() + s.global_vrma_lib.clips.len(),
+    );
+    for clip in &s.pack_vrma_lib.clips {
+        emotes.push(UiEmoteItem {
+            query: format!("pack:{}", clip.file_name),
+            label: strip_vrma_ext(&clip.file_name),
+            source_tag: "pack".to_owned(),
+        });
+    }
+    for clip in &s.model.animations {
+        emotes.push(UiEmoteItem {
+            query: format!("glb:{}", clip.name),
+            label: clip.name.clone(),
+            source_tag: "glb".to_owned(),
+        });
+    }
+    for clip in &s.global_vrma_lib.clips {
+        emotes.push(UiEmoteItem {
+            query: format!("global:{}", clip.file_name),
+            label: strip_vrma_ext(&clip.file_name),
+            source_tag: "global".to_owned(),
+        });
+    }
+
+    UiWheelSnapshot {
+        expr_auto: s.expr_ctrl.is_auto_enabled(),
+        expressions,
+        emotes,
+        emote_playing: s.anim_ctrl.is_emote_playing(),
+    }
+}
+
+pub fn import_dropped_files(paths: &[PathBuf]) -> crate::file_import::ImportReport {
+    let report = crate::file_import::import_dropped_paths(paths, &avatar_dir(), &anim_dir());
+    if !report.anims_imported.is_empty() {
+        let _ = reload_animations();
+    }
+    if let Some(ref key) = report.last_avatar_load_key {
+        let _ = load_model(key);
+    }
+    report
+}
+
+pub fn open_avatar_dir() -> Result<(), String> {
+    crate::file_import::open_folder_in_explorer(&avatar_dir())
+}
+
+pub fn open_anim_dir() -> Result<(), String> {
+    crate::file_import::open_folder_in_explorer(&anim_dir())
 }
