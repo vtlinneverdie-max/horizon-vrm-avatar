@@ -5,6 +5,7 @@
 //! CPU Verlet SpringBone physics (skirt, hair, ribbons).
 
 pub mod anim;
+pub mod avatar_pack;
 pub mod expression;
 pub mod gltf_anim;
 pub mod hand_pose;
@@ -43,8 +44,18 @@ impl Hooks for VrmAvatarMod {
         event.commands.push(Command::new("vrm reload"));
         event.commands.push(Command::new("vrm anim"));
         event.commands.push(Command::new("vrm anim list"));
+        event.commands.push(Command::new("vrm anim status"));
         event.commands.push(Command::new("vrm anim toggle"));
         event.commands.push(Command::new("vrm anim reload"));
+        event.commands.push(Command::new("vrm anim stop"));
+        event.commands.push(Command::new("vrm anim play <query:word>"));
+        event.commands.push(Command::new("vrm anim play <query:word> <arg2:word>"));
+        event.commands.push(Command::new(
+            "vrm anim play <query:word> <mode:word> <speed:word>",
+        ));
+        event.commands.push(Command::new("vrm anim bind <state:word> <target:greedy>"));
+        event.commands.push(Command::new("vrm anim pack"));
+        event.commands.push(Command::new("vrm anim pack <name:greedy>"));
         event.commands.push(Command::new("vrm expr"));
         event.commands.push(Command::new("vrm expr list"));
         event.commands.push(Command::new("vrm expr reset"));
@@ -116,31 +127,123 @@ impl Hooks for VrmAvatarMod {
                     let _ = host.chat_line(Text::literal(format!("§c[VRM] 重載失敗: {err}")));
                 }
             },
-            "anim" => match arg.to_ascii_lowercase().as_str() {
-                "" | "list" => {
-                    for line in render_bridge::anim_info_lines() {
-                        let _ = host.chat_line(Text::literal(line));
+            "anim" => {
+                let (anim_sub, anim_rest) = match arg.split_once(' ') {
+                    Some((s, r)) => (s.trim(), r.trim()),
+                    None => (arg.trim(), ""),
+                };
+                match anim_sub.to_ascii_lowercase().as_str() {
+                    "" | "list" => {
+                        for line in render_bridge::anim_info_lines() {
+                            let _ = host.chat_line(Text::literal(line));
+                        }
+                    }
+                    "status" => {
+                        for line in render_bridge::anim_status_lines() {
+                            let _ = host.chat_line(Text::literal(line));
+                        }
+                    }
+                    "toggle" => {
+                        let on = render_bridge::toggle_anim();
+                        let msg = if on {
+                            "§a[VRM] 已開啟 glTF/VRMA 關鍵幀動畫 (無動畫時自動退回程序姿勢)"
+                        } else {
+                            "§e[VRM] 已關閉 glTF/VRMA 關鍵幀動畫 (強制使用程序姿勢)"
+                        };
+                        let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
+                    }
+                    "reload" => {
+                        let msg = render_bridge::reload_animations();
+                        let _ = host.chat_line(Text::literal(format!("§a[VRM] {msg}")));
+                    }
+                    "stop" => {
+                        let msg = render_bridge::stop_emote();
+                        let _ = host.chat_line_tagged(
+                            "vrm_status",
+                            Text::literal(format!("§b[VRM] {msg}")),
+                        );
+                    }
+                    "play" => {
+                        let tokens: Vec<&str> = anim_rest.split_whitespace().collect();
+                        if tokens.is_empty() {
+                            let _ = host.chat_line(Text::literal(
+                                "§e[VRM] 用法: /vrm anim play <檔名關鍵字> [loop|once] [速度]",
+                            ));
+                        } else {
+                            let mut looping = true;
+                            let mut speed = 1.0f32;
+                            let mut end = tokens.len();
+                            if end >= 2
+                                && let Ok(v) = tokens[end - 1].parse::<f32>()
+                            {
+                                speed = v;
+                                end -= 1;
+                            }
+                            if end >= 2 {
+                                match tokens[end - 1].to_ascii_lowercase().as_str() {
+                                    "loop" => {
+                                        looping = true;
+                                        end -= 1;
+                                    }
+                                    "once" => {
+                                        looping = false;
+                                        end -= 1;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let query = tokens[..end].join(" ");
+                            match render_bridge::play_emote(&query, looping, speed) {
+                                Ok(msg) => {
+                                    let _ = host.chat_line_tagged(
+                                        "vrm_status",
+                                        Text::literal(format!("§a[VRM] {msg}")),
+                                    );
+                                }
+                                Err(err) => {
+                                    let _ =
+                                        host.chat_line(Text::literal(format!("§c[VRM] {err}")));
+                                }
+                            }
+                        }
+                    }
+                    "bind" => {
+                        if let Some((state_str, target)) = anim_rest.split_once(' ') {
+                            match render_bridge::bind_anim_state(state_str.trim(), target.trim()) {
+                                Ok(msg) => {
+                                    let _ = host.chat_line_tagged(
+                                        "vrm_status",
+                                        Text::literal(format!("§a[VRM] {msg}")),
+                                    );
+                                }
+                                Err(err) => {
+                                    let _ =
+                                        host.chat_line(Text::literal(format!("§c[VRM] {err}")));
+                                }
+                            }
+                        } else {
+                            let _ = host.chat_line(Text::literal(
+                                "§e[VRM] 用法: /vrm anim bind <狀態名> <檔名關鍵字|procedural>",
+                            ));
+                        }
+                    }
+                    "pack" => match render_bridge::anim_pack_command(anim_rest) {
+                        Ok(lines) => {
+                            for line in lines {
+                                let _ = host.chat_line(Text::literal(line));
+                            }
+                        }
+                        Err(err) => {
+                            let _ = host.chat_line(Text::literal(format!("§c[VRM] {err}")));
+                        }
+                    },
+                    _ => {
+                        let _ = host.chat_line(Text::literal(
+                            "§e[VRM] 用法: /vrm anim [list|status|play|stop|bind|pack|toggle|reload]",
+                        ));
                     }
                 }
-                "toggle" => {
-                    let on = render_bridge::toggle_anim();
-                    let msg = if on {
-                        "§a[VRM] 已開啟 glTF/VRMA 關鍵幀動畫 (無動畫時自動退回程序姿勢)"
-                    } else {
-                        "§e[VRM] 已關閉 glTF/VRMA 關鍵幀動畫 (強制使用程序姿勢)"
-                    };
-                    let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
-                }
-                "reload" => {
-                    let msg = render_bridge::reload_animations();
-                    let _ = host.chat_line(Text::literal(format!("§a[VRM] {msg}")));
-                }
-                _ => {
-                    let _ = host.chat_line(Text::literal(
-                        "§e[VRM] 用法: /vrm anim [list|toggle|reload]",
-                    ));
-                }
-            },
+            }
             "expr" => {
                 if arg.is_empty() || arg.eq_ignore_ascii_case("list") {
                     for line in render_bridge::list_expressions() {

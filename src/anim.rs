@@ -1116,7 +1116,8 @@ pub fn evaluate_avatar(
     model: &VrmModel,
     pose: &PoseInput,
     anim_ctrl: &mut AnimController,
-    vrma_lib: &VrmaLibrary,
+    pack_vrma: &VrmaLibrary,
+    global_vrma: &VrmaLibrary,
     springs: &mut SpringBoneState,
     world_mats: &mut Vec<Mat4>,
     local_rots: &mut Vec<Quat>,
@@ -1131,7 +1132,15 @@ pub fn evaluate_avatar(
 
     // Evaluate glTF / VRMA animation state machine with cross-fade (procedural fallback).
     // This also updates `ProceduralDampState`'s smoothed body yaw and turn-in-place state.
-    anim_ctrl.evaluate(model, vrma_lib, pose, local_trans, local_rots, local_scales);
+    anim_ctrl.evaluate(
+        model,
+        pack_vrma,
+        global_vrma,
+        pose,
+        local_trans,
+        local_rots,
+        local_scales,
+    );
 
     let facing_offset = match model.version {
         VrmVersion::Vrm0 => std::f32::consts::PI,

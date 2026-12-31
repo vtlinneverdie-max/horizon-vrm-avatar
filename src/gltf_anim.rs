@@ -748,6 +748,10 @@ impl AnimOverrideConfig {
 
     pub fn parse_json(text: &str) -> Result<Self, String> {
         let root = JsonValue::parse(text)?;
+        Self::parse_value(&root)
+    }
+
+    pub fn parse_value(root: &JsonValue) -> Result<Self, String> {
         let Some(obj) = root.as_object() else {
             return Err("anim override root must be a JSON object".to_owned());
         };
@@ -848,6 +852,21 @@ impl AnimOverrideConfig {
             }
         }
         Ok(cfg)
+    }
+
+    /// Returns a merged config where fields/states present in `other` override `self`.
+    pub fn merge_with(&self, other: &Self) -> Self {
+        let mut merged = self.clone();
+        if other.cross_fade_sec.is_some() {
+            merged.cross_fade_sec = other.cross_fade_sec;
+        }
+        if other.use_vrma.is_some() {
+            merged.use_vrma = other.use_vrma;
+        }
+        for (&state, ov) in &other.states {
+            merged.states.insert(state, ov.clone());
+        }
+        merged
     }
 }
 
@@ -1044,6 +1063,28 @@ impl VrmaLibrary {
     pub fn load_from_dir(dir: &Path) -> Self {
         let mut files = Vec::new();
         collect_vrma_files(dir, 0, &mut files);
+        Self::load_from_paths(files)
+    }
+
+    /// Loads only `.vrma` files directly inside `dir` (does not recurse into subdirectories).
+    pub fn load_from_dir_flat(dir: &Path) -> Self {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return Self::default();
+        };
+        let files: Vec<PathBuf> = rd
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("vrma"))
+            })
+            .collect();
+        Self::load_from_paths(files)
+    }
+
+    fn load_from_paths(mut files: Vec<PathBuf>) -> Self {
         files.sort();
         let mut clips = Vec::new();
         for path in files {
@@ -1589,10 +1630,13 @@ impl UpperBodyActionLayer {
 // State Machine & 0.15s Cross-Fade Controller
 // ============================================================================
 
+const EMOTE_EXIT_FADE_SEC: f32 = 0.18;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClipSource {
+pub enum ClipSource {
+    PackVrma(usize),
     Embedded(usize),
-    Vrma(usize),
+    GlobalVrma(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1648,6 +1692,10 @@ enum ActiveLayer {
         binding: ResolvedBinding,
         time: f32,
     },
+    Emote {
+        binding: ResolvedBinding,
+        time: f32,
+    },
 }
 
 impl ActiveLayer {
@@ -1655,6 +1703,7 @@ impl ActiveLayer {
         match *self {
             ActiveLayer::Procedural(s) => s,
             ActiveLayer::Clip { state, .. } => state,
+            ActiveLayer::Emote { .. } => AnimState::Idle,
         }
     }
 
@@ -1678,6 +1727,9 @@ pub struct AnimController {
     bindings: [Option<ResolvedBinding>; AnimState::COUNT],
     current_state: AnimState,
     current_layer: ActiveLayer,
+    requested_emote: Option<ResolvedBinding>,
+    emote_retrigger: bool,
+    emote_stop_requested: bool,
     blend_active: bool,
     has_last_pose: bool,
     fade_elapsed: f32,
@@ -1713,7 +1765,8 @@ pub struct AnimController {
     land_timer: f32,
     last_source_label: String,
     active_clip_count: usize,
-    active_vrma_count: usize,
+    active_pack_vrma_count: usize,
+    active_global_vrma_count: usize,
 }
 
 impl Default for AnimController {
@@ -1733,6 +1786,9 @@ impl AnimController {
             bindings: [None; AnimState::COUNT],
             current_state: AnimState::Idle,
             current_layer: ActiveLayer::Procedural(AnimState::Idle),
+            requested_emote: None,
+            emote_retrigger: false,
+            emote_stop_requested: false,
             blend_active: false,
             has_last_pose: false,
             fade_elapsed: 0.0,
@@ -1764,7 +1820,8 @@ impl AnimController {
             land_timer: 0.0,
             last_source_label: "procedural".to_owned(),
             active_clip_count: 0,
-            active_vrma_count: 0,
+            active_pack_vrma_count: 0,
+            active_global_vrma_count: 0,
         }
     }
 
@@ -1814,9 +1871,96 @@ impl AnimController {
         &self.clip_expr_weights
     }
 
+    pub fn is_emote_playing(&self) -> bool {
+        self.requested_emote.is_some() || matches!(self.current_layer, ActiveLayer::Emote { .. })
+    }
+
+    /// Starts an Emote / preview playback from Pack VRMA -> Global VRMA -> Embedded clips.
+    /// Automatically interrupts back to normal locomotion on movement (`horiz_speed > 0.25`),
+    /// jumping, crouching, or taking damage with a smooth `0.18s` cross-fade.
+    pub fn play_emote(
+        &mut self,
+        query: &str,
+        looping: bool,
+        speed: f32,
+        model: &VrmModel,
+        pack_vrma: &VrmaLibrary,
+        global_vrma: &VrmaLibrary,
+    ) -> Result<String, String> {
+        let source = resolve_clip_query_emote(
+            query,
+            model,
+            pack_vrma,
+            global_vrma,
+            self.target_rig.has_humanoid,
+        )?;
+        let spd = if speed.is_finite() {
+            speed.clamp(0.05, 8.0)
+        } else {
+            1.0
+        };
+        let binding = ResolvedBinding::from_source(source, spd, looping);
+        self.requested_emote = Some(binding);
+        self.emote_retrigger = true;
+        self.emote_stop_requested = false;
+        let mode_str = if looping { "loop" } else { "once" };
+        Ok(format!(
+            "{} ({mode_str}, {spd:.2}x)",
+            format_source_with_layer(source, model, pack_vrma, global_vrma)
+        ))
+    }
+
+    /// Stops any active Emote playback with a smooth `0.18s` cross-fade back to normal state.
+    pub fn stop_emote(&mut self) -> bool {
+        if self.requested_emote.is_some() || matches!(self.current_layer, ActiveLayer::Emote { .. }) {
+            self.requested_emote = None;
+            self.emote_retrigger = false;
+            self.emote_stop_requested = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Hot-binds a single `AnimState` to a clip (`pack:`/`glb:`/`global:` or keyword) or `procedural`.
+    pub fn bind_state(
+        &mut self,
+        state: AnimState,
+        target: &str,
+        model: &VrmModel,
+        pack_vrma: &VrmaLibrary,
+        global_vrma: &VrmaLibrary,
+    ) -> Result<String, String> {
+        let trimmed = target.trim();
+        let slot = state as usize;
+        if trimmed.eq_ignore_ascii_case("procedural")
+            || trimmed.eq_ignore_ascii_case("proc")
+            || trimmed.eq_ignore_ascii_case("none")
+        {
+            self.bindings[slot] = None;
+            return Ok(format!("{} -> [Procedural]", state.as_key()));
+        }
+        let source = resolve_clip_query_bind(
+            trimmed,
+            model,
+            pack_vrma,
+            global_vrma,
+            self.target_rig.has_humanoid,
+        )?;
+        self.bindings[slot] = Some(ResolvedBinding::from_source(source, 1.0, state.is_looping()));
+        Ok(format!(
+            "{} -> {}",
+            state.as_key(),
+            format_source_with_layer(source, model, pack_vrma, global_vrma)
+        ))
+    }
+
     pub fn reset(&mut self) {
         self.current_state = AnimState::Idle;
         self.current_layer = ActiveLayer::Procedural(AnimState::Idle);
+        self.requested_emote = None;
+        self.emote_retrigger = false;
+        self.emote_stop_requested = false;
         self.upper_action.reset();
         self.blend_active = false;
         self.has_last_pose = false;
@@ -1838,8 +1982,16 @@ impl AnimController {
         self.last_source_label = "procedural".to_owned();
     }
 
-    /// Recomputes target rig cache and state -> clip bindings for `model` and `vrma_lib`.
-    pub fn rebuild(&mut self, model: &VrmModel, vrma_lib: &VrmaLibrary) {
+    /// Recomputes target rig cache and 3-layer state -> clip bindings:
+    /// Layer 1: Character Pack VRMA (`pack_vrma`) / Embedded `.glb` + `pack.json`/`.anim.json` overrides
+    /// Layer 2: Global VRMA (`global_vrma`)
+    /// Layer 3: Procedural fallback (`None`)
+    pub fn rebuild(
+        &mut self,
+        model: &VrmModel,
+        pack_vrma: &VrmaLibrary,
+        global_vrma: &VrmaLibrary,
+    ) {
         self.target_rig = TargetRigCache::build(model);
         self.upper_mask = UpperBodyMask::build(model);
         self.hand_ctrl.rebuild(model, &self.target_rig.rest_world_mats);
@@ -1854,15 +2006,17 @@ impl AnimController {
                 .and_then(|c| c.use_vrma)
                 .unwrap_or(true);
 
+        let pack_vrma_names: Vec<String> = pack_vrma.clips.iter().map(VrmaClip::match_name).collect();
         let embedded_names: Vec<String> = model.animations.iter().map(|c| c.name.clone()).collect();
-        let vrma_names: Vec<String> = vrma_lib.clips.iter().map(VrmaClip::match_name).collect();
+        let global_vrma_names: Vec<String> =
+            global_vrma.clips.iter().map(VrmaClip::match_name).collect();
         let has_embedded = !model.animations.is_empty();
 
         let mut bindings: [Option<ResolvedBinding>; AnimState::COUNT] = [None; AnimState::COUNT];
         let mut any_embedded_matched = false;
 
         for (slot, state) in AnimState::ALL.iter().copied().enumerate() {
-            // 1. Explicit `<file>.anim.json` override
+            // 1. Explicit `pack.json` / `<file>.anim.json` override
             if let Some(ov) = model
                 .anim_overrides
                 .as_ref()
@@ -1883,28 +2037,31 @@ impl AnimController {
                         }
                     }
                     ClipSelector::Name(name) => {
-                        if let Some(idx) = find_embedded_by_name(&model.animations, name) {
-                            bindings[slot] = Some(ResolvedBinding::from_override(
-                                ClipSource::Embedded(idx),
-                                ov,
-                                state,
-                            ));
-                            any_embedded_matched = true;
-                        } else if use_vrma
-                            && let Some(idx) = vrma_lib.find_by_name(name)
+                        if let Ok(src) =
+                            resolve_clip_query_bind(name, model, pack_vrma, global_vrma, use_vrma)
                         {
-                            bindings[slot] = Some(ResolvedBinding::from_override(
-                                ClipSource::Vrma(idx),
-                                ov,
-                                state,
-                            ));
+                            if matches!(src, ClipSource::Embedded(_)) {
+                                any_embedded_matched = true;
+                            }
+                            bindings[slot] =
+                                Some(ResolvedBinding::from_override(src, ov, state));
                         }
                     }
                 }
                 continue;
             }
 
-            // 2. Embedded `.glb` clip matched by keyword
+            // 2. Layer 1a: Character Pack exclusive `.vrma` matched by keyword
+            if use_vrma && let Some(idx) = best_match_index(&pack_vrma_names, state) {
+                bindings[slot] = Some(ResolvedBinding::from_source(
+                    ClipSource::PackVrma(idx),
+                    1.0,
+                    state.is_looping(),
+                ));
+                continue;
+            }
+
+            // 3. Layer 1b: Embedded `.glb` clip matched by keyword
             if let Some(idx) = best_match_index(&embedded_names, state) {
                 bindings[slot] = Some(ResolvedBinding::from_source(
                     ClipSource::Embedded(idx),
@@ -1915,14 +2072,15 @@ impl AnimController {
                 continue;
             }
 
-            // 3. VRMA clip matched by filename / clip keyword
-            if use_vrma && let Some(idx) = best_match_index(&vrma_names, state) {
+            // 4. Layer 2: Global `.vrma` clip matched by keyword
+            if use_vrma && let Some(idx) = best_match_index(&global_vrma_names, state) {
                 bindings[slot] = Some(ResolvedBinding::from_source(
-                    ClipSource::Vrma(idx),
+                    ClipSource::GlobalVrma(idx),
                     1.0,
                     state.is_looping(),
                 ));
             }
+            // Layer 3: None -> Procedural fallback
         }
 
         // Fallback: if Run has no direct clip, speed up Walk clip by 1.35x.
@@ -1999,49 +2157,80 @@ impl AnimController {
 
         self.bindings = bindings;
         self.active_clip_count = model.animations.len();
-        self.active_vrma_count = if use_vrma { vrma_lib.clips.len() } else { 0 };
+        self.active_pack_vrma_count = if use_vrma { pack_vrma.clips.len() } else { 0 };
+        self.active_global_vrma_count = if use_vrma { global_vrma.clips.len() } else { 0 };
         self.reset();
     }
 
-    pub fn binding_summary_lines(&self, model: &VrmModel, vrma_lib: &VrmaLibrary) -> Vec<String> {
+    pub fn binding_summary_lines(
+        &self,
+        model: &VrmModel,
+        pack_vrma: &VrmaLibrary,
+        global_vrma: &VrmaLibrary,
+    ) -> Vec<String> {
         let mut lines = vec![format!(
-            "§b[VRM] 動畫系統: §f{} §7| §fCross-Fade={:.2}s §7| §f內嵌={} §7| §fVRMA={}",
+            "§b[VRM] 動畫系統: §f{} §7| §fCross-Fade={:.2}s §7| §f專屬VRMA={} §7| §f內嵌={} §7| §f全域VRMA={}",
             if self.enabled { "開" } else { "關" },
             self.cross_fade_sec(),
+            self.active_pack_vrma_count,
             self.active_clip_count,
-            self.active_vrma_count
+            self.active_global_vrma_count
         )];
-        lines.push(format!(
-            "§b[VRM] 狀態: §f{} §7(來源: {})",
-            self.current_state.as_key(),
-            self.last_source_label
-        ));
+        let playing_label = if matches!(self.current_layer, ActiveLayer::Emote { .. }) {
+            format!("emote ({})", self.last_source_label)
+        } else {
+            format!("{} ({})", self.current_state.as_key(), self.last_source_label)
+        };
+        lines.push(format!("§b[VRM] 目前播放: §f{playing_label}"));
         let mut parts = Vec::new();
         for (slot, state) in AnimState::ALL.iter().copied().enumerate() {
             let desc = match self.bindings[slot] {
-                Some(b) => match b.source {
-                    ClipSource::Embedded(i) => {
-                        let n = model
-                            .animations
-                            .get(i)
-                            .map(|c| c.name.as_str())
-                            .unwrap_or("?");
-                        format!("glb:{n}")
-                    }
-                    ClipSource::Vrma(i) => {
-                        let n = vrma_lib
-                            .clips
-                            .get(i)
-                            .map(|c| c.file_name.as_str())
-                            .unwrap_or("?");
-                        format!("vrma:{n}")
-                    }
-                },
+                Some(b) => format_source_short(b.source, model, pack_vrma, global_vrma),
                 None => "proc".to_owned(),
             };
             parts.push(format!("{}={}", state.as_key(), desc));
         }
         lines.push(format!("§7對應: {}", parts.join(" | ")));
+        lines
+    }
+
+    /// Detailed 13-state diagnostic listing showing exact layer (`[Pack]` / `[Embedded]` / `[Global]` / `[Procedural]`).
+    pub fn status_lines(
+        &self,
+        model: &VrmModel,
+        pack_vrma: &VrmaLibrary,
+        global_vrma: &VrmaLibrary,
+    ) -> Vec<String> {
+        let is_emote = matches!(self.current_layer, ActiveLayer::Emote { .. });
+        let mut lines = vec![format!(
+            "§b[VRM] 13 狀態動畫診斷 §7(開關={}, 專屬={}, 內嵌={}, 全域={})",
+            if self.enabled { "開" } else { "關" },
+            self.active_pack_vrma_count,
+            self.active_clip_count,
+            self.active_global_vrma_count
+        )];
+        if is_emote {
+            lines.push(format!("§d▶ 目前正在播放 Emote: §f{}", self.last_source_label));
+        } else {
+            lines.push(format!(
+                "§a▶ 目前狀態: §f{} §7({})",
+                self.current_state.as_key(),
+                self.last_source_label
+            ));
+        }
+        for (slot, state) in AnimState::ALL.iter().copied().enumerate() {
+            let is_cur = !is_emote && self.current_state == state;
+            let prefix = if is_cur { "§a▶ " } else { "§7• " };
+            let target = if !self.enabled {
+                "§8[Procedural] (已停用外部動畫)".to_owned()
+            } else {
+                match self.bindings[slot] {
+                    Some(b) => format_source_with_layer_colored(b.source, model, pack_vrma, global_vrma),
+                    None => "§7[Procedural]".to_owned(),
+                }
+            };
+            lines.push(format!("{prefix}§f{} §7-> {target}", state.as_key()));
+        }
         lines
     }
 
@@ -2207,12 +2396,14 @@ impl AnimController {
         0.35
     }
 
-    /// Evaluates the current animation state with full-skeleton Pose Snapshot Cross-Fade
-    /// (Cubic Ease-Out) into `(local_trans, local_rots, local_scales)`.
+    /// Evaluates the current animation state (or active Emote) with full-skeleton Pose Snapshot
+    /// Cross-Fade (Cubic Ease-Out) into `(local_trans, local_rots, local_scales)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluate(
         &mut self,
         model: &VrmModel,
-        vrma_lib: &VrmaLibrary,
+        pack_vrma: &VrmaLibrary,
+        global_vrma: &VrmaLibrary,
         pose: &PoseInput,
         local_trans: &mut [Vec3],
         local_rots: &mut [Quat],
@@ -2246,139 +2437,222 @@ impl AnimController {
             );
         }
 
-        let (mut next_state, mut next_binding, swinging, just_swung) = self.select_state(pose, dt);
-        // Refine one-shot full-body Attack completion using the actual clip duration.
-        if next_state == AnimState::Attack
-            && let ActiveLayer::Clip {
-                state: AnimState::Attack,
-                binding,
-                time,
-            } = self.current_layer
-        {
-            let dur = clip_duration(binding.source, model, vrma_lib).max(0.15);
-            if time >= dur && !swinging {
-                next_state = if pose.crouching {
-                    AnimState::CrouchIdle
-                } else {
-                    AnimState::Idle
-                };
-                next_binding = if self.enabled {
-                    self.bindings[next_state as usize]
-                } else {
-                    None
-                };
+        // Check Emote playback & auto-interrupt conditions:
+        // Moving (horiz_speed > 0.25), jumping (!on_ground), crouching, hurt/death, or special locomotion.
+        let mut emote_exit_fade = false;
+        let h_speed = if pose.horiz_speed > 1e-4 {
+            pose.horiz_speed
+        } else {
+            self.smoothed_horiz_speed
+        };
+        let emote_interrupted = h_speed > 0.25
+            || !pose.on_ground
+            || pose.crouching
+            || pose.hurt_time > 0
+            || pose.death_time > 0
+            || pose.swimming
+            || pose.gliding
+            || pose.riding;
+
+        if self.emote_stop_requested {
+            self.emote_stop_requested = false;
+            self.requested_emote = None;
+            self.emote_retrigger = false;
+            if matches!(self.current_layer, ActiveLayer::Emote { .. }) {
+                emote_exit_fade = true;
+            }
+        } else if self.requested_emote.is_some() {
+            if emote_interrupted {
+                self.requested_emote = None;
+                self.emote_retrigger = false;
+                if matches!(self.current_layer, ActiveLayer::Emote { .. }) {
+                    emote_exit_fade = true;
+                }
+            } else if let ActiveLayer::Emote { binding, time } = self.current_layer
+                && !self.emote_retrigger
+                && !binding.looping
+            {
+                let dur = clip_duration(binding.source, model, pack_vrma, global_vrma).max(0.05);
+                if time >= dur {
+                    self.requested_emote = None;
+                    emote_exit_fade = true;
+                }
             }
         }
 
-        // Capture mid-attack time if transitioning out of a stationary full-body Attack into
-        // movement, so `UpperBodyActionLayer` seamlessly continues the upper-body slash.
-        let handoff_attack = if next_state != AnimState::Attack {
-            if let ActiveLayer::Clip {
-                state: AnimState::Attack,
-                binding,
-                time,
-            } = self.current_layer
+        let emote_active_binding = self.requested_emote;
+        let (mut next_state, mut next_binding, swinging, just_swung) = self.select_state(pose, dt);
+
+        let mut handoff_attack = None;
+        if let Some(emote_bind) = emote_active_binding {
+            let need_switch = self.emote_retrigger
+                || !matches!(
+                    self.current_layer,
+                    ActiveLayer::Emote { binding, .. } if binding.source == emote_bind.source
+                );
+            self.emote_retrigger = false;
+            if need_switch {
+                let dur = self.cross_fade_sec();
+                if self.has_last_pose && dur > 1e-4 {
+                    self.snap_trans[..n].copy_from_slice(&self.last_trans[..n]);
+                    self.snap_rots[..n].copy_from_slice(&self.last_rots[..n]);
+                    self.snap_scales[..n].copy_from_slice(&self.last_scales[..n]);
+                    self.blend_active = true;
+                    self.fade_elapsed = 0.0;
+                    self.fade_duration = dur;
+                } else {
+                    self.blend_active = false;
+                    self.fade_elapsed = 0.0;
+                    self.fade_duration = dur;
+                }
+                self.current_layer = ActiveLayer::Emote {
+                    binding: emote_bind,
+                    time: 0.0,
+                };
+            }
+            if let ActiveLayer::Emote { binding, time } = &mut self.current_layer {
+                *time += dt * binding.speed;
+            }
+            self.clip_speed_scale = 1.0;
+        } else {
+            // Refine one-shot full-body Attack completion using the actual clip duration.
+            if next_state == AnimState::Attack
+                && let ActiveLayer::Clip {
+                    state: AnimState::Attack,
+                    binding,
+                    time,
+                } = self.current_layer
             {
-                let dur = clip_duration(binding.source, model, vrma_lib).max(0.15);
-                if time < dur {
-                    Some((binding, time))
+                let dur = clip_duration(binding.source, model, pack_vrma, global_vrma).max(0.15);
+                if time >= dur && !swinging {
+                    next_state = if pose.crouching {
+                        AnimState::CrouchIdle
+                    } else {
+                        AnimState::Idle
+                    };
+                    next_binding = if self.enabled {
+                        self.bindings[next_state as usize]
+                    } else {
+                        None
+                    };
+                }
+            }
+
+            // Capture mid-attack time if transitioning out of a stationary full-body Attack into
+            // movement, so `UpperBodyActionLayer` seamlessly continues the upper-body slash.
+            handoff_attack = if next_state != AnimState::Attack {
+                if let ActiveLayer::Clip {
+                    state: AnimState::Attack,
+                    binding,
+                    time,
+                } = self.current_layer
+                {
+                    let dur = clip_duration(binding.source, model, pack_vrma, global_vrma).max(0.15);
+                    if time < dur {
+                        Some((binding, time))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             } else {
                 None
-            }
-        } else {
-            None
-        };
-
-        self.current_state = next_state;
-
-        let retrigger_attack = next_state == AnimState::Attack
-            && matches!(
-                self.current_layer,
-                ActiveLayer::Clip {
-                    state: AnimState::Attack,
-                    binding,
-                    time,
-                } if time >= clip_duration(binding.source, model, vrma_lib).max(0.15)
-            );
-
-        if !self.current_layer.matches_target(next_state, next_binding) || retrigger_attack {
-            let prev_state = self.current_layer.state();
-            let dur = self
-                .cross_fade_override
-                .unwrap_or_else(|| transition_duration(prev_state, next_state));
-            if self.has_last_pose && dur > 1e-4 {
-                // Always snapshot the actual final blended pose from the previous frame,
-                // so mid-fade interrupts (e.g. rapid crouch spam) never snap back to rest pose.
-                self.snap_trans[..n].copy_from_slice(&self.last_trans[..n]);
-                self.snap_rots[..n].copy_from_slice(&self.last_rots[..n]);
-                self.snap_scales[..n].copy_from_slice(&self.last_scales[..n]);
-                self.blend_active = true;
-                self.fade_elapsed = 0.0;
-                self.fade_duration = dur;
-            } else {
-                self.blend_active = false;
-                self.fade_elapsed = 0.0;
-                self.fade_duration = dur;
-            }
-            self.current_layer = match next_binding {
-                Some(binding) => ActiveLayer::Clip {
-                    state: next_state,
-                    binding,
-                    time: 0.0,
-                },
-                None => ActiveLayer::Procedural(next_state),
             };
-        }
 
-        // Advance playback timer for clip layers with locomotion speed sync & backward detection.
-        if let ActiveLayer::Clip {
-            state,
-            binding,
-            time,
-        } = &mut self.current_layer
-        {
-            let ref_speed = match *state {
-                AnimState::Walk => Some(4.3f32),
-                AnimState::Run => Some(5.6f32),
-                AnimState::CrouchWalk => Some(1.3f32),
-                _ => None,
-            };
-            if let Some(ref_spd) = ref_speed {
-                let h = if pose.horiz_speed > 1e-4 {
-                    pose.horiz_speed
+            self.current_state = next_state;
+
+            let retrigger_attack = next_state == AnimState::Attack
+                && matches!(
+                    self.current_layer,
+                    ActiveLayer::Clip {
+                        state: AnimState::Attack,
+                        binding,
+                        time,
+                    } if time >= clip_duration(binding.source, model, pack_vrma, global_vrma).max(0.15)
+                );
+
+            if !self.current_layer.matches_target(next_state, next_binding) || retrigger_attack {
+                let prev_state = self.current_layer.state();
+                let dur = if emote_exit_fade {
+                    EMOTE_EXIT_FADE_SEC
                 } else {
-                    self.smoothed_horiz_speed
+                    self.cross_fade_override
+                        .unwrap_or_else(|| transition_duration(prev_state, next_state))
                 };
-                let target_scale = if h > 1e-4 {
-                    (h / ref_spd).clamp(0.45, 1.75)
+                if self.has_last_pose && dur > 1e-4 {
+                    // Always snapshot the actual final blended pose from the previous frame,
+                    // so mid-fade interrupts (e.g. rapid crouch spam) never snap back to rest pose.
+                    self.snap_trans[..n].copy_from_slice(&self.last_trans[..n]);
+                    self.snap_rots[..n].copy_from_slice(&self.last_rots[..n]);
+                    self.snap_scales[..n].copy_from_slice(&self.last_scales[..n]);
+                    self.blend_active = true;
+                    self.fade_elapsed = 0.0;
+                    self.fade_duration = dur;
                 } else {
-                    1.0
+                    self.blend_active = false;
+                    self.fade_elapsed = 0.0;
+                    self.fade_duration = dur;
+                }
+                self.current_layer = match next_binding {
+                    Some(binding) => ActiveLayer::Clip {
+                        state: next_state,
+                        binding,
+                        time: 0.0,
+                    },
+                    None => ActiveLayer::Procedural(next_state),
                 };
-                let alpha = (dt / 0.10).clamp(0.05, 0.5);
-                self.clip_speed_scale += (target_scale - self.clip_speed_scale) * alpha;
-                let rate = binding.speed * self.clip_speed_scale;
-                if pose.local_vel[1] < -0.25 {
-                    *time -= dt * rate;
+            }
+
+            // Advance playback timer for clip layers with locomotion speed sync & backward detection.
+            if let ActiveLayer::Clip {
+                state,
+                binding,
+                time,
+            } = &mut self.current_layer
+            {
+                let ref_speed = match *state {
+                    AnimState::Walk => Some(4.3f32),
+                    AnimState::Run => Some(5.6f32),
+                    AnimState::CrouchWalk => Some(1.3f32),
+                    _ => None,
+                };
+                if let Some(ref_spd) = ref_speed {
+                    let h = if pose.horiz_speed > 1e-4 {
+                        pose.horiz_speed
+                    } else {
+                        self.smoothed_horiz_speed
+                    };
+                    let target_scale = if h > 1e-4 {
+                        (h / ref_spd).clamp(0.45, 1.75)
+                    } else {
+                        1.0
+                    };
+                    let alpha = (dt / 0.10).clamp(0.05, 0.5);
+                    self.clip_speed_scale += (target_scale - self.clip_speed_scale) * alpha;
+                    let rate = binding.speed * self.clip_speed_scale;
+                    if pose.local_vel[1] < -0.25 {
+                        *time -= dt * rate;
+                    } else {
+                        *time += dt * rate;
+                    }
                 } else {
-                    *time += dt * rate;
+                    self.clip_speed_scale = 1.0;
+                    *time += dt * binding.speed;
                 }
             } else {
                 self.clip_speed_scale = 1.0;
-                *time += dt * binding.speed;
             }
-        } else {
-            self.clip_speed_scale = 1.0;
         }
 
-        // === Layer 1 (Base Layer): Evaluate Procedural / .vrma / embedded .glb ===
-        self.last_source_label = format_layer_label(self.current_layer, model, vrma_lib);
+        // === Layer 1 (Base Layer): Evaluate Procedural / .vrma / embedded .glb / Emote ===
+        self.last_source_label =
+            format_layer_label(self.current_layer, model, pack_vrma, global_vrma);
         evaluate_layer(
             self.current_layer,
             model,
-            vrma_lib,
+            pack_vrma,
+            global_vrma,
             &self.target_rig,
             pose,
             &self.proc_damp,
@@ -2392,15 +2666,17 @@ impl AnimController {
         sample_clip_expressions(
             self.current_layer,
             model,
-            vrma_lib,
+            pack_vrma,
+            global_vrma,
             &mut self.scratch_weights,
             &mut self.clip_expr_weights,
         );
 
         // === Layer 2 (Additive Micro-Motion Layer): Breathing + Inertia / Impact Overlay ===
+        let is_emote = matches!(self.current_layer, ActiveLayer::Emote { .. });
         let disable_overlays = matches!(
             self.current_layer,
-            ActiveLayer::Clip { binding, .. } if binding.disable_overlays
+            ActiveLayer::Clip { binding, .. } | ActiveLayer::Emote { binding, .. } if binding.disable_overlays
         );
         if !disable_overlays {
             let breath_scale = match self.current_layer {
@@ -2413,22 +2689,24 @@ impl AnimController {
                         1.0
                     }
                 }
-                ActiveLayer::Clip { .. } => 0.65,
+                ActiveLayer::Clip { .. } | ActiveLayer::Emote { .. } => 0.65,
             };
             apply_breathing_overlay(model, &self.proc_damp, breath_scale, local_rots);
 
-            let inertia_scale = match self.current_layer {
-                ActiveLayer::Procedural(_) => 1.0,
-                ActiveLayer::Clip { .. } => 0.72,
-            };
-            apply_inertia_and_impact_overlay(
-                model,
-                &self.proc_damp,
-                pose,
-                inertia_scale,
-                local_rots,
-                local_trans,
-            );
+            if !is_emote {
+                let inertia_scale = match self.current_layer {
+                    ActiveLayer::Procedural(_) => 1.0,
+                    ActiveLayer::Clip { .. } | ActiveLayer::Emote { .. } => 0.72,
+                };
+                apply_inertia_and_impact_overlay(
+                    model,
+                    &self.proc_damp,
+                    pose,
+                    inertia_scale,
+                    local_rots,
+                    local_trans,
+                );
+            }
         }
 
         // Update Upper-Body Action Layer state & blend weight (0.06s fade-in, 0.12s fade-out).
@@ -2444,7 +2722,7 @@ impl AnimController {
                 ..
             }
         );
-        if is_full_body_attack || pose.gliding {
+        if is_emote || is_full_body_attack || pose.gliding {
             self.upper_action.active = false;
             self.upper_action.weight = 0.0;
             self.upper_action.clip = None;
@@ -2460,7 +2738,7 @@ impl AnimController {
                 self.upper_action.time = 0.0;
             } else if self.upper_action.active && self.upper_action.clip.is_some() {
                 self.upper_action.time += dt * atk_bind.speed;
-                let dur = clip_duration(atk_bind.source, model, vrma_lib).max(0.15);
+                let dur = clip_duration(atk_bind.source, model, pack_vrma, global_vrma).max(0.15);
                 if self.upper_action.time >= dur {
                     if swinging {
                         self.upper_action.time = 0.0;
@@ -2508,7 +2786,8 @@ impl AnimController {
                 evaluate_layer(
                     atk_layer,
                     model,
-                    vrma_lib,
+                    pack_vrma,
+                    global_vrma,
                     &self.target_rig,
                     pose,
                     &self.proc_damp,
@@ -2525,7 +2804,8 @@ impl AnimController {
                     }
                 }
                 if self.upper_action.weight > 0.5 {
-                    let (ul, ur) = layer_has_finger_rotation_tracks(atk_layer, model, vrma_lib);
+                    let (ul, ur) =
+                        layer_has_finger_rotation_tracks(atk_layer, model, pack_vrma, global_vrma);
                     upper_has_left_fingers = ul;
                     upper_has_right_fingers = ur;
                 }
@@ -2536,7 +2816,7 @@ impl AnimController {
 
         // === Layer 3 (Hand & Eye Layer): Independent Hand Pose + Cross-Fade + Eye Look-At ===
         let (clip_has_left_fingers, clip_has_right_fingers) =
-            layer_has_finger_rotation_tracks(self.current_layer, model, vrma_lib);
+            layer_has_finger_rotation_tracks(self.current_layer, model, pack_vrma, global_vrma);
         self.hand_ctrl.apply(
             pose.time_sec,
             !(clip_has_left_fingers || upper_has_left_fingers),
@@ -2589,22 +2869,119 @@ fn push_or_max_expr(out: &mut Vec<(StandardExpression, f32)>, kind: StandardExpr
     }
 }
 
+/// Resolves a clip query for state binding (Layer 1 Pack -> Layer 1 Embedded -> Layer 2 Global).
+/// Supports optional explicit prefixes: `pack:`, `glb:`, `global:`, `vrma:`.
+fn resolve_clip_query_bind(
+    query: &str,
+    model: &VrmModel,
+    pack_vrma: &VrmaLibrary,
+    global_vrma: &VrmaLibrary,
+    allow_vrma: bool,
+) -> Result<ClipSource, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("請輸入動作名稱或檔名關鍵字".to_owned());
+    }
+    let ql = q.to_ascii_lowercase();
+    if let Some(sub) = q.get(5..).filter(|_| ql.starts_with("pack:")) {
+        if !allow_vrma {
+            return Err("目前模型非 Humanoid，無法套用 VRMA 動作".to_owned());
+        }
+        return pack_vrma
+            .find_by_name(sub)
+            .map(ClipSource::PackVrma)
+            .ok_or_else(|| format!("在角色專屬動作中找不到 '{sub}'"));
+    }
+    if let Some(sub) = q.get(4..).filter(|_| ql.starts_with("glb:")) {
+        return find_embedded_by_name(&model.animations, sub)
+            .map(ClipSource::Embedded)
+            .ok_or_else(|| format!("在模型內嵌動畫中找不到 '{sub}'"));
+    }
+    if let Some(sub) = q.get(7..).filter(|_| ql.starts_with("global:")) {
+        if !allow_vrma {
+            return Err("目前模型非 Humanoid，無法套用 VRMA 動作".to_owned());
+        }
+        return global_vrma
+            .find_by_name(sub)
+            .map(ClipSource::GlobalVrma)
+            .ok_or_else(|| format!("在全域動作庫中找不到 '{sub}'"));
+    }
+    if allow_vrma && let Some(idx) = pack_vrma.find_by_name(q) {
+        return Ok(ClipSource::PackVrma(idx));
+    }
+    if let Some(idx) = find_embedded_by_name(&model.animations, q) {
+        return Ok(ClipSource::Embedded(idx));
+    }
+    if allow_vrma && let Some(idx) = global_vrma.find_by_name(q) {
+        return Ok(ClipSource::GlobalVrma(idx));
+    }
+    Err(format!(
+        "找不到動作 '{q}' (已搜尋角色專屬/內嵌/全域動作庫，輸入 /vrm anim list 查看可用動作)"
+    ))
+}
+
+/// Resolves a clip query for `/vrm anim play` (Pack VRMA -> Global VRMA -> Embedded).
+fn resolve_clip_query_emote(
+    query: &str,
+    model: &VrmModel,
+    pack_vrma: &VrmaLibrary,
+    global_vrma: &VrmaLibrary,
+    allow_vrma: bool,
+) -> Result<ClipSource, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("請輸入動作檔名關鍵字".to_owned());
+    }
+    let ql = q.to_ascii_lowercase();
+    if ql.starts_with("pack:") || ql.starts_with("glb:") || ql.starts_with("global:") {
+        return resolve_clip_query_bind(q, model, pack_vrma, global_vrma, allow_vrma);
+    }
+    if allow_vrma && let Some(idx) = pack_vrma.find_by_name(q) {
+        return Ok(ClipSource::PackVrma(idx));
+    }
+    if allow_vrma && let Some(idx) = global_vrma.find_by_name(q) {
+        return Ok(ClipSource::GlobalVrma(idx));
+    }
+    if let Some(idx) = find_embedded_by_name(&model.animations, q) {
+        return Ok(ClipSource::Embedded(idx));
+    }
+    Err(format!(
+        "找不到動作 '{q}' (輸入 /vrm anim list 查看可用動作)"
+    ))
+}
+
+fn resolve_vrma_clip<'a>(
+    source: ClipSource,
+    pack_vrma: &'a VrmaLibrary,
+    global_vrma: &'a VrmaLibrary,
+) -> Option<&'a VrmaClip> {
+    match source {
+        ClipSource::PackVrma(idx) => pack_vrma.clips.get(idx),
+        ClipSource::GlobalVrma(idx) => global_vrma.clips.get(idx),
+        ClipSource::Embedded(_) => None,
+    }
+}
+
 /// Samples expression weight tracks from an active `.vrma` (`VRMC_vrm_animation.expressions`)
 /// or embedded `.glb` (`weights` channel). Leaves `out` empty with zero allocation when absent.
 fn sample_clip_expressions(
     layer: ActiveLayer,
     model: &VrmModel,
-    vrma_lib: &VrmaLibrary,
+    pack_vrma: &VrmaLibrary,
+    global_vrma: &VrmaLibrary,
     scratch_weights: &mut Vec<f32>,
     out: &mut Vec<(StandardExpression, f32)>,
 ) {
     out.clear();
-    let ActiveLayer::Clip { binding, time, .. } = layer else {
-        return;
+    let (binding, time) = match layer {
+        ActiveLayer::Clip { binding, time, .. } | ActiveLayer::Emote { binding, time } => {
+            (binding, time)
+        }
+        ActiveLayer::Procedural(_) => return,
     };
     match binding.source {
-        ClipSource::Vrma(idx) => {
-            let Some(vrma) = vrma_lib.clips.get(idx) else {
+        ClipSource::PackVrma(_) | ClipSource::GlobalVrma(_) => {
+            let Some(vrma) = resolve_vrma_clip(binding.source, pack_vrma, global_vrma) else {
                 return;
             };
             if vrma.expression_nodes.is_empty() {
@@ -2695,95 +3072,189 @@ fn find_embedded_by_name(clips: &[GltfClip], query: &str) -> Option<usize> {
     clips.iter().position(|c| c.name.to_lowercase().contains(&ql))
 }
 
-fn clip_duration(source: ClipSource, model: &VrmModel, vrma_lib: &VrmaLibrary) -> f32 {
+fn clip_duration(
+    source: ClipSource,
+    model: &VrmModel,
+    pack_vrma: &VrmaLibrary,
+    global_vrma: &VrmaLibrary,
+) -> f32 {
     match source {
         ClipSource::Embedded(i) => model.animations.get(i).map_or(0.0, |c| c.duration),
-        ClipSource::Vrma(i) => vrma_lib.clips.get(i).map_or(0.0, |c| c.clip.duration),
+        ClipSource::PackVrma(i) => pack_vrma.clips.get(i).map_or(0.0, |c| c.clip.duration),
+        ClipSource::GlobalVrma(i) => global_vrma.clips.get(i).map_or(0.0, |c| c.clip.duration),
     }
 }
 
-fn format_layer_label(layer: ActiveLayer, model: &VrmModel, vrma_lib: &VrmaLibrary) -> String {
+fn format_source_short(
+    source: ClipSource,
+    model: &VrmModel,
+    pack_vrma: &VrmaLibrary,
+    global_vrma: &VrmaLibrary,
+) -> String {
+    match source {
+        ClipSource::PackVrma(i) => {
+            let n = pack_vrma
+                .clips
+                .get(i)
+                .map_or("?", |c| c.file_name.as_str());
+            format!("pack:{n}")
+        }
+        ClipSource::Embedded(i) => {
+            let n = model.animations.get(i).map_or("?", |c| c.name.as_str());
+            format!("glb:{n}")
+        }
+        ClipSource::GlobalVrma(i) => {
+            let n = global_vrma
+                .clips
+                .get(i)
+                .map_or("?", |c| c.file_name.as_str());
+            format!("global:{n}")
+        }
+    }
+}
+
+fn format_source_with_layer(
+    source: ClipSource,
+    model: &VrmModel,
+    pack_vrma: &VrmaLibrary,
+    global_vrma: &VrmaLibrary,
+) -> String {
+    match source {
+        ClipSource::PackVrma(i) => {
+            if let Some(c) = pack_vrma.clips.get(i) {
+                format!("[Pack] {} ({:.2}s)", c.file_name, c.clip.duration)
+            } else {
+                "[Pack] ?".to_owned()
+            }
+        }
+        ClipSource::Embedded(i) => {
+            if let Some(c) = model.animations.get(i) {
+                format!("[Embedded] {} ({:.2}s)", c.name, c.duration)
+            } else {
+                "[Embedded] ?".to_owned()
+            }
+        }
+        ClipSource::GlobalVrma(i) => {
+            if let Some(c) = global_vrma.clips.get(i) {
+                format!("[Global] {} ({:.2}s)", c.file_name, c.clip.duration)
+            } else {
+                "[Global] ?".to_owned()
+            }
+        }
+    }
+}
+
+fn format_source_with_layer_colored(
+    source: ClipSource,
+    model: &VrmModel,
+    pack_vrma: &VrmaLibrary,
+    global_vrma: &VrmaLibrary,
+) -> String {
+    match source {
+        ClipSource::PackVrma(i) => {
+            if let Some(c) = pack_vrma.clips.get(i) {
+                format!("§e[Pack] §f{} §7({:.2}s)", c.file_name, c.clip.duration)
+            } else {
+                "§e[Pack] §f?".to_owned()
+            }
+        }
+        ClipSource::Embedded(i) => {
+            if let Some(c) = model.animations.get(i) {
+                format!("§b[Embedded] §f{} §7({:.2}s)", c.name, c.duration)
+            } else {
+                "§b[Embedded] §f?".to_owned()
+            }
+        }
+        ClipSource::GlobalVrma(i) => {
+            if let Some(c) = global_vrma.clips.get(i) {
+                format!("§a[Global] §f{} §7({:.2}s)", c.file_name, c.clip.duration)
+            } else {
+                "§a[Global] §f?".to_owned()
+            }
+        }
+    }
+}
+
+fn format_layer_label(
+    layer: ActiveLayer,
+    model: &VrmModel,
+    pack_vrma: &VrmaLibrary,
+    global_vrma: &VrmaLibrary,
+) -> String {
     match layer {
         ActiveLayer::Procedural(_) => "procedural".to_owned(),
-        ActiveLayer::Clip { binding, .. } => match binding.source {
-            ClipSource::Embedded(i) => {
-                let n = model.animations.get(i).map_or("?", |c| c.name.as_str());
-                format!("glb:{n}")
-            }
-            ClipSource::Vrma(i) => {
-                let n = vrma_lib
-                    .clips
-                    .get(i)
-                    .map_or("?", |c| c.file_name.as_str());
-                format!("vrma:{n}")
-            }
-        },
+        ActiveLayer::Clip { binding, .. } => {
+            format_source_with_layer(binding.source, model, pack_vrma, global_vrma)
+        }
+        ActiveLayer::Emote { binding, .. } => format!(
+            "[Emote] {}",
+            format_source_with_layer(binding.source, model, pack_vrma, global_vrma)
+        ),
     }
 }
 
 fn layer_has_finger_rotation_tracks(
     layer: ActiveLayer,
     model: &VrmModel,
-    vrma_lib: &VrmaLibrary,
+    pack_vrma: &VrmaLibrary,
+    global_vrma: &VrmaLibrary,
 ) -> (bool, bool) {
-    match layer {
-        ActiveLayer::Procedural(_) => (false, false),
-        ActiveLayer::Clip { binding, .. } => match binding.source {
-            ClipSource::Embedded(idx) => {
-                let Some(clip) = model.animations.get(idx) else {
-                    return (false, false);
-                };
-                let mut has_left = false;
-                let mut has_right = false;
-                for ch in &clip.channels {
-                    if !matches!(ch.values, TrackValues::Rotation(_)) {
-                        continue;
-                    }
-                    if !has_left && hand_bones_contains(model.humanoid.left_fingers, ch.target_node)
-                    {
+    let binding = match layer {
+        ActiveLayer::Procedural(_) => return (false, false),
+        ActiveLayer::Clip { binding, .. } | ActiveLayer::Emote { binding, .. } => binding,
+    };
+    match binding.source {
+        ClipSource::Embedded(idx) => {
+            let Some(clip) = model.animations.get(idx) else {
+                return (false, false);
+            };
+            let mut has_left = false;
+            let mut has_right = false;
+            for ch in &clip.channels {
+                if !matches!(ch.values, TrackValues::Rotation(_)) {
+                    continue;
+                }
+                if !has_left && hand_bones_contains(model.humanoid.left_fingers, ch.target_node) {
+                    has_left = true;
+                }
+                if !has_right && hand_bones_contains(model.humanoid.right_fingers, ch.target_node) {
+                    has_right = true;
+                }
+                if has_left && has_right {
+                    break;
+                }
+            }
+            (has_left, has_right)
+        }
+        ClipSource::PackVrma(_) | ClipSource::GlobalVrma(_) => {
+            let Some(vrma) = resolve_vrma_clip(binding.source, pack_vrma, global_vrma) else {
+                return (false, false);
+            };
+            let mut has_left = false;
+            let mut has_right = false;
+            for (name, &src_node) in &vrma.humanoid_nodes {
+                let is_left = is_left_finger_bone_name(name);
+                let is_right = !is_left && is_right_finger_bone_name(name);
+                if (!is_left || has_left) && (!is_right || has_right) {
+                    continue;
+                }
+                let has_rot = vrma.clip.channels.iter().any(|ch| {
+                    ch.target_node == src_node
+                        && matches!(ch.values, TrackValues::Rotation(_))
+                });
+                if has_rot {
+                    if is_left {
                         has_left = true;
-                    }
-                    if !has_right
-                        && hand_bones_contains(model.humanoid.right_fingers, ch.target_node)
-                    {
+                    } else {
                         has_right = true;
                     }
-                    if has_left && has_right {
-                        break;
-                    }
                 }
-                (has_left, has_right)
-            }
-            ClipSource::Vrma(idx) => {
-                let Some(vrma) = vrma_lib.clips.get(idx) else {
-                    return (false, false);
-                };
-                let mut has_left = false;
-                let mut has_right = false;
-                for (name, &src_node) in &vrma.humanoid_nodes {
-                    let is_left = is_left_finger_bone_name(name);
-                    let is_right = !is_left && is_right_finger_bone_name(name);
-                    if (!is_left || has_left) && (!is_right || has_right) {
-                        continue;
-                    }
-                    let has_rot = vrma.clip.channels.iter().any(|ch| {
-                        ch.target_node == src_node
-                            && matches!(ch.values, TrackValues::Rotation(_))
-                    });
-                    if has_rot {
-                        if is_left {
-                            has_left = true;
-                        } else {
-                            has_right = true;
-                        }
-                    }
-                    if has_left && has_right {
-                        break;
-                    }
+                if has_left && has_right {
+                    break;
                 }
-                (has_left, has_right)
             }
-        },
+            (has_left, has_right)
+        }
     }
 }
 
@@ -2791,7 +3262,8 @@ fn layer_has_finger_rotation_tracks(
 fn evaluate_layer(
     layer: ActiveLayer,
     model: &VrmModel,
-    vrma_lib: &VrmaLibrary,
+    pack_vrma: &VrmaLibrary,
+    global_vrma: &VrmaLibrary,
     target_rig: &TargetRigCache,
     pose: &PoseInput,
     proc_damp: &ProceduralDampState,
@@ -2817,49 +3289,96 @@ fn evaluate_layer(
             binding,
             time,
         } => {
-            // Reset to rest pose first so channels omitted by the clip stay grounded.
-            for (i, node) in model.nodes.iter().enumerate() {
-                if i < local_trans.len() {
-                    local_trans[i] = node.rest_translation;
-                }
-                if i < local_rots.len() {
-                    local_rots[i] = node.rest_rotation;
-                }
-                if i < local_scales.len() {
-                    local_scales[i] = node.rest_scale;
-                }
+            evaluate_clip_binding(
+                state,
+                binding,
+                time,
+                model,
+                pack_vrma,
+                global_vrma,
+                target_rig,
+                pose,
+                proc_damp,
+                local_trans,
+                local_rots,
+                local_scales,
+            );
+        }
+        ActiveLayer::Emote { binding, time } => {
+            evaluate_clip_binding(
+                AnimState::Idle,
+                binding,
+                time,
+                model,
+                pack_vrma,
+                global_vrma,
+                target_rig,
+                pose,
+                proc_damp,
+                local_trans,
+                local_rots,
+                local_scales,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_clip_binding(
+    state: AnimState,
+    binding: ResolvedBinding,
+    time: f32,
+    model: &VrmModel,
+    pack_vrma: &VrmaLibrary,
+    global_vrma: &VrmaLibrary,
+    target_rig: &TargetRigCache,
+    pose: &PoseInput,
+    proc_damp: &ProceduralDampState,
+    local_trans: &mut [Vec3],
+    local_rots: &mut [Quat],
+    local_scales: &mut [Vec3],
+) {
+    // Reset to rest pose first so channels omitted by the clip stay grounded.
+    for (i, node) in model.nodes.iter().enumerate() {
+        if i < local_trans.len() {
+            local_trans[i] = node.rest_translation;
+        }
+        if i < local_rots.len() {
+            local_rots[i] = node.rest_rotation;
+        }
+        if i < local_scales.len() {
+            local_scales[i] = node.rest_scale;
+        }
+    }
+    match binding.source {
+        ClipSource::Embedded(idx) => {
+            if let Some(clip) = model.animations.get(idx) {
+                evaluate_gltf_clip(
+                    clip,
+                    time,
+                    binding.looping,
+                    local_trans,
+                    local_rots,
+                    local_scales,
+                );
             }
-            match binding.source {
-                ClipSource::Embedded(idx) => {
-                    if let Some(clip) = model.animations.get(idx) {
-                        evaluate_gltf_clip(
-                            clip,
-                            time,
-                            binding.looping,
-                            local_trans,
-                            local_rots,
-                            local_scales,
-                        );
-                    }
-                }
-                ClipSource::Vrma(idx) => {
-                    if let Some(vrma) = vrma_lib.clips.get(idx) {
-                        evaluate_vrma_clip(
-                            vrma,
-                            model,
-                            target_rig,
-                            pose,
-                            state,
-                            binding.correction(),
-                            proc_damp.effective_head_yaw_rel_deg,
-                            time,
-                            binding.looping,
-                            local_trans,
-                            local_rots,
-                            local_scales,
-                        );
-                    }
-                }
+        }
+        ClipSource::PackVrma(_) | ClipSource::GlobalVrma(_) => {
+            if let Some(vrma) = resolve_vrma_clip(binding.source, pack_vrma, global_vrma) {
+                evaluate_vrma_clip(
+                    vrma,
+                    model,
+                    target_rig,
+                    pose,
+                    state,
+                    binding.correction(),
+                    proc_damp.effective_head_yaw_rel_deg,
+                    time,
+                    binding.looping,
+                    local_trans,
+                    local_rots,
+                    local_scales,
+                );
             }
         }
     }
@@ -3075,9 +3594,10 @@ mod tests {
             }],
         });
 
+        let pack_vrma = VrmaLibrary::default();
         let vrma_lib = VrmaLibrary::default();
         let mut ctrl = AnimController::new();
-        ctrl.rebuild(&model, &vrma_lib);
+        ctrl.rebuild(&model, &pack_vrma, &vrma_lib);
 
         let n = model.nodes.len();
         let mut lt = vec![Vec3::ZERO; n];
@@ -3087,29 +3607,29 @@ mod tests {
         let mut pose = PoseInput::default();
         pose.on_ground = true;
         pose.dt_sec = 0.05;
-        ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        ctrl.evaluate(&model, &pack_vrma, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
         assert_eq!(ctrl.current_state(), AnimState::Idle);
         assert!((lt[hips].y - 0.90).abs() < 1e-4);
 
         // Transition to Walk -> starts 0.15s cross-fade from 0.90 to 1.10.
         pose.walk_speed = 0.6;
-        ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        ctrl.evaluate(&model, &pack_vrma, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
         assert_eq!(ctrl.current_state(), AnimState::Walk);
         // Frame 1 at t=0.0 -> 0.90, advances elapsed to 0.05.
-        ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        ctrl.evaluate(&model, &pack_vrma, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
         // Frame 2 at t=0.05/0.15 -> smoothstep(1/3) = 7/27 ~= 0.259 -> blended between 0.90 and 1.10.
         assert!(lt[hips].y > 0.93 && lt[hips].y < 1.05);
 
         // Finish cross-fade.
         for _ in 0..4 {
-            ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+            ctrl.evaluate(&model, &pack_vrma, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
         }
         assert!((lt[hips].y - 1.10).abs() < 1e-4);
 
         // Model with no clips falls back to procedural cleanly.
         let empty_model = build_procedural_test_avatar();
-        ctrl.rebuild(&empty_model, &vrma_lib);
-        ctrl.evaluate(&empty_model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        ctrl.rebuild(&empty_model, &pack_vrma, &vrma_lib);
+        ctrl.evaluate(&empty_model, &pack_vrma, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
         assert_eq!(ctrl.current_source_label(), "procedural");
     }
 
@@ -3344,9 +3864,10 @@ mod tests {
             }],
         });
 
+        let pack_vrma = VrmaLibrary::default();
         let vrma_lib = VrmaLibrary::default();
         let mut ctrl = AnimController::new();
-        ctrl.rebuild(&model, &vrma_lib);
+        ctrl.rebuild(&model, &pack_vrma, &vrma_lib);
 
         let n = model.nodes.len();
         let mut lt = vec![Vec3::ZERO; n];
@@ -3361,7 +3882,7 @@ mod tests {
         pose.local_vel = [0.0, 2.15];
 
         for _ in 0..8 {
-            ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+            ctrl.evaluate(&model, &pack_vrma, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
         }
         let fwd_time = match ctrl.current_layer {
             ActiveLayer::Clip { time, .. } => time,
@@ -3371,7 +3892,7 @@ mod tests {
 
         // Reverse direction when backing up (`local_vel[1] < -0.25`).
         pose.local_vel = [0.0, -2.15];
-        ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        ctrl.evaluate(&model, &pack_vrma, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
         let back_time = match ctrl.current_layer {
             ActiveLayer::Clip { time, .. } => time,
             _ => panic!("expected Clip layer"),
@@ -3435,9 +3956,10 @@ mod tests {
             ],
         });
 
+        let pack_vrma = VrmaLibrary::default();
         let vrma_lib = VrmaLibrary::default();
         let mut ctrl = AnimController::new();
-        ctrl.rebuild(&model, &vrma_lib);
+        ctrl.rebuild(&model, &pack_vrma, &vrma_lib);
 
         let n = model.nodes.len();
         let mut lt = vec![Vec3::ZERO; n];
@@ -3456,7 +3978,7 @@ mod tests {
         pose.vanilla_body_y_rot = 0.3;
 
         for _ in 0..3 {
-            ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+            ctrl.evaluate(&model, &pack_vrma, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
         }
         assert_eq!(ctrl.current_state(), AnimState::Run);
         assert!(ctrl.upper_action.weight > 0.9);
@@ -3476,14 +3998,14 @@ mod tests {
         idle_pose.dt_sec = 0.04;
         idle_pose.vanilla_right_arm = Some([-1.5, 0.0, 0.0]);
         idle_pose.vanilla_body_y_rot = 0.3;
-        ctrl.evaluate(&model, &vrma_lib, &idle_pose, &mut lt, &mut lr, &mut ls);
+        ctrl.evaluate(&model, &pack_vrma, &vrma_lib, &idle_pose, &mut lt, &mut lr, &mut ls);
         assert_eq!(ctrl.current_state(), AnimState::Attack);
         assert_eq!(ctrl.upper_action.weight, 0.0);
 
         // Procedural mode (no clips): upper_action must stay inactive to avoid double swing.
         let empty_model = build_procedural_test_avatar();
-        ctrl.rebuild(&empty_model, &vrma_lib);
-        ctrl.evaluate(&empty_model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        ctrl.rebuild(&empty_model, &pack_vrma, &vrma_lib);
+        ctrl.evaluate(&empty_model, &pack_vrma, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
         assert_eq!(ctrl.upper_action.weight, 0.0);
     }
 }

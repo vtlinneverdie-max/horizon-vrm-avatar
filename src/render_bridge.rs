@@ -3,13 +3,16 @@
 //!
 //! Kept free of `wgpu` types so the mod crate and the game's prebuilt `wgpu 31` never mix types.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::anim::{KinematicsTracker, PoseInput, evaluate_avatar};
+use crate::avatar_pack::{
+    AvatarEntry, AvatarPackMeta, scan_avatar_entries, scan_global_anim_packs,
+};
 use crate::expression::ExpressionController;
-use crate::gltf_anim::{AnimController, VrmaLibrary};
+use crate::gltf_anim::{AnimController, AnimState, VrmaLibrary};
 use crate::math::{Mat4, Quat, Vec3};
 use crate::spring_bone::{SpringBoneState, SpringConfig};
 use crate::vrm::{
@@ -286,13 +289,19 @@ struct BridgeState {
     anim_dir: PathBuf,
     model: VrmModel,
     model_source: String,
+    active_pack: Option<AvatarPackMeta>,
+    active_pack_anim_dir: Option<PathBuf>,
+    #[allow(dead_code)]
+    active_pack_preview: Option<PathBuf>,
+    active_global_anim_pack: Option<String>,
     revision: u64,
     enabled: bool,
     physics_enabled: bool,
     scale_override: Option<f32>,
     head_scale: f32,
     spring_config: SpringConfig,
-    vrma_lib: VrmaLibrary,
+    pack_vrma_lib: VrmaLibrary,
+    global_vrma_lib: VrmaLibrary,
     anim_ctrl: AnimController,
     morph_state: MorphDeformState,
     expr_ctrl: ExpressionController,
@@ -306,6 +315,103 @@ struct BridgeState {
     local_scales: Vec<Vec3>,
     start_instant: Instant,
     last_frame_sec: f64,
+}
+
+struct LoadedAvatar {
+    model: VrmModel,
+    source_key: String,
+    pack_meta: Option<AvatarPackMeta>,
+    pack_anim_dir: Option<PathBuf>,
+    pack_preview: Option<PathBuf>,
+    pack_vrma: VrmaLibrary,
+}
+
+fn load_avatar_entry(entry: &AvatarEntry) -> Result<LoadedAvatar, String> {
+    match entry {
+        AvatarEntry::SingleFile {
+            file_name, path, ..
+        } => {
+            let model = load_vrm_file(path)?;
+            Ok(LoadedAvatar {
+                model,
+                source_key: file_name.clone(),
+                pack_meta: None,
+                pack_anim_dir: None,
+                pack_preview: None,
+                pack_vrma: VrmaLibrary::default(),
+            })
+        }
+        AvatarEntry::Pack {
+            meta,
+            model_path,
+            preview_path,
+            anim_dir,
+            ..
+        } => {
+            let mut model = load_vrm_file(model_path)?;
+            // Merge `pack.json` `animations` with optional `<stem>.anim.json` sidecar
+            // (sidecar overrides pack.json when both exist).
+            model.anim_overrides = match (&meta.animations, &model.anim_overrides) {
+                (Some(pack_cfg), Some(sidecar_cfg)) => Some(pack_cfg.merge_with(sidecar_cfg)),
+                (Some(pack_cfg), None) => Some(pack_cfg.clone()),
+                (None, sidecar) => sidecar.clone(),
+            };
+            let pack_vrma = anim_dir
+                .as_deref()
+                .map(VrmaLibrary::load_from_dir_flat)
+                .unwrap_or_default();
+            Ok(LoadedAvatar {
+                model,
+                source_key: meta.id.clone(),
+                pack_meta: Some(meta.clone()),
+                pack_anim_dir: anim_dir.clone(),
+                pack_preview: preview_path.clone(),
+                pack_vrma,
+            })
+        }
+    }
+}
+
+fn apply_pack_defaults(
+    meta: Option<&AvatarPackMeta>,
+    scale_override: &mut Option<f32>,
+    head_scale: &mut f32,
+    spring_config: &mut SpringConfig,
+) {
+    *scale_override = None;
+    *head_scale = 1.0;
+    *spring_config = SpringConfig::default();
+    if let Some(m) = meta {
+        if let Some(sc) = m.scale {
+            *scale_override = Some(sc.clamp(0.1, 10.0));
+        }
+        if let Some(hs) = m.head_scale {
+            *head_scale = hs.clamp(0.5, 2.0);
+        }
+        if let Some(v) = m.spring_stiffness {
+            spring_config.stiffness_scale = v.clamp(0.0, 3.0);
+        }
+        if let Some(v) = m.spring_drag {
+            spring_config.drag_scale = v.clamp(0.0, 3.0);
+        }
+        if let Some(v) = m.spring_gravity {
+            spring_config.gravity_scale = v.clamp(0.0, 3.0);
+        }
+        if let Some(v) = m.spring_wind {
+            spring_config.wind_scale = v.clamp(0.0, 3.0);
+        }
+    }
+}
+
+fn load_global_vrma_lib(anim_dir: &Path, pack_name: Option<&str>) -> VrmaLibrary {
+    if let Some(name) = pack_name {
+        let packs = scan_global_anim_packs(anim_dir);
+        if let Some(info) = packs.into_iter().find(|p| p.id.eq_ignore_ascii_case(name)) {
+            return VrmaLibrary::load_from_dir_flat(&info.vrma_dir);
+        }
+        return VrmaLibrary::default();
+    }
+    VrmaLibrary::load_from_dir_flat(anim_dir)
 }
 
 fn avatar_dir() -> PathBuf {
@@ -331,26 +437,40 @@ fn state() -> &'static Mutex<BridgeState> {
         let a_dir = anim_dir();
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::create_dir_all(&a_dir);
-        let (model, source) = load_initial_model(&dir);
-        let vrma_lib = VrmaLibrary::load_from_dir(&a_dir);
+        let loaded = load_initial_model(&dir);
+        let global_vrma_lib = load_global_vrma_lib(&a_dir, None);
+        let mut scale_override = None;
+        let mut head_scale = 1.0f32;
+        let mut spring_config = SpringConfig::default();
+        apply_pack_defaults(
+            loaded.pack_meta.as_ref(),
+            &mut scale_override,
+            &mut head_scale,
+            &mut spring_config,
+        );
         let mut anim_ctrl = AnimController::new();
-        anim_ctrl.rebuild(&model, &vrma_lib);
+        anim_ctrl.rebuild(&loaded.model, &loaded.pack_vrma, &global_vrma_lib);
         let mut morph_state = MorphDeformState::default();
-        morph_state.rebuild(&model);
+        morph_state.rebuild(&loaded.model);
         let mut expr_ctrl = ExpressionController::new();
-        expr_ctrl.rebuild(&model);
+        expr_ctrl.rebuild(&loaded.model);
         Mutex::new(BridgeState {
             avatar_dir: dir,
             anim_dir: a_dir,
-            model,
-            model_source: source,
+            model: loaded.model,
+            model_source: loaded.source_key,
+            active_pack: loaded.pack_meta,
+            active_pack_anim_dir: loaded.pack_anim_dir,
+            active_pack_preview: loaded.pack_preview,
+            active_global_anim_pack: None,
             revision: 1,
             enabled: true,
             physics_enabled: true,
-            scale_override: None,
-            head_scale: 1.0,
-            spring_config: SpringConfig::default(),
-            vrma_lib,
+            scale_override,
+            head_scale,
+            spring_config,
+            pack_vrma_lib: loaded.pack_vrma,
+            global_vrma_lib,
             anim_ctrl,
             morph_state,
             expr_ctrl,
@@ -368,37 +488,20 @@ fn state() -> &'static Mutex<BridgeState> {
     })
 }
 
-fn scan_avatar_files(dir: &PathBuf) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = rd
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "vrm" | "glb"))
-                    .unwrap_or(false)
-        })
-        .collect();
-    files.sort();
-    files
-}
-
-fn load_initial_model(dir: &PathBuf) -> (VrmModel, String) {
-    for path in scan_avatar_files(dir) {
-        if let Ok(model) = load_vrm_file(&path) {
-            let label = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("avatar.vrm")
-                .to_owned();
-            return (model, label);
+fn load_initial_model(dir: &Path) -> LoadedAvatar {
+    for entry in scan_avatar_entries(dir) {
+        if let Ok(loaded) = load_avatar_entry(&entry) {
+            return loaded;
         }
     }
-    (build_procedural_test_avatar(), "builtin:procedural".to_owned())
+    LoadedAvatar {
+        model: build_procedural_test_avatar(),
+        source_key: "builtin:procedural".to_owned(),
+        pack_meta: None,
+        pack_anim_dir: None,
+        pack_preview: None,
+        pack_vrma: VrmaLibrary::default(),
+    }
 }
 
 fn build_upload(model: &VrmModel, revision: u64) -> ModelUpload {
@@ -589,7 +692,8 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
     let BridgeState {
         model,
         anim_ctrl,
-        vrma_lib,
+        pack_vrma_lib,
+        global_vrma_lib,
         morph_state,
         expr_ctrl,
         kinematics,
@@ -606,7 +710,8 @@ pub fn prepare_render_frame(last_uploaded_revision: u64) -> Option<PreparedDraw>
         model,
         &pose,
         anim_ctrl,
-        vrma_lib,
+        pack_vrma_lib,
+        global_vrma_lib,
         springs,
         world_mats,
         local_rots,
@@ -779,16 +884,45 @@ pub fn list_models() -> Vec<String> {
     let Ok(s) = state().lock() else {
         return vec!["狀態鎖定失敗".to_owned()];
     };
-    let files = scan_avatar_files(&s.avatar_dir);
+    let entries = scan_avatar_entries(&s.avatar_dir);
     let mut lines = vec![format!("模型資料夾: {}", s.avatar_dir.display())];
-    lines.push("• builtin (內建測試裙擺角色)".to_owned());
-    if files.is_empty() {
-        lines.push("  (資料夾目前沒有 .vrm / .glb 檔案)".to_owned());
+    let builtin_mark = if s.model_source == "builtin:procedural" {
+        " §a[使用中]"
     } else {
-        for f in files {
-            if let Some(name) = f.file_name().and_then(|n| n.to_str()) {
-                let mark = if name == s.model_source { " [使用中]" } else { "" };
-                lines.push(format!("• {name}{mark}"));
+        ""
+    };
+    lines.push(format!("• builtin (內建測試裙擺角色){builtin_mark}"));
+    if entries.is_empty() {
+        lines.push("  (資料夾目前沒有 .vrm / .glb 檔案或角色包資料夾)".to_owned());
+    } else {
+        for entry in entries {
+            let mark = if entry.load_key() == s.model_source {
+                " §a[使用中]"
+            } else {
+                ""
+            };
+            match entry {
+                AvatarEntry::SingleFile { file_name, .. } => {
+                    lines.push(format!("• {file_name}{mark}"));
+                }
+                AvatarEntry::Pack {
+                    meta, anim_count, ..
+                } => {
+                    let author_part = meta
+                        .author
+                        .as_deref()
+                        .map(|a| format!(" by {a}"))
+                        .unwrap_or_default();
+                    let id_hint = if meta.name != meta.id {
+                        format!(" ({})", meta.id)
+                    } else {
+                        String::new()
+                    };
+                    lines.push(format!(
+                        "• §e[Pack] §f{}{}{author_part} §7({anim_count} 專屬動作){mark}",
+                        meta.name, id_hint
+                    ));
+                }
             }
         }
     }
@@ -798,59 +932,137 @@ pub fn list_models() -> Vec<String> {
 pub fn load_model(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err("請指定檔名，例如 /vrm load builtin 或 /vrm load model.vrm".to_owned());
+        return Err("請指定檔名或角色包 ID，例如 /vrm load builtin 或 /vrm load <pack_id>".to_owned());
     }
     let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
     if trimmed.eq_ignore_ascii_case("builtin") {
         s.model = build_procedural_test_avatar();
         s.model_source = "builtin:procedural".to_owned();
+        s.active_pack = None;
+        s.active_pack_anim_dir = None;
+        s.active_pack_preview = None;
+        s.pack_vrma_lib = VrmaLibrary::default();
+        let mut sc = None;
+        let mut hs = 1.0f32;
+        let mut cfg = SpringConfig::default();
+        apply_pack_defaults(None, &mut sc, &mut hs, &mut cfg);
+        s.scale_override = sc;
+        s.head_scale = hs;
+        s.spring_config = cfg;
         s.revision = s.revision.wrapping_add(1);
         s.latest_vanilla_pose = None;
         s.kinematics.reset();
         s.springs.reset();
         let BridgeState {
             model,
-            vrma_lib,
+            pack_vrma_lib,
+            global_vrma_lib,
             anim_ctrl,
             morph_state,
             expr_ctrl,
             ..
         } = &mut *s;
-        anim_ctrl.rebuild(model, vrma_lib);
+        anim_ctrl.rebuild(model, pack_vrma_lib, global_vrma_lib);
         morph_state.rebuild(model);
         expr_ctrl.rebuild(model);
-        return Ok("已切換回內建測試裙擺角色".to_owned());
+        return Ok("已切換回內建測試裙擺角色 (已重置角色參數)".to_owned());
     }
     // Prevent path traversal outside vrm-avatars/
     if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
-        return Err("只允許載入 vrm-avatars 資料夾內的檔名".to_owned());
+        return Err("只允許載入 vrm-avatars 資料夾內的檔名或角色包名稱".to_owned());
     }
-    let path = s.avatar_dir.join(trimmed);
-    let model = load_vrm_file(&path)?;
-    let info = format!(
-        "已載入 {} ({:?}, {} 網格, {} 內嵌動畫, {} SpringBone 鏈, {} 表情)",
-        trimmed,
-        model.version,
-        model.meshes.len(),
-        model.animations.len(),
-        model.spring_chains.len(),
-        model.expressions.len()
-    );
-    s.model = model;
-    s.model_source = trimmed.to_owned();
+
+    let entries = scan_avatar_entries(&s.avatar_dir);
+    let matched = entries
+        .iter()
+        .find(|e| e.load_key() == trimmed)
+        .or_else(|| {
+            entries.iter().find(|e| match e {
+                AvatarEntry::SingleFile { id, file_name, .. } => {
+                    file_name.eq_ignore_ascii_case(trimmed) || id.eq_ignore_ascii_case(trimmed)
+                }
+                AvatarEntry::Pack { meta, .. } => {
+                    meta.id.eq_ignore_ascii_case(trimmed) || meta.name.eq_ignore_ascii_case(trimmed)
+                }
+            })
+        });
+
+    let loaded = if let Some(entry) = matched {
+        load_avatar_entry(entry)?
+    } else {
+        // Fallback direct file lookup for any valid file not caught above.
+        let path = s.avatar_dir.join(trimmed);
+        if path.is_dir() {
+            return Err(format!(
+                "資料夾 '{trimmed}' 內找不到 .vrm / .glb 模型檔 (請確認模型已放入資料夾，設定檔名需為 pack.json)"
+            ));
+        }
+        let model = load_vrm_file(&path)?;
+        LoadedAvatar {
+            model,
+            source_key: trimmed.to_owned(),
+            pack_meta: None,
+            pack_anim_dir: None,
+            pack_preview: None,
+            pack_vrma: VrmaLibrary::default(),
+        }
+    };
+
+    let info = if let Some(meta) = &loaded.pack_meta {
+        let author_part = meta
+            .author
+            .as_deref()
+            .map(|a| format!(" by {a}"))
+            .unwrap_or_default();
+        format!(
+            "已載入角色包 [Pack] {}{author_part} ({:?}, {} 網格, {} 專屬VRMA, {} 內嵌動畫, {} SpringBone 鏈, {} 表情)",
+            meta.name,
+            loaded.model.version,
+            loaded.model.meshes.len(),
+            loaded.pack_vrma.clips.len(),
+            loaded.model.animations.len(),
+            loaded.model.spring_chains.len(),
+            loaded.model.expressions.len()
+        )
+    } else {
+        format!(
+            "已載入 {} ({:?}, {} 網格, {} 內嵌動畫, {} SpringBone 鏈, {} 表情)",
+            loaded.source_key,
+            loaded.model.version,
+            loaded.model.meshes.len(),
+            loaded.model.animations.len(),
+            loaded.model.spring_chains.len(),
+            loaded.model.expressions.len()
+        )
+    };
+
+    let mut sc = None;
+    let mut hs = 1.0f32;
+    let mut cfg = SpringConfig::default();
+    apply_pack_defaults(loaded.pack_meta.as_ref(), &mut sc, &mut hs, &mut cfg);
+    s.scale_override = sc;
+    s.head_scale = hs;
+    s.spring_config = cfg;
+    s.model = loaded.model;
+    s.model_source = loaded.source_key;
+    s.active_pack = loaded.pack_meta;
+    s.active_pack_anim_dir = loaded.pack_anim_dir;
+    s.active_pack_preview = loaded.pack_preview;
+    s.pack_vrma_lib = loaded.pack_vrma;
     s.revision = s.revision.wrapping_add(1);
     s.latest_vanilla_pose = None;
     s.kinematics.reset();
     s.springs.reset();
     let BridgeState {
         model,
-        vrma_lib,
+        pack_vrma_lib,
+        global_vrma_lib,
         anim_ctrl,
         morph_state,
         expr_ctrl,
         ..
     } = &mut *s;
-    anim_ctrl.rebuild(model, vrma_lib);
+    anim_ctrl.rebuild(model, pack_vrma_lib, global_vrma_lib);
     morph_state.rebuild(model);
     expr_ctrl.rebuild(model);
     Ok(info)
@@ -864,27 +1076,42 @@ pub fn reload_model() -> Result<String, String> {
         .clone();
     {
         if let Ok(mut s) = state().lock() {
-            s.vrma_lib = VrmaLibrary::load_from_dir(&s.anim_dir);
+            let a_dir = s.anim_dir.clone();
+            let active_pack = s.active_global_anim_pack.clone();
+            s.global_vrma_lib = load_global_vrma_lib(&a_dir, active_pack.as_deref());
         }
     }
     if current == "builtin:procedural" {
         let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
-        let (model, source) = load_initial_model(&s.avatar_dir);
-        s.model = model;
-        s.model_source = source.clone();
+        let loaded = load_initial_model(&s.avatar_dir);
+        let source = loaded.source_key.clone();
+        let mut sc = None;
+        let mut hs = 1.0f32;
+        let mut cfg = SpringConfig::default();
+        apply_pack_defaults(loaded.pack_meta.as_ref(), &mut sc, &mut hs, &mut cfg);
+        s.scale_override = sc;
+        s.head_scale = hs;
+        s.spring_config = cfg;
+        s.model = loaded.model;
+        s.model_source = loaded.source_key;
+        s.active_pack = loaded.pack_meta;
+        s.active_pack_anim_dir = loaded.pack_anim_dir;
+        s.active_pack_preview = loaded.pack_preview;
+        s.pack_vrma_lib = loaded.pack_vrma;
         s.revision = s.revision.wrapping_add(1);
         s.latest_vanilla_pose = None;
         s.kinematics.reset();
         s.springs.reset();
         let BridgeState {
             model,
-            vrma_lib,
+            pack_vrma_lib,
+            global_vrma_lib,
             anim_ctrl,
             morph_state,
             expr_ctrl,
             ..
         } = &mut *s;
-        anim_ctrl.rebuild(model, vrma_lib);
+        anim_ctrl.rebuild(model, pack_vrma_lib, global_vrma_lib);
         morph_state.rebuild(model);
         expr_ctrl.rebuild(model);
         Ok(format!("已重新掃描並載入: {source}"))
@@ -1033,22 +1260,209 @@ pub fn reload_animations() -> String {
         return "狀態鎖定失敗".to_owned();
     };
     let a_dir = s.anim_dir.clone();
-    s.vrma_lib = VrmaLibrary::load_from_dir(&a_dir);
-    let BridgeState { model, vrma_lib, anim_ctrl, .. } = &mut *s;
-    anim_ctrl.rebuild(model, vrma_lib);
+    let active_global = s.active_global_anim_pack.clone();
+    let pack_dir = s.active_pack_anim_dir.clone();
+    s.global_vrma_lib = load_global_vrma_lib(&a_dir, active_global.as_deref());
+    s.pack_vrma_lib = pack_dir
+        .as_deref()
+        .map(VrmaLibrary::load_from_dir_flat)
+        .unwrap_or_default();
+    let BridgeState {
+        model,
+        pack_vrma_lib,
+        global_vrma_lib,
+        anim_ctrl,
+        ..
+    } = &mut *s;
+    anim_ctrl.rebuild(model, pack_vrma_lib, global_vrma_lib);
     format!(
-        "已重新載入動畫資料夾 ({} 個 .vrma, 目前模型內嵌 {} 個動畫)",
-        vrma_lib.clips.len(),
+        "已重新載入動畫 (角色專屬 {} 個, 全域通用 {} 個, 模型內嵌 {} 個)",
+        pack_vrma_lib.clips.len(),
+        global_vrma_lib.clips.len(),
         model.animations.len()
     )
+}
+
+pub fn anim_status_lines() -> Vec<String> {
+    let Ok(s) = state().lock() else {
+        return vec!["狀態鎖定失敗".to_owned()];
+    };
+    let mut lines = s
+        .anim_ctrl
+        .status_lines(&s.model, &s.pack_vrma_lib, &s.global_vrma_lib);
+    let global_pack = s.active_global_anim_pack.as_deref().unwrap_or("default");
+    lines.push(format!("§7全域動作包 (Layer 2): §f{global_pack}"));
+    lines
+}
+
+pub fn play_emote(query: &str, looping: bool, speed: f32) -> Result<String, String> {
+    if !speed.is_finite() || !(0.05..=8.0).contains(&speed) {
+        return Err("播放速度需在 0.05 ~ 8.0 之間".to_owned());
+    }
+    let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
+    let BridgeState {
+        model,
+        pack_vrma_lib,
+        global_vrma_lib,
+        anim_ctrl,
+        ..
+    } = &mut *s;
+    let desc = anim_ctrl.play_emote(query, looping, speed, model, pack_vrma_lib, global_vrma_lib)?;
+    Ok(format!("開始播放 Emote: {desc} (移動/起跳/蹲下/受傷自動平滑退出)"))
+}
+
+pub fn stop_emote() -> String {
+    let Ok(mut s) = state().lock() else {
+        return "狀態鎖定失敗".to_owned();
+    };
+    if s.anim_ctrl.stop_emote() {
+        "已停止 Emote 播放 (平滑回歸正常動作)".to_owned()
+    } else {
+        "目前沒有正在播放的 Emote".to_owned()
+    }
+}
+
+pub fn bind_anim_state(state_str: &str, target: &str) -> Result<String, String> {
+    let Some(anim_state) = AnimState::from_key(state_str) else {
+        let valid: Vec<&str> = AnimState::ALL.iter().map(|st| st.as_key()).collect();
+        return Err(format!(
+            "未知的狀態名 '{state_str}'，可用狀態: {}",
+            valid.join(", ")
+        ));
+    };
+    let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
+    let BridgeState {
+        model,
+        pack_vrma_lib,
+        global_vrma_lib,
+        anim_ctrl,
+        ..
+    } = &mut *s;
+    let desc = anim_ctrl.bind_state(anim_state, target, model, pack_vrma_lib, global_vrma_lib)?;
+    Ok(format!("已即時綁定: {desc}"))
+}
+
+pub fn anim_pack_command(arg: &str) -> Result<Vec<String>, String> {
+    let trimmed = arg.trim();
+    let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
+    if trimmed.is_empty() {
+        let packs = scan_global_anim_packs(&s.anim_dir);
+        let default_count = crate::avatar_pack::count_vrma_in_dir(&s.anim_dir);
+        let mut lines = vec![format!(
+            "§b[VRM] 全域動作庫 (Layer 2): §7{}",
+            s.anim_dir.display()
+        )];
+        let def_mark = if s.active_global_anim_pack.is_none() {
+            " §a[使用中]"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "§f• default §7({default_count} 個 .vrma){def_mark}"
+        ));
+        if packs.is_empty() {
+            lines.push("§7  (尚無子資料夾動作包，可放於 vrm-animations/<pack>/)".to_owned());
+        } else {
+            for p in packs {
+                let mark = if s
+                    .active_global_anim_pack
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&p.id))
+                {
+                    " §a[使用中]"
+                } else {
+                    ""
+                };
+                let author_part = p
+                    .author
+                    .as_deref()
+                    .map(|a| format!(" by {a}"))
+                    .unwrap_or_default();
+                let id_hint = if p.name != p.id {
+                    format!(" ({})", p.id)
+                } else {
+                    String::new()
+                };
+                lines.push(format!(
+                    "§f• §e[AnimPack] §f{}{}{author_part} §7({} 個 .vrma){mark}",
+                    p.name, id_hint, p.clip_count
+                ));
+            }
+        }
+        lines.push("§7用法: /vrm anim pack <名稱|default>".to_owned());
+        return Ok(lines);
+    }
+
+    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err("只允許選擇 vrm-animations 資料夾內的子資料夾名稱或 default".to_owned());
+    }
+
+    if trimmed.eq_ignore_ascii_case("default") {
+        let a_dir = s.anim_dir.clone();
+        s.active_global_anim_pack = None;
+        s.global_vrma_lib = load_global_vrma_lib(&a_dir, None);
+        let BridgeState {
+            model,
+            pack_vrma_lib,
+            global_vrma_lib,
+            anim_ctrl,
+            ..
+        } = &mut *s;
+        anim_ctrl.rebuild(model, pack_vrma_lib, global_vrma_lib);
+        return Ok(vec![format!(
+            "§a[VRM] 已切換全域通用動作庫為 default ({} 個 .vrma)",
+            global_vrma_lib.clips.len()
+        )]);
+    }
+
+    let packs = scan_global_anim_packs(&s.anim_dir);
+    let Some(found) = packs
+        .into_iter()
+        .find(|p| p.id.eq_ignore_ascii_case(trimmed) || p.name.eq_ignore_ascii_case(trimmed))
+    else {
+        return Err(format!(
+            "找不到全域動作包 '{trimmed}' (輸入 /vrm anim pack 查看清單)"
+        ));
+    };
+    let lib = VrmaLibrary::load_from_dir_flat(&found.vrma_dir);
+    let count = lib.clips.len();
+    let label = found.name.clone();
+    s.active_global_anim_pack = Some(found.id);
+    s.global_vrma_lib = lib;
+    let BridgeState {
+        model,
+        pack_vrma_lib,
+        global_vrma_lib,
+        anim_ctrl,
+        ..
+    } = &mut *s;
+    anim_ctrl.rebuild(model, pack_vrma_lib, global_vrma_lib);
+    Ok(vec![format!(
+        "§a[VRM] 已切換全域通用動作庫為 {label} ({count} 個 .vrma)"
+    )])
 }
 
 pub fn anim_info_lines() -> Vec<String> {
     let Ok(s) = state().lock() else {
         return vec!["狀態鎖定失敗".to_owned()];
     };
-    let mut lines = s.anim_ctrl.binding_summary_lines(&s.model, &s.vrma_lib);
-    lines.push(format!("§7VRMA 資料夾: {}", s.anim_dir.display()));
+    let mut lines =
+        s.anim_ctrl
+            .binding_summary_lines(&s.model, &s.pack_vrma_lib, &s.global_vrma_lib);
+    let global_pack = s.active_global_anim_pack.as_deref().unwrap_or("default");
+    lines.push(format!(
+        "§7全域動作庫 (Layer 2 = {global_pack}): {}",
+        s.anim_dir.display()
+    ));
+    if !s.pack_vrma_lib.clips.is_empty() {
+        let names: Vec<String> = s
+            .pack_vrma_lib
+            .clips
+            .iter()
+            .map(|c| format!("{} ({:.2}s)", c.file_name, c.clip.duration))
+            .collect();
+        lines.push(format!("§e角色專屬 VRMA: §f{}", names.join(", ")));
+    }
     if !s.model.animations.is_empty() {
         let names: Vec<String> = s
             .model
@@ -1059,19 +1473,22 @@ pub fn anim_info_lines() -> Vec<String> {
             .collect();
         lines.push(format!("§7內嵌軌道: {}", names.join(", ")));
     }
-    if !s.vrma_lib.clips.is_empty() {
+    if !s.global_vrma_lib.clips.is_empty() {
         let names: Vec<String> = s
-            .vrma_lib
+            .global_vrma_lib
             .clips
             .iter()
             .map(|c| format!("{} ({:.2}s)", c.file_name, c.clip.duration))
             .collect();
-        lines.push(format!("§7VRMA 動作: {}", names.join(", ")));
+        lines.push(format!("§7全域 VRMA: {}", names.join(", ")));
     }
     if s.model.anim_overrides.is_some() {
-        lines.push("§7覆蓋設定: 已載入 .anim.json".to_owned());
+        lines.push("§7覆蓋設定: 已載入 pack.json / .anim.json".to_owned());
     }
-    lines.push("§7用法: /vrm anim [list|toggle|reload]".to_owned());
+    lines.push(
+        "§7用法: /vrm anim [list|status|play <關鍵字> [loop|once] [速度]|stop|bind <狀態> <關鍵字|procedural>|pack [名稱|default]|toggle|reload]"
+            .to_owned(),
+    );
     lines
 }
 
@@ -1100,8 +1517,22 @@ pub fn info_lines() -> Vec<String> {
         .iter()
         .map(|m| m.morph_targets.iter().filter(|t| !t.deltas.is_empty()).count())
         .sum();
+    let model_header = if let Some(meta) = &s.active_pack {
+        let author_part = meta
+            .author
+            .as_deref()
+            .map(|a| format!(" by {a}"))
+            .unwrap_or_default();
+        format!(
+            "§b[VRM] 目前模型: §e[Pack] §f{}{author_part} ({:?})",
+            meta.name, s.model.version
+        )
+    } else {
+        format!("§b[VRM] 目前模型: §f{} ({:?})", s.model_source, s.model.version)
+    };
+    let global_pack = s.active_global_anim_pack.as_deref().unwrap_or("default");
     vec![
-        format!("§b[VRM] 目前模型: §f{} ({:?})", s.model_source, s.model.version),
+        model_header,
         format!(
             "§b[VRM] 狀態: §f渲染={} §7| §f物理={} §7| §f縮放={:.2} §7| §f頭比例={:.2}",
             if s.enabled { "開" } else { "關" },
@@ -1142,13 +1573,14 @@ pub fn info_lines() -> Vec<String> {
             morph_targets
         ),
         format!(
-            "§b[VRM] 動畫: §f{} §7| §f內嵌={} §7| §fVRMA={} §7| §f目前={} ({})",
+            "§b[VRM] 動畫: §f{} §7| §f專屬={} §7| §f內嵌={} §7| §f全域({global_pack})={} §7| §f目前={} ({})",
             if s.anim_ctrl.is_enabled() { "開" } else { "關" },
+            s.pack_vrma_lib.clips.len(),
             s.model.animations.len(),
-            s.vrma_lib.clips.len(),
+            s.global_vrma_lib.clips.len(),
             s.anim_ctrl.current_state().as_key(),
             s.anim_ctrl.current_source_label()
         ),
-        "§7指令: /vrm list | load <檔名|builtin> | reload | toggle | physics | anim [list|toggle|reload] | expr [list|reset|auto <on|off>|<名稱> [權重] [秒數]] | scale <數值|auto> | headscale <倍率|reset> | spring [stiffness|drag|gravity|wind <倍率>|reset]".to_owned(),
+        "§7指令: /vrm list | load <名稱|builtin> | reload | toggle | physics | anim [list|status|play|stop|bind|pack|toggle|reload] | expr [...] | scale | headscale | spring".to_owned(),
     ]
 }
