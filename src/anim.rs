@@ -962,6 +962,138 @@ pub(crate) fn detect_attack_swing(pose: &PoseInput) -> bool {
     l || r
 }
 
+/// Applies vanilla MC arm swing & torso twist (captured via `Hooks::set_player_pose`) onto the
+/// upper body (`spine`, `chest`, clavicles, upper/lower arms, hands) with smooth blend `weight`.
+/// Used by `UpperBodyActionLayer` when playing a `.vrma`/`.glb` locomotion clip without a bound
+/// `Attack` clip, so the lower body keeps running smoothly without interruption.
+pub(crate) fn apply_vanilla_upper_body_swing(
+    model: &VrmModel,
+    pose: &PoseInput,
+    weight: f32,
+    local_rots: &mut [Quat],
+) {
+    let w = weight.clamp(0.0, 1.0);
+    if w <= 1e-4 || pose.gliding {
+        return;
+    }
+    let sign = if model.version == VrmVersion::Vrm0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let speed = pose.walk_speed.clamp(0.0, 1.5);
+    let walk_phase = pose.walk_position * 0.6662;
+    let crouch_active = !pose.swimming && !pose.riding && pose.crouching;
+    let delta_r = extract_arm_swing_delta(
+        pose.vanilla_right_arm,
+        walk_phase,
+        speed,
+        pose.age_ticks,
+        crouch_active,
+        pose.riding,
+        true,
+    );
+    let delta_l = extract_arm_swing_delta(
+        pose.vanilla_left_arm,
+        walk_phase,
+        speed,
+        pose.age_ticks,
+        crouch_active,
+        pose.riding,
+        false,
+    );
+    let body_swing_y = pose.vanilla_body_y_rot.clamp(-0.6, 0.6) * w;
+    let hb = model.humanoid;
+
+    // Spine / chest twist (weighted 0.65 on spine to preserve lower-body gait counter-twist)
+    if body_swing_y.abs() > 1e-4 {
+        if let Some(spine) = hb.spine.filter(|&i| i < local_rots.len()) {
+            if let Some(chest) = hb.chest.filter(|&i| i < local_rots.len()) {
+                local_rots[spine] = local_rots[spine]
+                    .mul(Quat::from_axis_angle(Vec3::Y, -body_swing_y * 0.45 * 0.65))
+                    .normalize();
+                local_rots[chest] = local_rots[chest]
+                    .mul(Quat::from_axis_angle(Vec3::Y, -body_swing_y * 0.45))
+                    .normalize();
+            } else {
+                local_rots[spine] = local_rots[spine]
+                    .mul(Quat::from_axis_angle(Vec3::Y, -body_swing_y * 0.65))
+                    .normalize();
+            }
+        }
+    }
+
+    // Left arm swing (only touch if left arm actually has swing delta)
+    let mag_l = (delta_l[0] * delta_l[0] + delta_l[1] * delta_l[1] + delta_l[2] * delta_l[2]).sqrt();
+    if mag_l > 1e-3 {
+        if let Some(ls) = hb.left_shoulder.filter(|&i| i < local_rots.len()) {
+            let l_atk_sh = (-delta_l[0] * 0.22).clamp(0.0, 0.24) * w;
+            if l_atk_sh > 1e-4 {
+                local_rots[ls] = local_rots[ls]
+                    .mul(Quat::from_axis_angle(Vec3::Y, -l_atk_sh))
+                    .mul(Quat::from_axis_angle(Vec3::Z, l_atk_sh * 0.35 * sign))
+                    .normalize();
+            }
+        }
+        if let Some(lua) = hb.left_upper_arm.filter(|&i| i < local_rots.len()) {
+            let q_full = Quat::from_euler_yxz(-delta_l[1], delta_l[0] * sign, -delta_l[2] * sign);
+            let q_act = Quat::IDENTITY.slerp(q_full, w);
+            local_rots[lua] = q_act.mul(local_rots[lua]).normalize();
+        }
+        let swing_bend = ((-delta_l[0] - 0.12) * 0.45).clamp(0.0, 0.75) * w;
+        if swing_bend > 1e-3
+            && let Some(lla) = hb.left_lower_arm.filter(|&i| i < local_rots.len())
+        {
+            local_rots[lla] = Quat::from_axis_angle(Vec3::X, -swing_bend * sign)
+                .mul(local_rots[lla])
+                .normalize();
+        }
+        let wrist_whip = (-delta_l[0] * 0.18).clamp(-0.22, 0.28) * w;
+        if wrist_whip.abs() > 1e-4
+            && let Some(lh) = hb.left_hand.filter(|&i| i < local_rots.len())
+        {
+            local_rots[lh] = Quat::from_axis_angle(Vec3::X, wrist_whip * sign)
+                .mul(local_rots[lh])
+                .normalize();
+        }
+    }
+
+    // Right arm swing
+    let mag_r = (delta_r[0] * delta_r[0] + delta_r[1] * delta_r[1] + delta_r[2] * delta_r[2]).sqrt();
+    if mag_r > 1e-3 {
+        if let Some(rs) = hb.right_shoulder.filter(|&i| i < local_rots.len()) {
+            let r_atk_sh = (-delta_r[0] * 0.22).clamp(0.0, 0.24) * w;
+            if r_atk_sh > 1e-4 {
+                local_rots[rs] = local_rots[rs]
+                    .mul(Quat::from_axis_angle(Vec3::Y, r_atk_sh))
+                    .mul(Quat::from_axis_angle(Vec3::Z, -r_atk_sh * 0.35 * sign))
+                    .normalize();
+            }
+        }
+        if let Some(rua) = hb.right_upper_arm.filter(|&i| i < local_rots.len()) {
+            let q_full = Quat::from_euler_yxz(-delta_r[1], delta_r[0] * sign, -delta_r[2] * sign);
+            let q_act = Quat::IDENTITY.slerp(q_full, w);
+            local_rots[rua] = q_act.mul(local_rots[rua]).normalize();
+        }
+        let swing_bend = ((-delta_r[0] - 0.12) * 0.45).clamp(0.0, 0.75) * w;
+        if swing_bend > 1e-3
+            && let Some(rla) = hb.right_lower_arm.filter(|&i| i < local_rots.len())
+        {
+            local_rots[rla] = Quat::from_axis_angle(Vec3::X, -swing_bend * sign)
+                .mul(local_rots[rla])
+                .normalize();
+        }
+        let wrist_whip = (-delta_r[0] * 0.18).clamp(-0.22, 0.28) * w;
+        if wrist_whip.abs() > 1e-4
+            && let Some(rh) = hb.right_hand.filter(|&i| i < local_rots.len())
+        {
+            local_rots[rh] = Quat::from_axis_angle(Vec3::X, wrist_whip * sign)
+                .mul(local_rots[rh])
+                .normalize();
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EvaluatedAvatar {
     pub joint_matrices: Vec<[f32; 16]>,

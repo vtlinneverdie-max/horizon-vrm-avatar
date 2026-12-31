@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use crate::anim::{
     PoseInput, ProceduralDampState, apply_breathing_overlay, apply_distributed_look_at,
-    apply_inertia_and_impact_overlay, detect_attack_swing, evaluate_procedural_pose,
+    apply_inertia_and_impact_overlay, apply_vanilla_upper_body_swing, detect_attack_swing,
+    evaluate_procedural_pose,
 };
 use crate::hand_pose::{
     HandPoseController, hand_bones_contains, is_left_finger_bone_name, is_right_finger_bone_name,
@@ -535,55 +536,55 @@ fn state_keywords(state: AnimState) -> (&'static [&'static str], &'static [&'sta
     match state {
         AnimState::Idle => (
             &["idle", "stand", "standing", "rest", "wait", "breath", "breathing", "stay", "default"],
-            &["待機", "待机", "站立", "閒置", "闲置"],
+            &["待機", "待机", "立ち", "站立", "閒置", "闲置"],
         ),
         AnimState::Walk => (
             &["walk", "walking", "stroll", "move", "moving", "locomotion", "march", "trot", "pace"],
-            &["走", "移動", "移动"],
+            &["走路", "歩き", "走", "移動", "移动"],
         ),
         AnimState::Run => (
             &["run", "running", "sprint", "sprinting", "dash", "dashing", "jog", "jogging", "gallop", "rush"],
-            &["跑", "奔", "衝", "冲"],
+            &["跑步", "走る", "衝刺", "冲刺", "跑", "奔", "衝", "冲"],
         ),
         AnimState::CrouchIdle => (
             &["crouch_idle", "crouch", "crouching", "sneak", "sneaking", "duck", "squat", "stealth"],
-            &["蹲", "潛行", "潜行", "伏"],
+            &["しゃがみ", "蹲", "潛行", "潜行", "伏"],
         ),
         AnimState::CrouchWalk => (
             &["crouch_walk", "crouchwalk", "sneak_walk", "sneakwalk", "crawl"],
-            &["蹲走", "潛行移動", "潜行移动", "爬"],
+            &["しゃがみ歩き", "蹲走", "潛行移動", "潜行移动", "爬"],
         ),
         AnimState::JumpRise => (
             &["jump_rise", "jump", "jumping", "leap", "hop", "takeoff", "launch", "rise"],
-            &["跳", "躍", "跃"],
+            &["ジャンプ", "跳", "躍", "跃"],
         ),
         AnimState::FallLoop => (
             &["fall_loop", "fall", "falling", "air", "airborne", "inair", "drop", "descent"],
-            &["落", "掉", "墜", "坠"],
+            &["落下", "下落", "落", "掉", "墜", "坠"],
         ),
         AnimState::Land => (
             &["land", "landing", "touchdown"],
-            &["落地", "著陸", "着陆"],
+            &["着地", "落地", "著陸", "着陆"],
         ),
         AnimState::Attack => (
-            &["attack", "atk", "hit", "strike", "slash", "swing", "punch", "kick", "bite", "claw", "shoot", "cast", "fire", "combat", "melee", "skill"],
-            &["攻", "擊", "击", "打", "斬", "斩", "揮", "挥"],
+            &["attack", "swing", "slash", "punch", "atk", "hit", "strike", "kick", "bite", "claw", "shoot", "cast", "fire", "combat", "melee", "skill"],
+            &["攻撃", "攻擊", "攻击", "揮", "挥", "攻", "擊", "击", "打", "斬", "斩"],
         ),
         AnimState::Swim => (
             &["swim", "swimming", "dive", "diving"],
-            &["游", "泳", "潛", "潜"],
+            &["泳ぎ", "游泳", "游", "泳", "潛", "潜"],
         ),
         AnimState::TreadWater => (
-            &["tread_water", "tread", "paddle", "float"],
-            &["踩水", "浮水"],
+            &["tread_water", "tread", "float", "paddle"],
+            &["浮き", "踩水", "浮水"],
         ),
         AnimState::Glide => (
-            &["glide", "gliding", "elytra", "fly", "flying", "soar", "hover"],
-            &["滑翔", "飛", "飞"],
+            &["glide", "gliding", "fly", "flying", "elytra", "soar", "hover"],
+            &["滑空", "滑翔", "飛", "飞"],
         ),
         AnimState::Ride => (
             &["ride", "riding", "sit", "sitting", "mount", "mounted"],
-            &["騎", "骑", "坐"],
+            &["座り", "騎乘", "骑乘", "坐", "騎", "骑"],
         ),
     }
 }
@@ -622,25 +623,60 @@ fn tokenize_name(name: &str) -> Vec<String> {
 }
 
 fn score_name_for_state(name: &str, state: AnimState) -> i32 {
-    let lower = name.to_lowercase();
-    let tokens = tokenize_name(name);
+    let trimmed = name.trim();
+    let lower = trimmed.to_lowercase();
+    let tokens = tokenize_name(trimmed);
     let (ascii_kws, cjk_kws) = state_keywords(state);
     let exact_key = state.as_key();
 
     let mut score = 0i32;
     if lower == exact_key {
         score = 1000;
+    } else if let Some(pos) = cjk_kws.iter().position(|&kw| trimmed == kw) {
+        score = 920 - (pos as i32 * 5).min(100);
     } else if tokens.iter().any(|t| t == exact_key) {
         score = 600;
     } else if let Some(pos) = ascii_kws.iter().position(|&kw| tokens.iter().any(|t| t == kw)) {
         score = 450 - (pos as i32 * 5).min(100);
     } else if let Some(pos) = ascii_kws.iter().position(|&kw| lower.contains(kw)) {
         score = 260 - (pos as i32 * 5).min(100);
-    } else if let Some(pos) = cjk_kws.iter().position(|&kw| name.contains(kw)) {
+    } else if let Some(pos) = cjk_kws.iter().position(|&kw| trimmed.contains(kw)) {
         score = 320 - (pos as i32 * 5).min(100);
     }
 
     if score > 0 {
+        // Prevent cross-state false positives for overlapping CJK/compound names.
+        match state {
+            AnimState::Walk => {
+                if lower.contains("crouch")
+                    || lower.contains("sneak")
+                    || trimmed.contains("しゃがみ")
+                    || trimmed.contains('蹲')
+                {
+                    score -= 400;
+                }
+            }
+            AnimState::CrouchIdle => {
+                if lower.contains("walk")
+                    || trimmed.contains("歩き")
+                    || trimmed.contains('走')
+                {
+                    score -= 400;
+                }
+            }
+            AnimState::FallLoop => {
+                if lower.contains("land")
+                    || trimmed.contains("着地")
+                    || trimmed.contains("落地")
+                    || trimmed.contains("著陸")
+                    || trimmed.contains("着陆")
+                {
+                    score -= 400;
+                }
+            }
+            _ => {}
+        }
+
         for bad in ["back", "backward", "left", "right", "hurt", "dead", "death", "die", "strafe"] {
             if tokens.iter().any(|t| t == bad) {
                 score -= 80;
@@ -648,6 +684,7 @@ fn score_name_for_state(name: &str, state: AnimState) -> i32 {
         }
         // Prefer shorter clean names when scores tie (e.g. `Idle` over `Idle_Variation_02`).
         score -= (tokens.len() as i32).min(10);
+        score -= (trimmed.chars().count() as i32 / 8).min(6);
     }
     score
 }
@@ -675,6 +712,10 @@ pub struct StateOverride {
     pub selector: ClipSelector,
     pub speed: f32,
     pub looping: Option<bool>,
+    pub yaw_offset_deg: f32,
+    pub hips_y_offset: f32,
+    pub auto_ground: bool,
+    pub disable_overlays: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -747,6 +788,10 @@ impl AnimOverrideConfig {
                     selector: sel,
                     speed: 1.0,
                     looping: None,
+                    yaw_offset_deg: 0.0,
+                    hips_y_offset: 0.0,
+                    auto_ground: true,
+                    disable_overlays: false,
                 });
             }
             if let Some(map) = v.as_object() {
@@ -759,10 +804,33 @@ impl AnimOverrideConfig {
                     .unwrap_or(1.0)
                     .clamp(0.05, 8.0);
                 let looping = map.get("loop").and_then(JsonValue::as_bool);
+                let yaw_offset_deg = map
+                    .get("yaw_offset_deg")
+                    .and_then(JsonValue::as_f32)
+                    .filter(|y| y.is_finite())
+                    .unwrap_or(0.0);
+                let hips_y_offset = map
+                    .get("hips_y_offset")
+                    .and_then(JsonValue::as_f32)
+                    .filter(|y| y.is_finite())
+                    .unwrap_or(0.0)
+                    .clamp(-2.0, 2.0);
+                let auto_ground = map
+                    .get("auto_ground")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true);
+                let disable_overlays = map
+                    .get("disable_overlays")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
                 return Some(StateOverride {
                     selector,
                     speed,
                     looping,
+                    yaw_offset_deg,
+                    hips_y_offset,
+                    auto_ground,
+                    disable_overlays,
                 });
             }
             None
@@ -1046,47 +1114,175 @@ fn collect_vrma_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 pub struct TargetRigCache {
     pub rest_world_mats: Vec<Mat4>,
     pub parent_rest_world_rots: Vec<Quat>,
+    pub hips_parent_rest_world_mat: Mat4,
     pub hips_parent_inv_mat: Mat4,
     pub hips_height: f32,
+    pub rest_min_foot_y: f32,
+    pub left_foot_chain: Vec<usize>,
+    pub right_foot_chain: Vec<usize>,
     pub has_humanoid: bool,
+}
+
+fn build_chain_from_hips(nodes: &[VrmNode], hips: usize, target: Option<usize>) -> Vec<usize> {
+    let Some(mut cur) = target else {
+        return Vec::new();
+    };
+    if cur >= nodes.len() || cur == hips {
+        return Vec::new();
+    }
+    let mut chain = Vec::with_capacity(6);
+    let mut guard = 0usize;
+    while cur != hips && guard < 16 {
+        chain.push(cur);
+        match nodes[cur].parent {
+            Some(p) if p < nodes.len() => cur = p,
+            _ => return Vec::new(),
+        }
+        guard += 1;
+    }
+    if cur != hips {
+        return Vec::new();
+    }
+    chain.reverse();
+    chain
 }
 
 impl TargetRigCache {
     pub fn build(model: &VrmModel) -> Self {
         let (rest_world_mats, parent_rest_world_rots) =
             compute_nodes_rest_world(&model.nodes, &model.topo_order);
-        let (hips_parent_inv_mat, hips_height) = if let Some(hips) = model.humanoid.hips
+        let (
+            hips_parent_rest_world_mat,
+            hips_parent_inv_mat,
+            hips_height,
+            left_foot_chain,
+            right_foot_chain,
+            rest_min_foot_y,
+        ) = if let Some(hips) = model.humanoid.hips
             && hips < model.nodes.len()
         {
-            let parent_inv = model.nodes[hips]
+            let parent_mat = model.nodes[hips]
                 .parent
                 .and_then(|p| rest_world_mats.get(p).copied())
-                .map(Mat4::inverse_trs)
                 .unwrap_or(Mat4::IDENTITY);
+            let parent_inv = parent_mat.inverse_trs();
             let h = (rest_world_mats[hips].translation().y - model.min_y).max(0.05);
-            (parent_inv, h)
+            let left_chain = build_chain_from_hips(&model.nodes, hips, model.humanoid.left_foot);
+            let right_chain = build_chain_from_hips(&model.nodes, hips, model.humanoid.right_foot);
+            let left_y = left_chain
+                .last()
+                .and_then(|&idx| rest_world_mats.get(idx))
+                .map(|m| m.translation().y);
+            let right_y = right_chain
+                .last()
+                .and_then(|&idx| rest_world_mats.get(idx))
+                .map(|m| m.translation().y);
+            let min_foot_y = match (left_y, right_y) {
+                (Some(l), Some(r)) => l.min(r),
+                (Some(l), None) => l,
+                (None, Some(r)) => r,
+                (None, None) => 0.0,
+            };
+            (
+                parent_mat,
+                parent_inv,
+                h,
+                left_chain,
+                right_chain,
+                min_foot_y,
+            )
         } else {
-            (Mat4::IDENTITY, 1.0)
+            (Mat4::IDENTITY, Mat4::IDENTITY, 1.0, Vec::new(), Vec::new(), 0.0)
         };
         let has_humanoid = model.humanoid.hips.is_some() && model.humanoid_map.len() >= 4;
         Self {
             rest_world_mats,
             parent_rest_world_rots,
+            hips_parent_rest_world_mat,
             hips_parent_inv_mat,
             hips_height,
+            rest_min_foot_y,
+            left_foot_chain,
+            right_foot_chain,
             has_humanoid,
         }
     }
 }
 
+/// Per-clip calibration options for VRMA evaluation.
+#[derive(Clone, Copy, Debug)]
+pub struct VrmaCorrection {
+    pub yaw_offset_deg: f32,
+    pub hips_y_offset: f32,
+    pub auto_ground: bool,
+}
+
+impl Default for VrmaCorrection {
+    fn default() -> Self {
+        Self {
+            yaw_offset_deg: 0.0,
+            hips_y_offset: 0.0,
+            auto_ground: true,
+        }
+    }
+}
+
+fn compute_min_foot_world_y(
+    target_rig: &TargetRigCache,
+    dst_hips: usize,
+    local_trans: &[Vec3],
+    local_rots: &[Quat],
+    local_scales: &[Vec3],
+) -> Option<f32> {
+    if target_rig.left_foot_chain.is_empty() && target_rig.right_foot_chain.is_empty() {
+        return None;
+    }
+    let hips_world = target_rig.hips_parent_rest_world_mat.mul(Mat4::from_trs(
+        local_trans[dst_hips],
+        local_rots[dst_hips],
+        local_scales[dst_hips],
+    ));
+
+    let eval_chain = |chain: &[usize]| -> Option<f32> {
+        if chain.is_empty() {
+            return None;
+        }
+        let mut m = hips_world;
+        for &idx in chain {
+            if idx >= local_trans.len() || idx >= local_rots.len() || idx >= local_scales.len() {
+                return None;
+            }
+            m = m.mul(Mat4::from_trs(
+                local_trans[idx],
+                local_rots[idx],
+                local_scales[idx],
+            ));
+        }
+        let y = m.translation().y;
+        y.is_finite().then_some(y)
+    };
+
+    match (
+        eval_chain(&target_rig.left_foot_chain),
+        eval_chain(&target_rig.right_foot_chain),
+    ) {
+        (Some(l), Some(r)) => Some(l.min(r)),
+        (Some(l), None) => Some(l),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
 /// Evaluates a `.vrma` clip onto a target humanoid `VrmModel` using canonical T-pose
-/// rotation retargeting and pelvis height ratio scaling.
+/// rotation retargeting, pelvis height ratio scaling, yaw calibration, and auto foot grounding.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_vrma_clip(
     vrma: &VrmaClip,
     model: &VrmModel,
     target_rig: &TargetRigCache,
     pose: &PoseInput,
+    state: AnimState,
+    correction: VrmaCorrection,
     effective_head_yaw_rel_deg: f32,
     time_sec: f32,
     looping: bool,
@@ -1174,6 +1370,16 @@ pub fn evaluate_vrma_clip(
 
     // Step 3: Convert canonical world-space rotations into target bone local space.
     let is_vrm0 = model.version == VrmVersion::Vrm0;
+    let has_yaw_offset = correction.yaw_offset_deg.abs() > 1e-4;
+    let q_yaw = if has_yaw_offset {
+        Quat::from_axis_angle(Vec3::Y, correction.yaw_offset_deg.to_radians())
+    } else {
+        Quat::IDENTITY
+    };
+    if has_yaw_offset && !norm_rots.contains_key("hips") {
+        norm_rots.insert("hips", Quat::IDENTITY);
+    }
+
     for (bone_name, q_norm) in norm_rots {
         let Some(&dst_node) = model.humanoid_map.get(bone_name) else {
             continue;
@@ -1181,11 +1387,14 @@ pub fn evaluate_vrma_clip(
         if dst_node >= model.nodes.len() || dst_node >= local_rots.len() {
             continue;
         }
-        let q_target = if is_vrm0 {
+        let mut q_target = if is_vrm0 {
             Quat::from_xyzw(-q_norm.x, q_norm.y, -q_norm.z, q_norm.w).normalize()
         } else {
             q_norm
         };
+        if has_yaw_offset && bone_name == "hips" {
+            q_target = q_yaw.mul(q_target).normalize();
+        }
         let p_dst = target_rig
             .parent_rest_world_rots
             .get(dst_node)
@@ -1219,14 +1428,65 @@ pub fn evaluate_vrma_clip(
         }
         let ratio = (target_rig.hips_height / vrma.source_hips_height.max(0.05)).clamp(0.15, 5.0);
         let scaled = delta_world_src * ratio;
-        let delta_world_dst = if is_vrm0 {
+        let mut delta_world_dst = if is_vrm0 {
             Vec3::new(-scaled.x, scaled.y, -scaled.z)
         } else {
             scaled
         };
+        if has_yaw_offset {
+            delta_world_dst = q_yaw.rotate_vec3(delta_world_dst);
+        }
         let delta_local_dst = target_rig.hips_parent_inv_mat.transform_dir(delta_world_dst);
         if delta_local_dst.is_finite() {
             local_trans[dst_hips] = model.nodes[dst_hips].rest_translation + delta_local_dst;
+        }
+    }
+
+    // Step 4b: Lightweight 2-chain FK Auto Foot Grounding (Y-Clamp) + manual hips_y_offset.
+    if let Some(dst_hips) = model.humanoid.hips
+        && dst_hips < model.nodes.len()
+        && dst_hips < local_trans.len()
+        && dst_hips < local_rots.len()
+        && dst_hips < local_scales.len()
+    {
+        let is_grounded_state = matches!(
+            state,
+            AnimState::Idle
+                | AnimState::Walk
+                | AnimState::Run
+                | AnimState::CrouchIdle
+                | AnimState::CrouchWalk
+                | AnimState::Land
+        );
+        let mut dy_world = 0.0f32;
+        if correction.auto_ground
+            && is_grounded_state
+            && let Some(min_foot_y) = compute_min_foot_world_y(
+                target_rig,
+                dst_hips,
+                local_trans,
+                local_rots,
+                local_scales,
+            )
+        {
+            if min_foot_y < target_rig.rest_min_foot_y - 0.01 {
+                dy_world = target_rig.rest_min_foot_y - min_foot_y;
+            } else if matches!(state, AnimState::Idle | AnimState::CrouchIdle)
+                && min_foot_y > target_rig.rest_min_foot_y + 0.02
+            {
+                let excess = min_foot_y - (target_rig.rest_min_foot_y + 0.02);
+                let blend = (excess / 0.03).clamp(0.0, 1.0);
+                dy_world = (target_rig.rest_min_foot_y - min_foot_y) * blend;
+            }
+        }
+        dy_world += correction.hips_y_offset;
+        if dy_world.abs() > 1e-5 {
+            let delta_local = target_rig
+                .hips_parent_inv_mat
+                .transform_dir(Vec3::new(0.0, dy_world, 0.0));
+            if delta_local.is_finite() {
+                local_trans[dst_hips] += delta_local;
+            }
         }
     }
 
@@ -1247,6 +1507,85 @@ pub fn evaluate_vrma_clip(
 }
 
 // ============================================================================
+// Upper-Body Mask & Layered Action Blending (Attack / Mining While Moving)
+// ============================================================================
+
+const UPPER_ACTION_FADE_IN_SEC: f32 = 0.06;
+const UPPER_ACTION_FADE_OUT_SEC: f32 = 0.12;
+
+/// Per-node blend weights for upper-body layered actions.
+/// Includes `spine` (`0.65`), `chest`, `upper_chest`, `neck`, `head`, clavicles, arms, hands,
+/// and all 30 finger bones (`1.0`). Explicitly excludes `hips`, legs, feet, and toes (`0.0`).
+#[derive(Clone, Debug, Default)]
+pub struct UpperBodyMask {
+    weights: Vec<f32>,
+}
+
+impl UpperBodyMask {
+    pub fn build(model: &VrmModel) -> Self {
+        let mut weights = vec![0.0f32; model.nodes.len()];
+        let mut mark = |opt: Option<usize>, w: f32| {
+            if let Some(idx) = opt
+                && idx < weights.len()
+            {
+                weights[idx] = w;
+            }
+        };
+        let hb = model.humanoid;
+        mark(hb.spine, 0.65);
+        mark(hb.chest, 1.0);
+        mark(hb.upper_chest, 1.0);
+        mark(hb.neck, 1.0);
+        mark(hb.head, 1.0);
+        mark(hb.left_shoulder, 1.0);
+        mark(hb.right_shoulder, 1.0);
+        mark(hb.left_upper_arm, 1.0);
+        mark(hb.left_lower_arm, 1.0);
+        mark(hb.left_hand, 1.0);
+        mark(hb.right_upper_arm, 1.0);
+        mark(hb.right_lower_arm, 1.0);
+        mark(hb.right_hand, 1.0);
+
+        let mut mark_hand = |hand: crate::vrm::HandBones| {
+            for f in [hand.thumb, hand.index, hand.middle, hand.ring, hand.little] {
+                mark(f.proximal, 1.0);
+                mark(f.intermediate, 1.0);
+                mark(f.distal, 1.0);
+            }
+        };
+        mark_hand(hb.left_fingers);
+        mark_hand(hb.right_fingers);
+
+        Self { weights }
+    }
+
+    pub fn weight(&self, node_idx: usize) -> f32 {
+        self.weights.get(node_idx).copied().unwrap_or(0.0)
+    }
+
+    pub fn contains(&self, node_idx: usize) -> bool {
+        self.weight(node_idx) > 0.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct UpperBodyActionLayer {
+    active: bool,
+    weight: f32,
+    time: f32,
+    clip: Option<ResolvedBinding>,
+}
+
+impl UpperBodyActionLayer {
+    fn reset(&mut self) {
+        self.active = false;
+        self.weight = 0.0;
+        self.time = 0.0;
+        self.clip = None;
+    }
+}
+
+// ============================================================================
 // State Machine & 0.15s Cross-Fade Controller
 // ============================================================================
 
@@ -1261,6 +1600,44 @@ struct ResolvedBinding {
     source: ClipSource,
     speed: f32,
     looping: bool,
+    yaw_offset_deg: f32,
+    hips_y_offset: f32,
+    auto_ground: bool,
+    disable_overlays: bool,
+}
+
+impl ResolvedBinding {
+    fn from_source(source: ClipSource, speed: f32, looping: bool) -> Self {
+        Self {
+            source,
+            speed,
+            looping,
+            yaw_offset_deg: 0.0,
+            hips_y_offset: 0.0,
+            auto_ground: true,
+            disable_overlays: false,
+        }
+    }
+
+    fn from_override(source: ClipSource, ov: &StateOverride, state: AnimState) -> Self {
+        Self {
+            source,
+            speed: ov.speed,
+            looping: ov.looping.unwrap_or(state.is_looping()),
+            yaw_offset_deg: ov.yaw_offset_deg,
+            hips_y_offset: ov.hips_y_offset,
+            auto_ground: ov.auto_ground,
+            disable_overlays: ov.disable_overlays,
+        }
+    }
+
+    fn correction(self) -> VrmaCorrection {
+        VrmaCorrection {
+            yaw_offset_deg: self.yaw_offset_deg,
+            hips_y_offset: self.hips_y_offset,
+            auto_ground: self.auto_ground,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1296,6 +1673,8 @@ pub struct AnimController {
     enabled: bool,
     cross_fade_override: Option<f32>,
     target_rig: TargetRigCache,
+    upper_mask: UpperBodyMask,
+    upper_action: UpperBodyActionLayer,
     bindings: [Option<ResolvedBinding>; AnimState::COUNT],
     current_state: AnimState,
     current_layer: ActiveLayer,
@@ -1310,6 +1689,9 @@ pub struct AnimController {
     last_trans: Vec<Vec3>,
     last_rots: Vec<Quat>,
     last_scales: Vec<Vec3>,
+    upper_trans: Vec<Vec3>,
+    upper_rots: Vec<Quat>,
+    upper_scales: Vec<Vec3>,
     scratch_world: Vec<Mat4>,
     // Procedural critically damped posture weights, natural hand pose layer & eye look-at
     proc_damp: ProceduralDampState,
@@ -1323,6 +1705,7 @@ pub struct AnimController {
     prev_world_pos: Option<[f64; 3]>,
     smoothed_vy: f32,
     smoothed_horiz_speed: f32,
+    clip_speed_scale: f32,
     was_running: bool,
     was_walking: bool,
     was_swinging: bool,
@@ -1345,6 +1728,8 @@ impl AnimController {
             enabled: true,
             cross_fade_override: None,
             target_rig: TargetRigCache::default(),
+            upper_mask: UpperBodyMask::default(),
+            upper_action: UpperBodyActionLayer::default(),
             bindings: [None; AnimState::COUNT],
             current_state: AnimState::Idle,
             current_layer: ActiveLayer::Procedural(AnimState::Idle),
@@ -1358,6 +1743,9 @@ impl AnimController {
             last_trans: Vec::new(),
             last_rots: Vec::new(),
             last_scales: Vec::new(),
+            upper_trans: Vec::new(),
+            upper_rots: Vec::new(),
+            upper_scales: Vec::new(),
             scratch_world: Vec::new(),
             proc_damp: ProceduralDampState::default(),
             hand_ctrl: HandPoseController::default(),
@@ -1368,6 +1756,7 @@ impl AnimController {
             prev_world_pos: None,
             smoothed_vy: 0.0,
             smoothed_horiz_speed: 0.0,
+            clip_speed_scale: 1.0,
             was_running: false,
             was_walking: false,
             was_swinging: false,
@@ -1428,6 +1817,7 @@ impl AnimController {
     pub fn reset(&mut self) {
         self.current_state = AnimState::Idle;
         self.current_layer = ActiveLayer::Procedural(AnimState::Idle);
+        self.upper_action.reset();
         self.blend_active = false;
         self.has_last_pose = false;
         self.fade_elapsed = 0.0;
@@ -1439,6 +1829,7 @@ impl AnimController {
         self.prev_world_pos = None;
         self.smoothed_vy = 0.0;
         self.smoothed_horiz_speed = 0.0;
+        self.clip_speed_scale = 1.0;
         self.was_running = false;
         self.was_walking = false;
         self.was_swinging = false;
@@ -1450,6 +1841,7 @@ impl AnimController {
     /// Recomputes target rig cache and state -> clip bindings for `model` and `vrma_lib`.
     pub fn rebuild(&mut self, model: &VrmModel, vrma_lib: &VrmaLibrary) {
         self.target_rig = TargetRigCache::build(model);
+        self.upper_mask = UpperBodyMask::build(model);
         self.hand_ctrl.rebuild(model, &self.target_rig.rest_world_mats);
         self.cross_fade_override = model
             .anim_overrides
@@ -1482,30 +1874,30 @@ impl AnimController {
                     }
                     ClipSelector::Index(idx) => {
                         if *idx < model.animations.len() {
-                            bindings[slot] = Some(ResolvedBinding {
-                                source: ClipSource::Embedded(*idx),
-                                speed: ov.speed,
-                                looping: ov.looping.unwrap_or(state.is_looping()),
-                            });
+                            bindings[slot] = Some(ResolvedBinding::from_override(
+                                ClipSource::Embedded(*idx),
+                                ov,
+                                state,
+                            ));
                             any_embedded_matched = true;
                         }
                     }
                     ClipSelector::Name(name) => {
                         if let Some(idx) = find_embedded_by_name(&model.animations, name) {
-                            bindings[slot] = Some(ResolvedBinding {
-                                source: ClipSource::Embedded(idx),
-                                speed: ov.speed,
-                                looping: ov.looping.unwrap_or(state.is_looping()),
-                            });
+                            bindings[slot] = Some(ResolvedBinding::from_override(
+                                ClipSource::Embedded(idx),
+                                ov,
+                                state,
+                            ));
                             any_embedded_matched = true;
                         } else if use_vrma
                             && let Some(idx) = vrma_lib.find_by_name(name)
                         {
-                            bindings[slot] = Some(ResolvedBinding {
-                                source: ClipSource::Vrma(idx),
-                                speed: ov.speed,
-                                looping: ov.looping.unwrap_or(state.is_looping()),
-                            });
+                            bindings[slot] = Some(ResolvedBinding::from_override(
+                                ClipSource::Vrma(idx),
+                                ov,
+                                state,
+                            ));
                         }
                     }
                 }
@@ -1514,22 +1906,22 @@ impl AnimController {
 
             // 2. Embedded `.glb` clip matched by keyword
             if let Some(idx) = best_match_index(&embedded_names, state) {
-                bindings[slot] = Some(ResolvedBinding {
-                    source: ClipSource::Embedded(idx),
-                    speed: 1.0,
-                    looping: state.is_looping(),
-                });
+                bindings[slot] = Some(ResolvedBinding::from_source(
+                    ClipSource::Embedded(idx),
+                    1.0,
+                    state.is_looping(),
+                ));
                 any_embedded_matched = true;
                 continue;
             }
 
             // 3. VRMA clip matched by filename / clip keyword
             if use_vrma && let Some(idx) = best_match_index(&vrma_names, state) {
-                bindings[slot] = Some(ResolvedBinding {
-                    source: ClipSource::Vrma(idx),
-                    speed: 1.0,
-                    looping: state.is_looping(),
-                });
+                bindings[slot] = Some(ResolvedBinding::from_source(
+                    ClipSource::Vrma(idx),
+                    1.0,
+                    state.is_looping(),
+                ));
             }
         }
 
@@ -1544,9 +1936,9 @@ impl AnimController {
             && let Some(walk_bind) = bindings[walk_slot]
         {
             bindings[run_slot] = Some(ResolvedBinding {
-                source: walk_bind.source,
                 speed: walk_bind.speed * 1.35,
                 looping: true,
+                ..walk_bind
             });
         }
 
@@ -1568,11 +1960,11 @@ impl AnimController {
         if has_embedded && !self.target_rig.has_humanoid {
             let fallback_idle = bindings[AnimState::Idle as usize]
                 .or(if !any_embedded_matched {
-                    Some(ResolvedBinding {
-                        source: ClipSource::Embedded(0),
-                        speed: 1.0,
-                        looping: true,
-                    })
+                    Some(ResolvedBinding::from_source(
+                        ClipSource::Embedded(0),
+                        1.0,
+                        true,
+                    ))
                 } else {
                     bindings[walk_slot]
                 });
@@ -1678,7 +2070,11 @@ impl AnimController {
         self.prev_world_pos = Some(pose.world_pos);
     }
 
-    fn select_state(&mut self, pose: &PoseInput, dt: f32) -> (AnimState, Option<ResolvedBinding>) {
+    fn select_state(
+        &mut self,
+        pose: &PoseInput,
+        dt: f32,
+    ) -> (AnimState, Option<ResolvedBinding>, bool, bool) {
         let speed = pose.walk_speed;
         let h = if pose.horiz_speed > 1e-4 {
             pose.horiz_speed
@@ -1711,7 +2107,13 @@ impl AnimController {
         let crouch_active = !gliding && !swimming && !riding && pose.crouching;
 
         // Detect landing moment with meaningful impact impulse
-        if !self.was_on_ground && pose.on_ground && pose.landing_impulse > 0.15 && !riding && !swimming && !gliding {
+        if !self.was_on_ground
+            && pose.on_ground
+            && pose.landing_impulse > 0.15
+            && !riding
+            && !swimming
+            && !gliding
+        {
             self.land_timer = 0.18;
         } else if !pose.on_ground || riding || swimming || gliding {
             self.land_timer = 0.0;
@@ -1720,39 +2122,13 @@ impl AnimController {
         }
         self.was_on_ground = pose.on_ground;
 
-        let attack_bind = if self.enabled {
-            self.bindings[AnimState::Attack as usize]
-        } else {
-            None
-        };
-        let attack_active = if attack_bind.is_some() {
-            if let ActiveLayer::Clip {
-                state: AnimState::Attack,
-                time,
-                ..
-            } = self.current_layer
-            {
-                let finished = time >= self.last_clip_hint_duration();
-                if swinging && (!finished || just_swung) {
-                    true
-                } else {
-                    !finished && !just_swung
-                }
-            } else {
-                swinging
-            }
-        } else {
-            false
-        };
-
-        let state = if riding {
+        // Determine base locomotion / posture state first.
+        let base_state = if riding {
             AnimState::Ride
         } else if gliding {
             AnimState::Glide
         } else if swimming {
             AnimState::Swim
-        } else if attack_active {
-            AnimState::Attack
         } else if treading_water {
             AnimState::TreadWater
         } else if !pose.on_ground {
@@ -1777,8 +2153,46 @@ impl AnimController {
             AnimState::Idle
         };
 
+        // Full-body Attack is only allowed when stationary (Idle / CrouchIdle) AND an Attack clip
+        // is bound. While moving, airborne, or swimming, Base Layer stays on locomotion and
+        // `UpperBodyActionLayer` handles the attack overlay without interrupting leg gait.
+        let is_stationary = matches!(base_state, AnimState::Idle | AnimState::CrouchIdle);
+        let attack_bind = if self.enabled {
+            self.bindings[AnimState::Attack as usize]
+        } else {
+            None
+        };
+        let full_body_attack = if is_stationary && attack_bind.is_some() {
+            if let ActiveLayer::Clip {
+                state: AnimState::Attack,
+                time,
+                ..
+            } = self.current_layer
+            {
+                let finished = time >= self.last_clip_hint_duration();
+                if swinging && (!finished || just_swung) {
+                    true
+                } else {
+                    !finished && !just_swung
+                }
+            } else {
+                swinging
+            }
+        } else {
+            false
+        };
+
+        let state = if full_body_attack {
+            AnimState::Attack
+        } else {
+            base_state
+        };
+
         let binding = if self.enabled {
-            if state == AnimState::Ride && self.target_rig.has_humanoid && self.bindings[state as usize].is_none() {
+            if state == AnimState::Ride
+                && self.target_rig.has_humanoid
+                && self.bindings[state as usize].is_none()
+            {
                 None
             } else {
                 self.bindings[state as usize]
@@ -1786,7 +2200,7 @@ impl AnimController {
         } else {
             None
         };
-        (state, binding)
+        (state, binding, swinging, just_swung)
     }
 
     fn last_clip_hint_duration(&self) -> f32 {
@@ -1811,6 +2225,9 @@ impl AnimController {
         self.last_trans.resize(n, Vec3::ZERO);
         self.last_rots.resize(n, Quat::IDENTITY);
         self.last_scales.resize(n, Vec3::new(1.0, 1.0, 1.0));
+        self.upper_trans.resize(n, Vec3::ZERO);
+        self.upper_rots.resize(n, Quat::IDENTITY);
+        self.upper_scales.resize(n, Vec3::new(1.0, 1.0, 1.0));
         self.scratch_world.resize(n, Mat4::IDENTITY);
 
         let dt = pose.dt_sec.clamp(0.0, 0.1);
@@ -1829,9 +2246,9 @@ impl AnimController {
             );
         }
 
-        let mut sel = self.select_state(pose, dt);
-        // Refine one-shot Attack completion using the actual clip duration.
-        if sel.0 == AnimState::Attack
+        let (mut next_state, mut next_binding, swinging, just_swung) = self.select_state(pose, dt);
+        // Refine one-shot full-body Attack completion using the actual clip duration.
+        if next_state == AnimState::Attack
             && let ActiveLayer::Clip {
                 state: AnimState::Attack,
                 binding,
@@ -1839,18 +2256,41 @@ impl AnimController {
             } = self.current_layer
         {
             let dur = clip_duration(binding.source, model, vrma_lib).max(0.15);
-            if time >= dur && !detect_attack_swing(pose) {
-                sel = (
-                    AnimState::Idle,
-                    if self.enabled {
-                        self.bindings[AnimState::Idle as usize]
-                    } else {
-                        None
-                    },
-                );
+            if time >= dur && !swinging {
+                next_state = if pose.crouching {
+                    AnimState::CrouchIdle
+                } else {
+                    AnimState::Idle
+                };
+                next_binding = if self.enabled {
+                    self.bindings[next_state as usize]
+                } else {
+                    None
+                };
             }
         }
-        let (next_state, next_binding) = sel;
+
+        // Capture mid-attack time if transitioning out of a stationary full-body Attack into
+        // movement, so `UpperBodyActionLayer` seamlessly continues the upper-body slash.
+        let handoff_attack = if next_state != AnimState::Attack {
+            if let ActiveLayer::Clip {
+                state: AnimState::Attack,
+                binding,
+                time,
+            } = self.current_layer
+            {
+                let dur = clip_duration(binding.source, model, vrma_lib).max(0.15);
+                if time < dur {
+                    Some((binding, time))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         self.current_state = next_state;
 
@@ -1893,9 +2333,44 @@ impl AnimController {
             };
         }
 
-        // Advance playback timer for clip layers.
-        if let ActiveLayer::Clip { binding, time, .. } = &mut self.current_layer {
-            *time += dt * binding.speed;
+        // Advance playback timer for clip layers with locomotion speed sync & backward detection.
+        if let ActiveLayer::Clip {
+            state,
+            binding,
+            time,
+        } = &mut self.current_layer
+        {
+            let ref_speed = match *state {
+                AnimState::Walk => Some(4.3f32),
+                AnimState::Run => Some(5.6f32),
+                AnimState::CrouchWalk => Some(1.3f32),
+                _ => None,
+            };
+            if let Some(ref_spd) = ref_speed {
+                let h = if pose.horiz_speed > 1e-4 {
+                    pose.horiz_speed
+                } else {
+                    self.smoothed_horiz_speed
+                };
+                let target_scale = if h > 1e-4 {
+                    (h / ref_spd).clamp(0.45, 1.75)
+                } else {
+                    1.0
+                };
+                let alpha = (dt / 0.10).clamp(0.05, 0.5);
+                self.clip_speed_scale += (target_scale - self.clip_speed_scale) * alpha;
+                let rate = binding.speed * self.clip_speed_scale;
+                if pose.local_vel[1] < -0.25 {
+                    *time -= dt * rate;
+                } else {
+                    *time += dt * rate;
+                }
+            } else {
+                self.clip_speed_scale = 1.0;
+                *time += dt * binding.speed;
+            }
+        } else {
+            self.clip_speed_scale = 1.0;
         }
 
         // === Layer 1 (Base Layer): Evaluate Procedural / .vrma / embedded .glb ===
@@ -1923,40 +2398,149 @@ impl AnimController {
         );
 
         // === Layer 2 (Additive Micro-Motion Layer): Breathing + Inertia / Impact Overlay ===
-        let breath_scale = match self.current_layer {
-            ActiveLayer::Procedural(_) => {
-                if pose.gliding {
-                    0.35
-                } else if pose.swimming {
-                    0.45
-                } else {
-                    1.0
-                }
-            }
-            ActiveLayer::Clip { .. } => 0.65,
-        };
-        apply_breathing_overlay(model, &self.proc_damp, breath_scale, local_rots);
-
-        let inertia_scale = match self.current_layer {
-            ActiveLayer::Procedural(_) => 1.0,
-            ActiveLayer::Clip { .. } => 0.72,
-        };
-        apply_inertia_and_impact_overlay(
-            model,
-            &self.proc_damp,
-            pose,
-            inertia_scale,
-            local_rots,
-            local_trans,
+        let disable_overlays = matches!(
+            self.current_layer,
+            ActiveLayer::Clip { binding, .. } if binding.disable_overlays
         );
+        if !disable_overlays {
+            let breath_scale = match self.current_layer {
+                ActiveLayer::Procedural(_) => {
+                    if pose.gliding {
+                        0.35
+                    } else if pose.swimming {
+                        0.45
+                    } else {
+                        1.0
+                    }
+                }
+                ActiveLayer::Clip { .. } => 0.65,
+            };
+            apply_breathing_overlay(model, &self.proc_damp, breath_scale, local_rots);
+
+            let inertia_scale = match self.current_layer {
+                ActiveLayer::Procedural(_) => 1.0,
+                ActiveLayer::Clip { .. } => 0.72,
+            };
+            apply_inertia_and_impact_overlay(
+                model,
+                &self.proc_damp,
+                pose,
+                inertia_scale,
+                local_rots,
+                local_trans,
+            );
+        }
+
+        // Update Upper-Body Action Layer state & blend weight (0.06s fade-in, 0.12s fade-out).
+        let attack_bind = if self.enabled {
+            self.bindings[AnimState::Attack as usize]
+        } else {
+            None
+        };
+        let is_full_body_attack = matches!(
+            self.current_layer,
+            ActiveLayer::Clip {
+                state: AnimState::Attack,
+                ..
+            }
+        );
+        if is_full_body_attack || pose.gliding {
+            self.upper_action.active = false;
+            self.upper_action.weight = 0.0;
+            self.upper_action.clip = None;
+        } else if let Some((handoff_bind, handoff_time)) = handoff_attack {
+            self.upper_action.active = true;
+            self.upper_action.clip = Some(handoff_bind);
+            self.upper_action.time = handoff_time + dt * handoff_bind.speed;
+            self.upper_action.weight = 1.0;
+        } else if let Some(atk_bind) = attack_bind {
+            if just_swung {
+                self.upper_action.active = true;
+                self.upper_action.clip = Some(atk_bind);
+                self.upper_action.time = 0.0;
+            } else if self.upper_action.active && self.upper_action.clip.is_some() {
+                self.upper_action.time += dt * atk_bind.speed;
+                let dur = clip_duration(atk_bind.source, model, vrma_lib).max(0.15);
+                if self.upper_action.time >= dur {
+                    if swinging {
+                        self.upper_action.time = 0.0;
+                    } else {
+                        self.upper_action.active = false;
+                    }
+                }
+            } else if swinging {
+                self.upper_action.active = true;
+                self.upper_action.clip = Some(atk_bind);
+                self.upper_action.time = 0.0;
+            }
+        } else {
+            // No Attack clip bound: only layer vanilla arm swing when Base Layer is a `.vrma`/`.glb`
+            // clip (procedural Base Layer already applies vanilla swing inside `evaluate_procedural_pose`).
+            if matches!(self.current_layer, ActiveLayer::Clip { .. }) && swinging {
+                self.upper_action.active = true;
+                self.upper_action.clip = None;
+            } else {
+                self.upper_action.active = false;
+            }
+        }
+
+        if self.upper_action.active {
+            self.upper_action.weight =
+                (self.upper_action.weight + dt / UPPER_ACTION_FADE_IN_SEC).min(1.0);
+        } else {
+            self.upper_action.weight =
+                (self.upper_action.weight - dt / UPPER_ACTION_FADE_OUT_SEC).max(0.0);
+            if self.upper_action.weight <= 1e-4 {
+                self.upper_action.clip = None;
+            }
+        }
+
+        // === Layer 2.5 (Upper-Body Action Layer): Layered Attack / Mining Overlay ===
+        let mut upper_has_left_fingers = false;
+        let mut upper_has_right_fingers = false;
+        if self.upper_action.weight > 1e-4 {
+            if let Some(atk_bind) = self.upper_action.clip {
+                let atk_layer = ActiveLayer::Clip {
+                    state: AnimState::Attack,
+                    binding: atk_bind,
+                    time: self.upper_action.time,
+                };
+                evaluate_layer(
+                    atk_layer,
+                    model,
+                    vrma_lib,
+                    &self.target_rig,
+                    pose,
+                    &self.proc_damp,
+                    &mut self.scratch_world,
+                    &mut self.upper_trans,
+                    &mut self.upper_rots,
+                    &mut self.upper_scales,
+                );
+                for i in 0..n {
+                    let mw = self.upper_mask.weight(i);
+                    if mw > 0.0 {
+                        let w = (self.upper_action.weight * mw).clamp(0.0, 1.0);
+                        local_rots[i] = local_rots[i].slerp(self.upper_rots[i], w);
+                    }
+                }
+                if self.upper_action.weight > 0.5 {
+                    let (ul, ur) = layer_has_finger_rotation_tracks(atk_layer, model, vrma_lib);
+                    upper_has_left_fingers = ul;
+                    upper_has_right_fingers = ur;
+                }
+            } else if matches!(self.current_layer, ActiveLayer::Clip { .. }) {
+                apply_vanilla_upper_body_swing(model, pose, self.upper_action.weight, local_rots);
+            }
+        }
 
         // === Layer 3 (Hand & Eye Layer): Independent Hand Pose + Cross-Fade + Eye Look-At ===
         let (clip_has_left_fingers, clip_has_right_fingers) =
             layer_has_finger_rotation_tracks(self.current_layer, model, vrma_lib);
         self.hand_ctrl.apply(
             pose.time_sec,
-            !clip_has_left_fingers,
-            !clip_has_right_fingers,
+            !(clip_has_left_fingers || upper_has_left_fingers),
+            !(clip_has_right_fingers || upper_has_right_fingers),
             local_rots,
         );
 
@@ -2228,7 +2812,11 @@ fn evaluate_layer(
                 local_scales,
             );
         }
-        ActiveLayer::Clip { binding, time, .. } => {
+        ActiveLayer::Clip {
+            state,
+            binding,
+            time,
+        } => {
             // Reset to rest pose first so channels omitted by the clip stay grounded.
             for (i, node) in model.nodes.iter().enumerate() {
                 if i < local_trans.len() {
@@ -2261,6 +2849,8 @@ fn evaluate_layer(
                             model,
                             target_rig,
                             pose,
+                            state,
+                            binding.correction(),
                             proc_damp.effective_head_yaw_rel_deg,
                             time,
                             binding.looping,
@@ -2383,6 +2973,7 @@ mod tests {
                 ("hips".to_owned(), 0usize),
                 ("spine".to_owned(), 1usize),
             ]),
+            expression_nodes: Vec::new(),
             rest_local_rots: vec![Quat::IDENTITY, Quat::IDENTITY],
             parent_rest_world_rots: vec![Quat::IDENTITY, parent_rot],
             hips_node: Some(0),
@@ -2406,6 +2997,8 @@ mod tests {
             &target,
             &target_rig,
             &pose,
+            AnimState::Walk,
+            VrmaCorrection::default(),
             pose.head_yaw_rel_deg,
             0.5,
             true,
@@ -2432,6 +3025,8 @@ mod tests {
             &target,
             &target_rig,
             &pose,
+            AnimState::Walk,
+            VrmaCorrection::default(),
             pose.head_yaw_rel_deg,
             0.5,
             true,
@@ -2516,5 +3111,379 @@ mod tests {
         ctrl.rebuild(&empty_model, &vrma_lib);
         ctrl.evaluate(&empty_model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
         assert_eq!(ctrl.current_source_label(), "procedural");
+    }
+
+    #[test]
+    fn thirteen_state_cjk_and_en_keyword_matching() {
+        let jp_cn_names = vec![
+            "立ち".to_owned(),
+            "歩き".to_owned(),
+            "走る".to_owned(),
+            "しゃがみ".to_owned(),
+            "しゃがみ歩き".to_owned(),
+            "ジャンプ".to_owned(),
+            "落下".to_owned(),
+            "着地".to_owned(),
+            "攻撃".to_owned(),
+            "泳ぎ".to_owned(),
+            "浮き".to_owned(),
+            "滑空".to_owned(),
+            "座り".to_owned(),
+        ];
+        for (idx, state) in AnimState::ALL.iter().copied().enumerate() {
+            assert_eq!(
+                best_match_index(&jp_cn_names, state),
+                Some(idx),
+                "state {:?} failed to match {}",
+                state,
+                jp_cn_names[idx]
+            );
+        }
+
+        let zh_names = vec![
+            "待機".to_owned(),
+            "走路".to_owned(),
+            "跑步".to_owned(),
+            "蹲".to_owned(),
+            "蹲走".to_owned(),
+            "跳".to_owned(),
+            "下落".to_owned(),
+            "落地".to_owned(),
+            "攻擊".to_owned(),
+            "游泳".to_owned(),
+            "踩水".to_owned(),
+            "滑翔".to_owned(),
+            "騎乘".to_owned(),
+        ];
+        for (idx, state) in AnimState::ALL.iter().copied().enumerate() {
+            assert_eq!(
+                best_match_index(&zh_names, state),
+                Some(idx),
+                "state {:?} failed to match {}",
+                state,
+                zh_names[idx]
+            );
+        }
+    }
+
+    #[test]
+    fn vrma_auto_ground_yaw_offset_and_override_fields() {
+        let json = r#"{
+            "states": {
+                "walk": {
+                    "clip": "walk.vrma",
+                    "speed": 1.2,
+                    "yaw_offset_deg": 180.0,
+                    "hips_y_offset": 0.05,
+                    "auto_ground": false,
+                    "disable_overlays": true
+                },
+                "idle": {
+                    "clip": "idle.vrma"
+                }
+            }
+        }"#;
+        let cfg = AnimOverrideConfig::parse_json(json).unwrap();
+        let w = &cfg.states[&AnimState::Walk];
+        assert!((w.yaw_offset_deg - 180.0).abs() < 1e-4);
+        assert!((w.hips_y_offset - 0.05).abs() < 1e-4);
+        assert!(!w.auto_ground);
+        assert!(w.disable_overlays);
+        // Backward-compatible defaults on omitted fields
+        let id = &cfg.states[&AnimState::Idle];
+        assert!((id.yaw_offset_deg).abs() < 1e-4);
+        assert!((id.hips_y_offset).abs() < 1e-4);
+        assert!(id.auto_ground);
+        assert!(!id.disable_overlays);
+
+        let target = build_procedural_test_avatar();
+        let target_rig = TargetRigCache::build(&target);
+        let hips = target.humanoid.hips.unwrap();
+        let rest_hips_y = target.nodes[hips].rest_translation.y;
+
+        // Sink hips by -0.15m in VRMA -> auto_ground lifts feet back to rest_min_foot_y in Walk.
+        let sink_vrma = VrmaClip {
+            file_name: "walk.vrma".to_owned(),
+            clip: GltfClip {
+                name: "walk".to_owned(),
+                duration: 1.0,
+                channels: vec![AnimChannel {
+                    target_node: 0,
+                    interpolation: Interpolation::Linear,
+                    times: vec![0.0, 1.0],
+                    values: TrackValues::Translation(vec![
+                        Vec3::new(0.0, rest_hips_y - 0.15, 0.0),
+                        Vec3::new(0.0, rest_hips_y - 0.15, 0.0),
+                    ]),
+                }],
+            },
+            humanoid_nodes: BTreeMap::from([("hips".to_owned(), 0usize)]),
+            expression_nodes: Vec::new(),
+            rest_local_rots: vec![Quat::IDENTITY],
+            parent_rest_world_rots: vec![Quat::IDENTITY],
+            hips_node: Some(0),
+            hips_rest_local_trans: Vec3::new(0.0, rest_hips_y, 0.0),
+            hips_parent_rest_world_mat: Mat4::IDENTITY,
+            source_hips_height: target_rig.hips_height,
+            has_hips_translation: true,
+            strip_root_motion_xz: false,
+            start_hips_xz_delta: Vec3::ZERO,
+            end_hips_xz_delta: Vec3::ZERO,
+        };
+
+        let pose = PoseInput::default();
+        let n = target.nodes.len();
+        let mut lt = vec![Vec3::ZERO; n];
+        let mut lr = vec![Quat::IDENTITY; n];
+        let mut ls = vec![Vec3::new(1.0, 1.0, 1.0); n];
+
+        evaluate_vrma_clip(
+            &sink_vrma,
+            &target,
+            &target_rig,
+            &pose,
+            AnimState::Walk,
+            VrmaCorrection::default(),
+            0.0,
+            0.0,
+            true,
+            &mut lt,
+            &mut lr,
+            &mut ls,
+        );
+        assert!(
+            (lt[hips].y - rest_hips_y).abs() < 1e-3,
+            "expected sunk hips lifted back to {}, got {}",
+            rest_hips_y,
+            lt[hips].y
+        );
+
+        // In JumpRise, auto_ground must NOT clamp hips.
+        evaluate_vrma_clip(
+            &sink_vrma,
+            &target,
+            &target_rig,
+            &pose,
+            AnimState::JumpRise,
+            VrmaCorrection::default(),
+            0.0,
+            0.0,
+            true,
+            &mut lt,
+            &mut lr,
+            &mut ls,
+        );
+        assert!((lt[hips].y - (rest_hips_y - 0.15)).abs() < 1e-3);
+
+        // yaw_offset_deg = 180.0 rotates hips by 180 deg around Y, and hips_y_offset shifts Y.
+        evaluate_vrma_clip(
+            &sink_vrma,
+            &target,
+            &target_rig,
+            &pose,
+            AnimState::Idle,
+            VrmaCorrection {
+                yaw_offset_deg: 180.0,
+                hips_y_offset: 0.04,
+                auto_ground: true,
+            },
+            0.0,
+            0.0,
+            true,
+            &mut lt,
+            &mut lr,
+            &mut ls,
+        );
+        let q180 = Quat::from_axis_angle(Vec3::Y, std::f32::consts::PI);
+        assert!(lr[hips].dot(q180).abs() > 0.999);
+        assert!((lt[hips].y - (rest_hips_y + 0.04)).abs() < 1e-3);
+
+        // Floating Idle (+0.12m) is pressed back down to rest_min_foot_y.
+        let mut float_vrma = sink_vrma;
+        float_vrma.clip.channels[0].values = TrackValues::Translation(vec![
+            Vec3::new(0.0, rest_hips_y + 0.12, 0.0),
+            Vec3::new(0.0, rest_hips_y + 0.12, 0.0),
+        ]);
+        evaluate_vrma_clip(
+            &float_vrma,
+            &target,
+            &target_rig,
+            &pose,
+            AnimState::Idle,
+            VrmaCorrection::default(),
+            0.0,
+            0.0,
+            true,
+            &mut lt,
+            &mut lr,
+            &mut ls,
+        );
+        assert!(
+            (lt[hips].y - rest_hips_y).abs() < 1e-3,
+            "expected floating idle hips pressed back to {}, got {}",
+            rest_hips_y,
+            lt[hips].y
+        );
+    }
+
+    #[test]
+    fn locomotion_speed_sync_and_backward_reversal() {
+        let mut model = build_procedural_test_avatar();
+        let hips = model.humanoid.hips.unwrap();
+        model.animations.push(GltfClip {
+            name: "Walk".to_owned(),
+            duration: 1.0,
+            channels: vec![AnimChannel {
+                target_node: hips,
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 1.0],
+                values: TrackValues::Translation(vec![
+                    Vec3::new(0.0, 0.90, 0.0),
+                    Vec3::new(0.0, 1.90, 0.0),
+                ]),
+            }],
+        });
+
+        let vrma_lib = VrmaLibrary::default();
+        let mut ctrl = AnimController::new();
+        ctrl.rebuild(&model, &vrma_lib);
+
+        let n = model.nodes.len();
+        let mut lt = vec![Vec3::ZERO; n];
+        let mut lr = vec![Quat::IDENTITY; n];
+        let mut ls = vec![Vec3::new(1.0, 1.0, 1.0); n];
+
+        let mut pose = PoseInput::default();
+        pose.on_ground = true;
+        pose.dt_sec = 0.05;
+        pose.walk_speed = 0.6;
+        pose.horiz_speed = 2.15; // half of 4.3 m/s -> slows down toward 0.5x
+        pose.local_vel = [0.0, 2.15];
+
+        for _ in 0..8 {
+            ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        }
+        let fwd_time = match ctrl.current_layer {
+            ActiveLayer::Clip { time, .. } => time,
+            _ => panic!("expected Clip layer"),
+        };
+        assert!(fwd_time > 0.0 && fwd_time < 0.35, "expected slowed forward time, got {fwd_time}");
+
+        // Reverse direction when backing up (`local_vel[1] < -0.25`).
+        pose.local_vel = [0.0, -2.15];
+        ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        let back_time = match ctrl.current_layer {
+            ActiveLayer::Clip { time, .. } => time,
+            _ => panic!("expected Clip layer"),
+        };
+        assert!(back_time < fwd_time, "expected time to decrease when walking backward");
+    }
+
+    #[test]
+    fn upper_body_mask_and_layered_attack_while_running() {
+        let mut model = build_procedural_test_avatar();
+        let mask = UpperBodyMask::build(&model);
+        let hips = model.humanoid.hips.unwrap();
+        let spine = model.humanoid.spine.unwrap();
+        let r_arm = model.humanoid.right_upper_arm.unwrap();
+        let l_leg = model.humanoid.left_upper_leg.unwrap();
+
+        assert_eq!(mask.weight(hips), 0.0);
+        assert_eq!(mask.weight(l_leg), 0.0);
+        assert!((mask.weight(spine) - 0.65).abs() < 1e-5);
+        assert!((mask.weight(r_arm) - 1.0).abs() < 1e-5);
+
+        let run_leg_rot = Quat::from_axis_angle(Vec3::X, 0.7);
+        let atk_leg_rot = Quat::from_axis_angle(Vec3::X, -0.5);
+        let run_arm_rot = Quat::from_axis_angle(Vec3::X, 0.1);
+        let atk_arm_rot = Quat::from_axis_angle(Vec3::X, -1.2);
+
+        model.animations.push(GltfClip {
+            name: "Run".to_owned(),
+            duration: 1.0,
+            channels: vec![
+                AnimChannel {
+                    target_node: l_leg,
+                    interpolation: Interpolation::Linear,
+                    times: vec![0.0, 1.0],
+                    values: TrackValues::Rotation(vec![run_leg_rot, run_leg_rot]),
+                },
+                AnimChannel {
+                    target_node: r_arm,
+                    interpolation: Interpolation::Linear,
+                    times: vec![0.0, 1.0],
+                    values: TrackValues::Rotation(vec![run_arm_rot, run_arm_rot]),
+                },
+            ],
+        });
+        model.animations.push(GltfClip {
+            name: "Attack".to_owned(),
+            duration: 0.25,
+            channels: vec![
+                AnimChannel {
+                    target_node: l_leg,
+                    interpolation: Interpolation::Linear,
+                    times: vec![0.0, 0.25],
+                    values: TrackValues::Rotation(vec![atk_leg_rot, atk_leg_rot]),
+                },
+                AnimChannel {
+                    target_node: r_arm,
+                    interpolation: Interpolation::Linear,
+                    times: vec![0.0, 0.25],
+                    values: TrackValues::Rotation(vec![atk_arm_rot, atk_arm_rot]),
+                },
+            ],
+        });
+
+        let vrma_lib = VrmaLibrary::default();
+        let mut ctrl = AnimController::new();
+        ctrl.rebuild(&model, &vrma_lib);
+
+        let n = model.nodes.len();
+        let mut lt = vec![Vec3::ZERO; n];
+        let mut lr = vec![Quat::IDENTITY; n];
+        let mut ls = vec![Vec3::new(1.0, 1.0, 1.0); n];
+
+        // Running + swinging right arm -> Base Layer stays Run, leg keeps Run rot, arm blends to Attack rot.
+        let mut pose = PoseInput::default();
+        pose.on_ground = true;
+        pose.dt_sec = 0.04;
+        pose.sprinting = true;
+        pose.walk_speed = 1.0;
+        pose.horiz_speed = 5.6;
+        pose.local_vel = [0.0, 5.6];
+        pose.vanilla_right_arm = Some([-1.5, 0.0, 0.0]);
+        pose.vanilla_body_y_rot = 0.3;
+
+        for _ in 0..3 {
+            ctrl.evaluate(&model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        }
+        assert_eq!(ctrl.current_state(), AnimState::Run);
+        assert!(ctrl.upper_action.weight > 0.9);
+        assert!(
+            lr[l_leg].dot(run_leg_rot).abs() > 0.99,
+            "lower body leg must remain driven by Run clip"
+        );
+        assert!(
+            lr[r_arm].dot(atk_arm_rot).abs() > 0.95,
+            "upper body right arm must blend to Attack clip"
+        );
+
+        // Stationary Idle + swinging -> full-body Attack is allowed.
+        ctrl.reset();
+        let mut idle_pose = PoseInput::default();
+        idle_pose.on_ground = true;
+        idle_pose.dt_sec = 0.04;
+        idle_pose.vanilla_right_arm = Some([-1.5, 0.0, 0.0]);
+        idle_pose.vanilla_body_y_rot = 0.3;
+        ctrl.evaluate(&model, &vrma_lib, &idle_pose, &mut lt, &mut lr, &mut ls);
+        assert_eq!(ctrl.current_state(), AnimState::Attack);
+        assert_eq!(ctrl.upper_action.weight, 0.0);
+
+        // Procedural mode (no clips): upper_action must stay inactive to avoid double swing.
+        let empty_model = build_procedural_test_avatar();
+        ctrl.rebuild(&empty_model, &vrma_lib);
+        ctrl.evaluate(&empty_model, &vrma_lib, &pose, &mut lt, &mut lr, &mut ls);
+        assert_eq!(ctrl.upper_action.weight, 0.0);
     }
 }
