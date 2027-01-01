@@ -11,14 +11,14 @@
 
 ## Showcase / 實機展示
 
-<!-- Showcase 1: MToon Cel-Shading & Lighting (替換為實機日照 / 日落 / 火把光影截圖) -->
-<!-- ![MToon Cel-Shading Showcase](docs/images/showcase-rendering.png) -->
+### MToon Cel-Shading & Lighting / 賽璐珞光影與描邊
+![MToon Cel-Shading Showcase](docs/images/showcase-rendering.png)
 
-<!-- Showcase 2: In-Game UI — K Avatar Card Menu & Hold-V Radial Wheel (替換為 K 鍵選單與 V 鍵圓環輪盤截圖或 GIF) -->
-<!-- ![In-Game Avatar Menu and Radial Wheel](docs/images/showcase-ui.gif) -->
+### In-Game Avatar Menu (`K`) / 遊戲內角色選單
+![In-Game Avatar Menu](docs/images/showcase-ui.png)
 
-<!-- Showcase 3: Gameplay Poses, 3D Held Items & 120 Hz SpringBone Physics (替換為拉弓/舉盾/奔跑物理動態展示 GIF) -->
-<!-- ![Gameplay Poses and SpringBone Physics](docs/images/showcase-gameplay.gif) -->
+### Third-Person 3D Held Items & Poses / 第三人稱 3D 手持物品與動作
+![Gameplay Poses and 3D Held Items](docs/images/showcase-gameplay.png)
 
 ---
 
@@ -109,9 +109,8 @@
   <!-- 待建立社群角色包索引倉庫後替換連結 -->
   *Coming Soon — 社群公開合規角色包與 `.vrma` 動作包索引倉庫連結預留位*
 - **Support Development（自願贊助）**：
-  <!-- 辦好 Ko-fi 帳號後取消註解並填入連結 -->
-  <!-- [![Support on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/YOUR_USERNAME) -->
-  *Ko-fi 贊助頁面籌備中 — 所有核心功能永久免費開源閱覽與個人使用，贊助純屬自願支持開發維護。*
+  [![Support on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/vtlinneverdiemax)
+  *所有核心功能永久免費開源閱覽與個人使用，贊助純屬自願支持開發維護。*
 
 ---
 
