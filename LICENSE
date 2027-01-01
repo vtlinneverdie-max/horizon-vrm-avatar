@@ -1,0 +1,69 @@
+# Horizon VRM Avatar — Source-Available License (All Rights Reserved)
+
+Copyright (c) 2026-2027 yeti. All Rights Reserved.
+
+> **Language Notice**: In the event of any discrepancy or conflict between the English text and the Traditional Chinese translation below, the **English version shall prevail**.  
+> **語言聲明**：若下列英文條款與繁體中文對照有任何歧義，一律以**英文版本為準**。
+
+---
+
+## English Terms (Authoritative)
+
+### 1. All Rights Reserved
+The source code of this project (**Horizon VRM Avatar**) is made publicly available strictly for viewing, learning, and submitting official Pull Requests to the upstream repository. Except as explicitly permitted below, no license is granted to copy, modify, fork for public redistribution, sublicense, or redistribute this software in whole or in part without prior written permission from the copyright holder (`yeti`).
+
+### 2. Free Personal Use & Modpacks
+- **Personal Use**: Any player is permitted to download, build, and use this mod free of charge for personal, non-commercial gameplay.
+- **Modpack Inclusion**: Including this mod in free, publicly available Minecraft modpacks is permitted **only on the condition that**:
+  1. The **official, unmodified** release files are used; and
+  2. Original author attribution (`yeti`) and a direct link to the official project page are clearly preserved.
+
+### 3. No Unauthorized Redistribution or Bundled Unverified Assets
+- You may **not** modify this mod and redistribute it under this mod's name or as an unofficial reupload/release.
+- You may **not** bundle unverified third-party 3D models or animation assets (especially copyright-infringing or NSFW models) into redistributed copies of this mod or into modpacks containing this mod. Players loading their own private `.vrm` / `.glb` / `.vrma` files locally on their personal machines are **not** restricted by this clause.
+- Bug fixes, compatibility patches with other mods, and feature improvements are accepted **only** through official GitHub Pull Requests subject to review and merge by the maintainer.
+
+### 4. No Commercial Use or Closed-Source Derivatives
+You may **not** use this mod, any compiled build, or any modified/derivative version for commercial purposes, including but not limited to paid sales, paywalled access/early access, ad-locked redistribution, closed-source derivatives, or any form of monetization.
+
+### 5. Attribution & Official Support Links Intact
+Any repost, showcase, modpack list, or accompanying documentation must **not** remove, obscure, alter, or replace the original author's copyright notice, official project page link, or official voluntary support/donation links (such as Ko-fi).
+
+### 6. Disclaimer & Liability Boundary
+THIS SOFTWARE IS PROVIDED **"AS IS"**, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.  
+IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE USE OF THIS SOFTWARE.  
+Furthermore, the original author assumes **no responsibility and no obligation to fix or maintain** any crashes, policy-violating content, or copyright/licensing disputes caused by:
+- Unofficial or modified builds of this mod; or
+- Third-party `.vrm` / `.glb` / `.vrma` models or packs loaded locally by users.
+
+---
+
+## 繁體中文對照（僅供參考，以英文為準）
+
+Copyright (c) 2026-2027 yeti. 保留所有權利。
+
+### 1. 保留所有權利（All Rights Reserved）
+本專案（**Horizon VRM Avatar**）原始碼公開僅供閱覽、學習與向官方倉庫提交 Pull Request。除下列明確許可之範圍外，未經著作權人（`yeti`）事前書面授權，不得隨意修改、二改重發或再授權本軟體之全部或一部。
+
+### 2. 免費使用與整合包收錄許可（Free Personal Use & Modpacks）
+- **個人免費使用**：允許任何玩家免費下載、建置並於個人非商業遊玩中使用本 Mod。
+- **整合包收錄**：允許收錄至免費公開的 Minecraft 整合包，**前提是必須同時符合以下條件**：
+  1. 必須使用**官方未修改之原版檔案**；
+  2. 必須清楚保留原作者署名（`yeti`）與官方專案頁面連結。
+
+### 3. 禁止擅自修改重發與夾帶未審核模型（No Unauthorized Redistribution or Bundled Unverified Assets）
+- 禁止私自修改本 Mod 後以本 Mod 名義或非官方重發版本重新發佈。
+- 禁止在重新發佈的檔案或整合包中夾帶未經官方審核之第三方模型或動作資產（特別是侵權或 NSFW 模型）；玩家個人於本機自行放入私人 `.vrm` / `.glb` / `.vrma` 檔案遊玩不受此限。
+- 若需修復與其他 Mod 之相容性衝突、修正錯誤或改善功能，僅接受透過官方 GitHub Pull Request 提交審核與合併。
+
+### 4. 嚴禁閉源與商業營利（No Commercial Use or Closed-Source Derivatives）
+嚴禁將本 Mod、任何編譯產物或修改／衍生版本用於付費販售、付費牆解鎖、閉源分發或其他任何形式之商業營利行為。
+
+### 5. 禁止移除或篡改署名與贊助連結（Attribution & Official Support Links Intact）
+任何轉載、介紹、整合包列表或衍生說明，均不得移除、隱藏、竄改或替換原作者版權聲明、官方專案頁面與官方自願贊助連結（例如 Ko-fi）。
+
+### 6. 免責與責任切割聲明（Disclaimer & Liability Boundary）
+本 Mod 依**「現狀（AS IS）」**提供，不附帶任何明示或默示擔保（包含但不限於適售性、特定用途適用性及不侵權之擔保）。  
+對於任何因下列情形所引發之崩潰、違規內容或版權糾紛，原作者概不負責，亦無修復或維護義務：
+- 任何非官方修改版本；或
+- 使用者自行於本機載入之第三方 `.vrm` / `.glb` / `.vrma` 模型或角色包。
