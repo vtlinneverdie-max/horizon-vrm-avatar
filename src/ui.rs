@@ -22,6 +22,7 @@ use crate::MOD_ID;
 const CARDS_PER_PAGE: usize = 4; // 2 cols x 2 rows
 const WHEEL_SECTORS: usize = 8;
 const PREVIEW_MAX_SIDE: u32 = 128;
+const KOFI_URL: &str = "https://ko-fi.com/vtlinneverdiemax";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScreenMode {
@@ -597,6 +598,7 @@ struct MenuLayout {
     btn_avatar_dir: [f32; 4],
     btn_anim_dir: [f32; 4],
     btn_rescan: [f32; 4],
+    btn_kofi: [f32; 4],
 }
 
 fn compute_menu_layout(sw: f32, sh: f32) -> MenuLayout {
@@ -684,6 +686,13 @@ fn compute_menu_layout(sw: f32, sh: f32) -> MenuLayout {
     let btn_anim_dir = [right_x, btn_anim_dir_y, right_w, foot_h];
     let btn_rescan = [right_x, btn_rescan_y, right_w, foot_h];
 
+    // Floating Ko-fi pill tucked outside the bottom-right corner of the menu panel
+    let kofi_w = 104.0;
+    let kofi_h = 20.0;
+    let kofi_x = px + panel_w - kofi_w;
+    let kofi_y = (py + panel_h + 6.0).min(sh - kofi_h - 4.0);
+    let btn_kofi = [kofi_x, kofi_y, kofi_w, kofi_h];
+
     MenuLayout {
         panel: [px, py, panel_w, panel_h],
         left_area: [left_x, body_y, left_w, body_h],
@@ -705,6 +714,7 @@ fn compute_menu_layout(sw: f32, sh: f32) -> MenuLayout {
         btn_avatar_dir,
         btn_anim_dir,
         btn_rescan,
+        btn_kofi,
     }
 }
 
@@ -1040,6 +1050,17 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
         false,
         true,
     );
+
+    // Floating Ko-fi sponsor button outside bottom-right corner
+    let kofi_hovered = rect_contains(layout.btn_kofi, mx, my);
+    let kofi_bg = if kofi_hovered { 0xFFFF7875 } else { 0xE6FF5E5B };
+    let kofi_border = if kofi_hovered { 0xFFFFE4E1 } else { 0xCC3B1313 };
+    draw.fill(layout.btn_kofi, kofi_bg);
+    draw_rect_border(draw, layout.btn_kofi, 1.0, kofi_border);
+    let kofi_text = truncate_to_width(draw, "♥ Ko-fi 贊助", (layout.btn_kofi[2] - 8.0).max(8.0));
+    let kofi_cx = layout.btn_kofi[0] + layout.btn_kofi[2] * 0.5;
+    let kofi_ty = (layout.btn_kofi[1] + (layout.btn_kofi[3] - 8.0) * 0.5).floor();
+    draw_centered_text(draw, &kofi_text, kofi_cx, kofi_ty, 0xFFFFFFFF);
 }
 
 fn handle_menu_click(
@@ -1228,6 +1249,26 @@ fn handle_menu_click(
                 )))
                 .token("vrm_rescan"),
         );
+        return Flow::Cancel;
+    }
+
+    if rect_contains(layout.btn_kofi, mx, my) {
+        match crate::file_import::open_url_in_browser(KOFI_URL) {
+            Ok(()) => {
+                let _ = host.add_toast(
+                    ModToast::new(Text::literal("感謝支持！已在瀏覽器開啟 Ko-fi"))
+                        .description(Text::literal(KOFI_URL))
+                        .token("vrm_kofi"),
+                );
+            }
+            Err(err) => {
+                let _ = host.add_toast(
+                    ModToast::new(Text::literal("無法開啟 Ko-fi 頁面"))
+                        .description(Text::literal(err))
+                        .token("vrm_kofi"),
+                );
+            }
+        }
         return Flow::Cancel;
     }
 

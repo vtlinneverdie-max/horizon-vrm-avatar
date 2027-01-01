@@ -290,7 +290,12 @@ impl EyeLookController {
     /// and VRM 1.0 / Generic glTF (`+Z` forward):
     /// - Turning right (`eye_yaw_deg > 0`) => negative rotation around `+Y`.
     /// - Looking up (`eye_pitch_up_deg > 0`) => negative MC pitch => `-eye_pitch_up * sign` around `+X`.
-    pub fn apply_bones(&self, model: &VrmModel, local_rots: &mut [Quat]) {
+    pub fn apply_bones(
+        &self,
+        model: &VrmModel,
+        parent_rest_world_rots: &[Quat],
+        local_rots: &mut [Quat],
+    ) {
         if !model.humanoid.has_eyes() {
             return;
         }
@@ -306,7 +311,11 @@ impl EyeLookController {
         let delta = Quat::from_euler_yxz(yaw_rad, pitch_rad, 0.0);
         for opt_idx in [model.humanoid.left_eye, model.humanoid.right_eye] {
             if let Some(idx) = opt_idx.filter(|&i| i < local_rots.len()) {
-                local_rots[idx] = local_rots[idx].mul(delta).normalize();
+                let p_rot = parent_rest_world_rots
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(Quat::IDENTITY);
+                local_rots[idx] = crate::anim::apply_norm_delta(local_rots[idx], p_rot, delta);
             }
         }
     }
@@ -366,7 +375,7 @@ mod tests {
         model1.version = VrmVersion::Vrm1;
         model1.humanoid.left_eye = Some(0);
         let mut rots1 = vec![Quat::IDENTITY; model1.nodes.len()];
-        ctrl.apply_bones(&model1, &mut rots1);
+        ctrl.apply_bones(&model1, &[], &mut rots1);
         let fwd1 = rots1[0].rotate_vec3(Vec3::new(0.0, 0.0, 1.0));
         assert!(fwd1.x < -0.05, "VRM1 right look should steer toward -X: {:?}", fwd1);
         assert!(fwd1.y > 0.05, "VRM1 up look should steer toward +Y: {:?}", fwd1);
@@ -376,7 +385,7 @@ mod tests {
         model0.version = VrmVersion::Vrm0;
         model0.humanoid.left_eye = Some(0);
         let mut rots0 = vec![Quat::IDENTITY; model0.nodes.len()];
-        ctrl.apply_bones(&model0, &mut rots0);
+        ctrl.apply_bones(&model0, &[], &mut rots0);
         let fwd0 = rots0[0].rotate_vec3(Vec3::new(0.0, 0.0, -1.0));
         assert!(fwd0.x > 0.05, "VRM0 right look should steer toward +X: {:?}", fwd0);
         assert!(fwd0.y > 0.05, "VRM0 up look should steer toward +Y: {:?}", fwd0);

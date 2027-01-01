@@ -496,6 +496,80 @@ pub struct VrmExpression {
     pub is_binary: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollAxis {
+    X,
+    Y,
+    Z,
+}
+
+impl RollAxis {
+    pub const fn as_vec3(self) -> Vec3 {
+        match self {
+            RollAxis::X => Vec3::X,
+            RollAxis::Y => Vec3::Y,
+            RollAxis::Z => Vec3::Z,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AimAxis {
+    PositiveX,
+    NegativeX,
+    PositiveY,
+    NegativeY,
+    PositiveZ,
+    NegativeZ,
+}
+
+impl AimAxis {
+    pub const fn as_vec3(self) -> Vec3 {
+        match self {
+            AimAxis::PositiveX => Vec3::new(1.0, 0.0, 0.0),
+            AimAxis::NegativeX => Vec3::new(-1.0, 0.0, 0.0),
+            AimAxis::PositiveY => Vec3::new(0.0, 1.0, 0.0),
+            AimAxis::NegativeY => Vec3::new(0.0, -1.0, 0.0),
+            AimAxis::PositiveZ => Vec3::new(0.0, 0.0, 1.0),
+            AimAxis::NegativeZ => Vec3::new(0.0, 0.0, -1.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NodeConstraintKind {
+    Roll {
+        source: usize,
+        axis: RollAxis,
+        weight: f32,
+    },
+    Aim {
+        source: usize,
+        axis: AimAxis,
+        weight: f32,
+    },
+    Rotation {
+        source: usize,
+        weight: f32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NodeConstraint {
+    pub dst_node: usize,
+    pub kind: NodeConstraintKind,
+}
+
+impl NodeConstraint {
+    pub const fn source(&self) -> usize {
+        match self.kind {
+            NodeConstraintKind::Roll { source, .. }
+            | NodeConstraintKind::Aim { source, .. }
+            | NodeConstraintKind::Rotation { source, .. } => source,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VrmModel {
     pub name: String,
@@ -514,6 +588,7 @@ pub struct VrmModel {
     pub anim_overrides: Option<crate::gltf_anim::AnimOverrideConfig>,
     pub spring_colliders: Vec<SpringCollider>,
     pub spring_chains: Vec<SpringChain>,
+    pub node_constraints: Vec<NodeConstraint>,
     pub expressions: Vec<VrmExpression>,
     /// Estimated total model height in meters for auto-scaling against player height (~1.8m).
     pub height_meters: f32,
@@ -1108,6 +1183,7 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
     if heal_missing_cloth_sibling_chains(&mut nodes, &topo_order, &mut spring_chains) {
         topo_order = build_topo_order(&mut nodes);
     }
+    let node_constraints = parse_vrm1_node_constraints(&root, &nodes);
     remap_expression_binds(&mut expressions, &meshes);
 
     let (rest_hips_y, rest_leg_length) =
@@ -1136,6 +1212,7 @@ pub fn parse_glb_vrm(bytes: &[u8], name: String) -> Result<VrmModel, String> {
         anim_overrides: None,
         spring_colliders,
         spring_chains,
+        node_constraints,
         expressions,
         height_meters: (max_y - min_y).max(0.25),
         min_y,
@@ -3084,6 +3161,194 @@ fn read_quat(v: Option<&JsonValue>, default: Quat) -> Quat {
     .normalize()
 }
 
+/// Parses VRM 1.0 `VRMC_node_constraint` extensions on glTF nodes and returns them
+/// topologically sorted by hierarchy and `source -> dst_node` dependencies.
+fn parse_vrm1_node_constraints(root: &JsonValue, nodes: &[VrmNode]) -> Vec<NodeConstraint> {
+    let Some(raw_nodes) = root.get("nodes").and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    let node_count = nodes.len();
+    let mut raw: Vec<NodeConstraint> = Vec::new();
+
+    for (dst_node, node_val) in raw_nodes.iter().enumerate() {
+        if dst_node >= node_count {
+            break;
+        }
+        let Some(constraint) = node_val
+            .get("extensions")
+            .and_then(|e| e.get("VRMC_node_constraint"))
+            .and_then(|nc| nc.get("constraint"))
+        else {
+            continue;
+        };
+
+        let parsed = if let Some(roll) = constraint.get("roll") {
+            let source = roll.get("source").and_then(JsonValue::as_usize);
+            let axis = match roll.get("rollAxis").and_then(JsonValue::as_str) {
+                Some("X") => Some(RollAxis::X),
+                Some("Y") => Some(RollAxis::Y),
+                Some("Z") => Some(RollAxis::Z),
+                _ => None,
+            };
+            let weight = roll
+                .get("weight")
+                .and_then(JsonValue::as_f32)
+                .filter(|w| w.is_finite())
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+            match (source, axis) {
+                (Some(s), Some(a)) if s < node_count && s != dst_node => {
+                    Some(NodeConstraintKind::Roll {
+                        source: s,
+                        axis: a,
+                        weight,
+                    })
+                }
+                _ => None,
+            }
+        } else if let Some(aim) = constraint.get("aim") {
+            let source = aim.get("source").and_then(JsonValue::as_usize);
+            let axis = match aim.get("aimAxis").and_then(JsonValue::as_str) {
+                Some("PositiveX") => Some(AimAxis::PositiveX),
+                Some("NegativeX") => Some(AimAxis::NegativeX),
+                Some("PositiveY") => Some(AimAxis::PositiveY),
+                Some("NegativeY") => Some(AimAxis::NegativeY),
+                Some("PositiveZ") => Some(AimAxis::PositiveZ),
+                Some("NegativeZ") => Some(AimAxis::NegativeZ),
+                _ => None,
+            };
+            let weight = aim
+                .get("weight")
+                .and_then(JsonValue::as_f32)
+                .filter(|w| w.is_finite())
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+            match (source, axis) {
+                (Some(s), Some(a)) if s < node_count && s != dst_node => {
+                    Some(NodeConstraintKind::Aim {
+                        source: s,
+                        axis: a,
+                        weight,
+                    })
+                }
+                _ => None,
+            }
+        } else if let Some(rot) = constraint.get("rotation") {
+            let source = rot.get("source").and_then(JsonValue::as_usize);
+            let weight = rot
+                .get("weight")
+                .and_then(JsonValue::as_f32)
+                .filter(|w| w.is_finite())
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+            match source {
+                Some(s) if s < node_count && s != dst_node => {
+                    Some(NodeConstraintKind::Rotation { source: s, weight })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(kind) = parsed {
+            raw.push(NodeConstraint { dst_node, kind });
+        }
+    }
+
+    sort_node_constraints(raw, nodes)
+}
+
+/// Topologically sorts constraints so any constraint affecting a node's `source` or an ancestor
+/// of `source`/`dst_node` executes first. Safely falls back to original order on cycles.
+fn sort_node_constraints(
+    constraints: Vec<NodeConstraint>,
+    nodes: &[VrmNode],
+) -> Vec<NodeConstraint> {
+    let m = constraints.len();
+    if m <= 1 {
+        return constraints;
+    }
+
+    let mut dst_to_cidx: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::with_capacity(m);
+    for (ci, c) in constraints.iter().enumerate() {
+        dst_to_cidx.insert(c.dst_node, ci);
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); m];
+    let mut in_deg: Vec<usize> = vec![0; m];
+
+    for (b_idx, c) in constraints.iter().enumerate() {
+        let mut deps: Vec<usize> = Vec::new();
+        // Dependencies via `source` and all its hierarchy ancestors
+        let mut cur = Some(c.source());
+        let mut guard = 0usize;
+        while let Some(n_idx) = cur {
+            if n_idx >= nodes.len() || guard > nodes.len() {
+                break;
+            }
+            guard += 1;
+            if let Some(&a_idx) = dst_to_cidx.get(&n_idx)
+                && a_idx != b_idx
+                && !deps.contains(&a_idx)
+            {
+                deps.push(a_idx);
+            }
+            cur = nodes[n_idx].parent;
+        }
+        // Dependencies via `dst_node`'s hierarchy ancestors
+        let mut cur = nodes.get(c.dst_node).and_then(|n| n.parent);
+        let mut guard = 0usize;
+        while let Some(n_idx) = cur {
+            if n_idx >= nodes.len() || guard > nodes.len() {
+                break;
+            }
+            guard += 1;
+            if let Some(&a_idx) = dst_to_cidx.get(&n_idx)
+                && a_idx != b_idx
+                && !deps.contains(&a_idx)
+            {
+                deps.push(a_idx);
+            }
+            cur = nodes[n_idx].parent;
+        }
+        for a_idx in deps {
+            adj[a_idx].push(b_idx);
+            in_deg[b_idx] += 1;
+        }
+    }
+
+    let mut queue: std::collections::VecDeque<usize> = (0..m).filter(|&i| in_deg[i] == 0).collect();
+    let mut order: Vec<usize> = Vec::with_capacity(m);
+    let mut visited = vec![false; m];
+
+    while let Some(u) = queue.pop_front() {
+        if visited[u] {
+            continue;
+        }
+        visited[u] = true;
+        order.push(u);
+        for &v in &adj[u] {
+            in_deg[v] = in_deg[v].saturating_sub(1);
+            if in_deg[v] == 0 && !visited[v] {
+                queue.push_back(v);
+            }
+        }
+    }
+
+    // Safe cycle fallback: append any remaining constraints in original order.
+    if order.len() < m {
+        for i in 0..m {
+            if !visited[i] {
+                order.push(i);
+            }
+        }
+    }
+
+    order.into_iter().map(|i| constraints[i]).collect()
+}
+
 /// Builds a stylized humanoid test avatar (~1.72m tall) with a 4-panel pleated skirt
 /// and twin long hair strands driven by real SpringBone physics + thigh colliders.
 pub fn build_procedural_test_avatar() -> VrmModel {
@@ -3342,6 +3607,7 @@ pub fn build_procedural_test_avatar() -> VrmModel {
         anim_overrides: None,
         spring_colliders,
         spring_chains,
+        node_constraints: Vec::new(),
         expressions: Vec::new(),
         height_meters: 1.72,
         min_y: 0.0,

@@ -3,7 +3,49 @@
 use crate::gltf_anim::{AnimController, VrmaLibrary};
 use crate::math::{Mat4, Quat, Vec2, Vec3};
 use crate::spring_bone::{SpringBoneState, SpringConfig};
-use crate::vrm::{MAX_JOINTS, VrmModel, VrmVersion};
+use crate::vrm::{MAX_JOINTS, NodeConstraintKind, VrmModel, VrmVersion};
+
+/// Applies a character-space delta rotation `delta_char` onto `local_rot` in the bone's
+/// normalized (parent-rest-world-aligned) coordinate space.
+///
+/// Reduces identically to `delta_char.mul(local_rot)` when `parent_rest_world_rot == Quat::IDENTITY`.
+#[inline]
+pub(crate) fn apply_norm_delta(
+    local_rot: Quat,
+    parent_rest_world_rot: Quat,
+    delta_char: Quat,
+) -> Quat {
+    parent_rest_world_rot
+        .conjugate()
+        .mul(delta_char)
+        .mul(parent_rest_world_rot)
+        .mul(local_rot)
+        .normalize()
+}
+
+/// Sets a bone's local rotation to `rest_rot` rotated by character-space `delta_char` in
+/// normalized bone space (parent-rest-world-aligned).
+#[inline]
+pub(crate) fn set_norm_pose(
+    rest_rot: Quat,
+    parent_rest_world_rot: Quat,
+    delta_char: Quat,
+) -> Quat {
+    parent_rest_world_rot
+        .conjugate()
+        .mul(delta_char)
+        .mul(parent_rest_world_rot)
+        .mul(rest_rot)
+        .normalize()
+}
+
+#[inline]
+fn parent_rest_rot(parent_rest_world_rots: &[Quat], idx: usize) -> Quat {
+    parent_rest_world_rots
+        .get(idx)
+        .copied()
+        .unwrap_or(Quat::IDENTITY)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ItemUseKind {
@@ -1104,6 +1146,7 @@ pub(crate) fn apply_vanilla_upper_body_swing(
     model: &VrmModel,
     pose: &PoseInput,
     weight: f32,
+    parent_rest_world_rots: &[Quat],
     local_rots: &mut [Quat],
 ) {
     let w = weight.clamp(0.0, 1.0);
@@ -1143,16 +1186,22 @@ pub(crate) fn apply_vanilla_upper_body_swing(
     if body_swing_y.abs() > 1e-4 {
         if let Some(spine) = hb.spine.filter(|&i| i < local_rots.len()) {
             if let Some(chest) = hb.chest.filter(|&i| i < local_rots.len()) {
-                local_rots[spine] = local_rots[spine]
-                    .mul(Quat::from_axis_angle(Vec3::Y, -body_swing_y * 0.45 * 0.65))
-                    .normalize();
-                local_rots[chest] = local_rots[chest]
-                    .mul(Quat::from_axis_angle(Vec3::Y, -body_swing_y * 0.45))
-                    .normalize();
+                local_rots[spine] = apply_norm_delta(
+                    local_rots[spine],
+                    parent_rest_rot(parent_rest_world_rots, spine),
+                    Quat::from_axis_angle(Vec3::Y, -body_swing_y * 0.45 * 0.65),
+                );
+                local_rots[chest] = apply_norm_delta(
+                    local_rots[chest],
+                    parent_rest_rot(parent_rest_world_rots, chest),
+                    Quat::from_axis_angle(Vec3::Y, -body_swing_y * 0.45),
+                );
             } else {
-                local_rots[spine] = local_rots[spine]
-                    .mul(Quat::from_axis_angle(Vec3::Y, -body_swing_y * 0.65))
-                    .normalize();
+                local_rots[spine] = apply_norm_delta(
+                    local_rots[spine],
+                    parent_rest_rot(parent_rest_world_rots, spine),
+                    Quat::from_axis_angle(Vec3::Y, -body_swing_y * 0.65),
+                );
             }
         }
     }
@@ -1163,32 +1212,37 @@ pub(crate) fn apply_vanilla_upper_body_swing(
         if let Some(ls) = hb.left_shoulder.filter(|&i| i < local_rots.len()) {
             let l_atk_sh = (-delta_l[0] * 0.22).clamp(0.0, 0.24) * w;
             if l_atk_sh > 1e-4 {
-                local_rots[ls] = local_rots[ls]
-                    .mul(Quat::from_axis_angle(Vec3::Y, -l_atk_sh))
-                    .mul(Quat::from_axis_angle(Vec3::Z, l_atk_sh * 0.35 * sign))
-                    .normalize();
+                let q_ls = Quat::from_axis_angle(Vec3::Y, -l_atk_sh)
+                    .mul(Quat::from_axis_angle(Vec3::Z, l_atk_sh * 0.35 * sign));
+                local_rots[ls] =
+                    apply_norm_delta(local_rots[ls], parent_rest_rot(parent_rest_world_rots, ls), q_ls);
             }
         }
         if let Some(lua) = hb.left_upper_arm.filter(|&i| i < local_rots.len()) {
             let q_full = Quat::from_euler_yxz(-delta_l[1], delta_l[0] * sign, -delta_l[2] * sign);
             let q_act = Quat::IDENTITY.slerp(q_full, w);
-            local_rots[lua] = q_act.mul(local_rots[lua]).normalize();
+            local_rots[lua] =
+                apply_norm_delta(local_rots[lua], parent_rest_rot(parent_rest_world_rots, lua), q_act);
         }
         let swing_bend = ((-delta_l[0] - 0.12) * 0.45).clamp(0.0, 0.75) * w;
         if swing_bend > 1e-3
             && let Some(lla) = hb.left_lower_arm.filter(|&i| i < local_rots.len())
         {
-            local_rots[lla] = Quat::from_axis_angle(Vec3::X, -swing_bend * sign)
-                .mul(local_rots[lla])
-                .normalize();
+            local_rots[lla] = apply_norm_delta(
+                local_rots[lla],
+                parent_rest_rot(parent_rest_world_rots, lla),
+                Quat::from_axis_angle(Vec3::X, -swing_bend * sign),
+            );
         }
         let wrist_whip = (-delta_l[0] * 0.18).clamp(-0.22, 0.28) * w;
         if wrist_whip.abs() > 1e-4
             && let Some(lh) = hb.left_hand.filter(|&i| i < local_rots.len())
         {
-            local_rots[lh] = Quat::from_axis_angle(Vec3::X, wrist_whip * sign)
-                .mul(local_rots[lh])
-                .normalize();
+            local_rots[lh] = apply_norm_delta(
+                local_rots[lh],
+                parent_rest_rot(parent_rest_world_rots, lh),
+                Quat::from_axis_angle(Vec3::X, wrist_whip * sign),
+            );
         }
     }
 
@@ -1198,32 +1252,37 @@ pub(crate) fn apply_vanilla_upper_body_swing(
         if let Some(rs) = hb.right_shoulder.filter(|&i| i < local_rots.len()) {
             let r_atk_sh = (-delta_r[0] * 0.22).clamp(0.0, 0.24) * w;
             if r_atk_sh > 1e-4 {
-                local_rots[rs] = local_rots[rs]
-                    .mul(Quat::from_axis_angle(Vec3::Y, r_atk_sh))
-                    .mul(Quat::from_axis_angle(Vec3::Z, -r_atk_sh * 0.35 * sign))
-                    .normalize();
+                let q_rs = Quat::from_axis_angle(Vec3::Y, r_atk_sh)
+                    .mul(Quat::from_axis_angle(Vec3::Z, -r_atk_sh * 0.35 * sign));
+                local_rots[rs] =
+                    apply_norm_delta(local_rots[rs], parent_rest_rot(parent_rest_world_rots, rs), q_rs);
             }
         }
         if let Some(rua) = hb.right_upper_arm.filter(|&i| i < local_rots.len()) {
             let q_full = Quat::from_euler_yxz(-delta_r[1], delta_r[0] * sign, -delta_r[2] * sign);
             let q_act = Quat::IDENTITY.slerp(q_full, w);
-            local_rots[rua] = q_act.mul(local_rots[rua]).normalize();
+            local_rots[rua] =
+                apply_norm_delta(local_rots[rua], parent_rest_rot(parent_rest_world_rots, rua), q_act);
         }
         let swing_bend = ((-delta_r[0] - 0.12) * 0.45).clamp(0.0, 0.75) * w;
         if swing_bend > 1e-3
             && let Some(rla) = hb.right_lower_arm.filter(|&i| i < local_rots.len())
         {
-            local_rots[rla] = Quat::from_axis_angle(Vec3::X, -swing_bend * sign)
-                .mul(local_rots[rla])
-                .normalize();
+            local_rots[rla] = apply_norm_delta(
+                local_rots[rla],
+                parent_rest_rot(parent_rest_world_rots, rla),
+                Quat::from_axis_angle(Vec3::X, -swing_bend * sign),
+            );
         }
         let wrist_whip = (-delta_r[0] * 0.18).clamp(-0.22, 0.28) * w;
         if wrist_whip.abs() > 1e-4
             && let Some(rh) = hb.right_hand.filter(|&i| i < local_rots.len())
         {
-            local_rots[rh] = Quat::from_axis_angle(Vec3::X, wrist_whip * sign)
-                .mul(local_rots[rh])
-                .normalize();
+            local_rots[rh] = apply_norm_delta(
+                local_rots[rh],
+                parent_rest_rot(parent_rest_world_rots, rh),
+                Quat::from_axis_angle(Vec3::X, wrist_whip * sign),
+            );
         }
     }
 }
@@ -1236,6 +1295,7 @@ pub(crate) fn apply_item_use_overlay(
     damp: &ProceduralDampState,
     pose: &PoseInput,
     rest_world_mats: &[Mat4],
+    parent_rest_world_rots: &[Quat],
     local_rots: &mut [Quat],
 ) {
     let bow_w = damp.bow_w.value.clamp(0.0, 1.0);
@@ -1294,19 +1354,28 @@ pub(crate) fn apply_item_use_overlay(
             return;
         };
         let q_down = lower_arm_down(ua, lower_opt);
-        let rest_ua = model.nodes[ua].rest_rotation;
-        let target_ua = q_upper_target_rel_down.mul(q_down.mul(rest_ua)).normalize();
+        let target_ua = set_norm_pose(
+            model.nodes[ua].rest_rotation,
+            parent_rest_rot(parent_rest_world_rots, ua),
+            q_upper_target_rel_down.mul(q_down),
+        );
         local_rots[ua] = local_rots[ua].slerp(target_ua, w).normalize();
 
         if let Some(la) = lower_opt.filter(|&i| i < local_rots.len()) {
             let flex_axis = q_down.conjugate().rotate_vec3(Vec3::X);
-            let target_la = Quat::from_axis_angle(flex_axis, -elbow_bend * sign)
-                .mul(model.nodes[la].rest_rotation)
-                .normalize();
+            let target_la = set_norm_pose(
+                model.nodes[la].rest_rotation,
+                parent_rest_rot(parent_rest_world_rots, la),
+                Quat::from_axis_angle(flex_axis, -elbow_bend * sign),
+            );
             local_rots[la] = local_rots[la].slerp(target_la, w).normalize();
         }
         if let Some(ha) = hand_opt.filter(|&i| i < local_rots.len()) {
-            let target_ha = wrist_rot.mul(model.nodes[ha].rest_rotation).normalize();
+            let target_ha = set_norm_pose(
+                model.nodes[ha].rest_rotation,
+                parent_rest_rot(parent_rest_world_rots, ha),
+                wrist_rot,
+            );
             local_rots[ha] = local_rots[ha].slerp(target_ha, w).normalize();
         }
     };
@@ -1323,13 +1392,16 @@ pub(crate) fn apply_item_use_overlay(
         let w = held_r_w * idle_hold_scale;
         if let Some(rua) = hb.right_upper_arm.filter(|&i| i < local_rots.len()) {
             let q_hold = Quat::from_axis_angle(Vec3::X, -0.14 * w * sign);
-            local_rots[rua] = q_hold.mul(local_rots[rua]).normalize();
+            local_rots[rua] =
+                apply_norm_delta(local_rots[rua], parent_rest_rot(parent_rest_world_rots, rua), q_hold);
             if let Some(rla) = hb.right_lower_arm.filter(|&i| i < local_rots.len()) {
                 let q_down = lower_arm_down(rua, Some(rla));
                 let flex_axis = q_down.conjugate().rotate_vec3(Vec3::X);
-                local_rots[rla] = Quat::from_axis_angle(flex_axis, -0.18 * w * sign)
-                    .mul(local_rots[rla])
-                    .normalize();
+                local_rots[rla] = apply_norm_delta(
+                    local_rots[rla],
+                    parent_rest_rot(parent_rest_world_rots, rla),
+                    Quat::from_axis_angle(flex_axis, -0.18 * w * sign),
+                );
             }
         }
     }
@@ -1337,13 +1409,16 @@ pub(crate) fn apply_item_use_overlay(
         let w = held_l_w * idle_hold_scale;
         if let Some(lua) = hb.left_upper_arm.filter(|&i| i < local_rots.len()) {
             let q_hold = Quat::from_axis_angle(Vec3::X, -0.14 * w * sign);
-            local_rots[lua] = q_hold.mul(local_rots[lua]).normalize();
+            local_rots[lua] =
+                apply_norm_delta(local_rots[lua], parent_rest_rot(parent_rest_world_rots, lua), q_hold);
             if let Some(lla) = hb.left_lower_arm.filter(|&i| i < local_rots.len()) {
                 let q_down = lower_arm_down(lua, Some(lla));
                 let flex_axis = q_down.conjugate().rotate_vec3(Vec3::X);
-                local_rots[lla] = Quat::from_axis_angle(flex_axis, -0.18 * w * sign)
-                    .mul(local_rots[lla])
-                    .normalize();
+                local_rots[lla] = apply_norm_delta(
+                    local_rots[lla],
+                    parent_rest_rot(parent_rest_world_rots, lla),
+                    Quat::from_axis_angle(flex_axis, -0.18 * w * sign),
+                );
             }
         }
     }
@@ -1362,19 +1437,25 @@ pub(crate) fn apply_item_use_overlay(
 
         // Side-stance torso twist (+Y twists left, -Y twists right)
         if let Some(sp) = hb.spine.filter(|&i| i < local_rots.len()) {
-            local_rots[sp] = local_rots[sp]
-                .mul(Quat::from_axis_angle(Vec3::Y, -0.14 * stance_dir * bow_w))
-                .normalize();
+            local_rots[sp] = apply_norm_delta(
+                local_rots[sp],
+                parent_rest_rot(parent_rest_world_rots, sp),
+                Quat::from_axis_angle(Vec3::Y, -0.14 * stance_dir * bow_w),
+            );
         }
         if let Some(ch) = hb.chest.filter(|&i| i < local_rots.len()) {
-            local_rots[ch] = local_rots[ch]
-                .mul(Quat::from_axis_angle(Vec3::Y, -0.14 * stance_dir * bow_w))
-                .normalize();
+            local_rots[ch] = apply_norm_delta(
+                local_rots[ch],
+                parent_rest_rot(parent_rest_world_rots, ch),
+                Quat::from_axis_angle(Vec3::Y, -0.14 * stance_dir * bow_w),
+            );
         }
         if let Some(hd) = hb.head.filter(|&i| i < local_rots.len()) {
-            local_rots[hd] = local_rots[hd]
-                .mul(Quat::from_axis_angle(Vec3::Y, 0.25 * stance_dir * bow_w))
-                .normalize();
+            local_rots[hd] = apply_norm_delta(
+                local_rots[hd],
+                parent_rest_rot(parent_rest_world_rots, hd),
+                Quat::from_axis_angle(Vec3::Y, 0.25 * stance_dir * bow_w),
+            );
         }
 
         let aim_pitch = (-1.48 + head_pitch_rad * 0.85 + tremor) * sign;
@@ -1442,15 +1523,17 @@ pub(crate) fn apply_item_use_overlay(
 
         // Slight defensive forward brace on upper torso
         if let Some(sp) = hb.spine.filter(|&i| i < local_rots.len()) {
-            local_rots[sp] = local_rots[sp]
-                .mul(Quat::from_axis_angle(Vec3::X, 0.10 * block_w * sign))
-                .mul(Quat::from_axis_angle(Vec3::Y, -0.10 * s_dir * block_w))
-                .normalize();
+            let q_sp = Quat::from_axis_angle(Vec3::X, 0.10 * block_w * sign)
+                .mul(Quat::from_axis_angle(Vec3::Y, -0.10 * s_dir * block_w));
+            local_rots[sp] =
+                apply_norm_delta(local_rots[sp], parent_rest_rot(parent_rest_world_rots, sp), q_sp);
         }
         if let Some(ch) = hb.chest.filter(|&i| i < local_rots.len()) {
-            local_rots[ch] = local_rots[ch]
-                .mul(Quat::from_axis_angle(Vec3::X, 0.08 * block_w * sign))
-                .normalize();
+            local_rots[ch] = apply_norm_delta(
+                local_rots[ch],
+                parent_rest_rot(parent_rest_world_rots, ch),
+                Quat::from_axis_angle(Vec3::X, 0.08 * block_w * sign),
+            );
         }
 
         let q_shield = Quat::from_axis_angle(Vec3::Y, 0.52 * s_dir)
@@ -1555,9 +1638,11 @@ pub(crate) fn apply_item_use_overlay(
             } else {
                 0.05 * chew * eat_w
             };
-            local_rots[hd] = local_rots[hd]
-                .mul(Quat::from_axis_angle(Vec3::X, head_pitch * sign))
-                .normalize();
+            local_rots[hd] = apply_norm_delta(
+                local_rots[hd],
+                parent_rest_rot(parent_rest_world_rots, hd),
+                Quat::from_axis_angle(Vec3::X, head_pitch * sign),
+            );
         }
     }
 
@@ -1593,9 +1678,11 @@ pub(crate) fn apply_item_use_overlay(
             );
         }
         if let Some(hd) = hb.head.filter(|&i| i < local_rots.len()) {
-            local_rots[hd] = local_rots[hd]
-                .mul(Quat::from_axis_angle(Vec3::Z, -0.08 * s_dir * spyglass_w * sign))
-                .normalize();
+            local_rots[hd] = apply_norm_delta(
+                local_rots[hd],
+                parent_rest_rot(parent_rest_world_rots, hd),
+                Quat::from_axis_angle(Vec3::Z, -0.08 * s_dir * spyglass_w * sign),
+            );
         }
     }
 
@@ -1604,10 +1691,10 @@ pub(crate) fn apply_item_use_overlay(
         let charge_t = (pose.item_use_ticks / 12.0).clamp(0.0, 1.0);
         let t_dir = if use_is_right { 1.0 } else { -1.0 };
         if let Some(sp) = hb.spine.filter(|&i| i < local_rots.len()) {
-            local_rots[sp] = local_rots[sp]
-                .mul(Quat::from_axis_angle(Vec3::X, -0.10 * charge_t * trident_w * sign))
-                .mul(Quat::from_axis_angle(Vec3::Y, -0.18 * t_dir * charge_t * trident_w))
-                .normalize();
+            let q_sp = Quat::from_axis_angle(Vec3::X, -0.10 * charge_t * trident_w * sign)
+                .mul(Quat::from_axis_angle(Vec3::Y, -0.18 * t_dir * charge_t * trident_w));
+            local_rots[sp] =
+                apply_norm_delta(local_rots[sp], parent_rest_rot(parent_rest_world_rots, sp), q_sp);
         }
         let q_arm = Quat::from_axis_angle(Vec3::Y, -0.22 * t_dir * charge_t)
             .mul(Quat::from_axis_angle(Vec3::Z, -0.18 * t_dir * sign))
@@ -1835,6 +1922,20 @@ pub fn evaluate_avatar(
         world_mats,
     );
 
+    // VRM 1.0 VRMC_node_constraint pass (runs unconditionally before SpringBone & skinning)
+    if !model.node_constraints.is_empty() {
+        evaluate_node_constraints(
+            model,
+            anim_ctrl.rest_world_mats(),
+            local_trans,
+            local_rots,
+            local_scales,
+            hb.head,
+            pose.head_scale,
+            world_mats,
+        );
+    }
+
     // Run SpringBone secondary animation in world-oriented space
     if pose.physics_enabled && !model.spring_chains.is_empty() {
         let char_world_origin = Vec3::new(
@@ -1988,6 +2089,7 @@ pub(crate) fn apply_distributed_look_at(
     yaw_rad: f32,
     pitch_rad: f32,
     include_chest: bool,
+    parent_rest_world_rots: &[Quat],
     local_rots: &mut [Quat],
 ) {
     let hb = model.humanoid;
@@ -2014,15 +2116,19 @@ pub(crate) fn apply_distributed_look_at(
         let inv = 1.0 / w_sum;
         if let Some(c) = chest {
             let hy = yaw_rad * (w_chest * inv);
-            local_rots[c] = local_rots[c]
-                .mul(Quat::from_axis_angle(Vec3::Y, hy))
-                .normalize();
+            local_rots[c] = apply_norm_delta(
+                local_rots[c],
+                parent_rest_rot(parent_rest_world_rots, c),
+                Quat::from_axis_angle(Vec3::Y, hy),
+            );
         }
         if let Some(uc) = upper_chest {
             let hy = yaw_rad * (w_upper * inv);
-            local_rots[uc] = local_rots[uc]
-                .mul(Quat::from_axis_angle(Vec3::Y, hy))
-                .normalize();
+            local_rots[uc] = apply_norm_delta(
+                local_rots[uc],
+                parent_rest_rot(parent_rest_world_rots, uc),
+                Quat::from_axis_angle(Vec3::Y, hy),
+            );
         }
         if let Some(nk) = neck {
             let hy = yaw_rad * (w_neck * inv);
@@ -2031,9 +2137,11 @@ pub(crate) fn apply_distributed_look_at(
             } else {
                 pitch_rad
             };
-            local_rots[nk] = local_rots[nk]
-                .mul(Quat::from_euler_yxz(hy, hp, 0.0))
-                .normalize();
+            local_rots[nk] = apply_norm_delta(
+                local_rots[nk],
+                parent_rest_rot(parent_rest_world_rots, nk),
+                Quat::from_euler_yxz(hy, hp, 0.0),
+            );
         }
         if let Some(hd) = head {
             let hy = yaw_rad * (w_head * inv);
@@ -2042,9 +2150,11 @@ pub(crate) fn apply_distributed_look_at(
             } else {
                 pitch_rad
             };
-            local_rots[hd] = local_rots[hd]
-                .mul(Quat::from_euler_yxz(hy, hp, 0.0))
-                .normalize();
+            local_rots[hd] = apply_norm_delta(
+                local_rots[hd],
+                parent_rest_rot(parent_rest_world_rots, hd),
+                Quat::from_euler_yxz(hy, hp, 0.0),
+            );
         }
     }
 }
@@ -2056,6 +2166,7 @@ pub(crate) fn apply_breathing_overlay(
     model: &VrmModel,
     damp: &ProceduralDampState,
     scale: f32,
+    parent_rest_world_rots: &[Quat],
     local_rots: &mut [Quat],
 ) {
     let scale = scale.max(0.0);
@@ -2101,9 +2212,11 @@ pub(crate) fn apply_breathing_overlay(
     // Spine: subtle backward arch on inhale (-0.022 rad * amp) + post-sprint fatigue lean.
     if let Some(s) = spine_idx {
         let p = -0.022 * amp * b;
-        local_rots[s] = local_rots[s]
-            .mul(Quat::from_axis_angle(Vec3::X, (p + spine_fatigue) * sign))
-            .normalize();
+        local_rots[s] = apply_norm_delta(
+            local_rots[s],
+            parent_rest_rot(parent_rest_world_rots, s),
+            Quat::from_axis_angle(Vec3::X, (p + spine_fatigue) * sign),
+        );
         torso_pitch_acc += p;
     }
 
@@ -2112,55 +2225,71 @@ pub(crate) fn apply_breathing_overlay(
         (Some(c), Some(uc)) => {
             let p_c = -0.018 * amp * b;
             let p_uc = -0.014 * amp * b;
-            local_rots[c] = local_rots[c]
-                .mul(Quat::from_axis_angle(Vec3::X, (p_c + chest_fatigue) * sign))
-                .normalize();
-            local_rots[uc] = local_rots[uc]
-                .mul(Quat::from_axis_angle(Vec3::X, p_uc * sign))
-                .normalize();
+            local_rots[c] = apply_norm_delta(
+                local_rots[c],
+                parent_rest_rot(parent_rest_world_rots, c),
+                Quat::from_axis_angle(Vec3::X, (p_c + chest_fatigue) * sign),
+            );
+            local_rots[uc] = apply_norm_delta(
+                local_rots[uc],
+                parent_rest_rot(parent_rest_world_rots, uc),
+                Quat::from_axis_angle(Vec3::X, p_uc * sign),
+            );
             torso_pitch_acc += p_c + p_uc;
         }
         (Some(c), None) => {
             let p_c = -0.032 * amp * b;
-            local_rots[c] = local_rots[c]
-                .mul(Quat::from_axis_angle(Vec3::X, (p_c + chest_fatigue) * sign))
-                .normalize();
+            local_rots[c] = apply_norm_delta(
+                local_rots[c],
+                parent_rest_rot(parent_rest_world_rots, c),
+                Quat::from_axis_angle(Vec3::X, (p_c + chest_fatigue) * sign),
+            );
             torso_pitch_acc += p_c;
         }
         (None, Some(uc)) => {
             let p_uc = -0.032 * amp * b;
-            local_rots[uc] = local_rots[uc]
-                .mul(Quat::from_axis_angle(Vec3::X, p_uc * sign))
-                .normalize();
+            local_rots[uc] = apply_norm_delta(
+                local_rots[uc],
+                parent_rest_rot(parent_rest_world_rots, uc),
+                Quat::from_axis_angle(Vec3::X, p_uc * sign),
+            );
             torso_pitch_acc += p_uc;
         }
         (None, None) => {}
     }
 
-    // Clavicles / shoulders: upward lift along local Z on inhale (~0.042 rad * amp).
+    // Clavicles / shoulders: upward lift along character Z on inhale (~0.042 rad * amp).
     let sh_lift = 0.042 * amp * b_shoulder;
     if let Some(ls) = hb.left_shoulder.filter(|&i| i < local_rots.len()) {
-        local_rots[ls] = local_rots[ls]
-            .mul(Quat::from_axis_angle(Vec3::Z, sh_lift * sign))
-            .normalize();
+        local_rots[ls] = apply_norm_delta(
+            local_rots[ls],
+            parent_rest_rot(parent_rest_world_rots, ls),
+            Quat::from_axis_angle(Vec3::Z, sh_lift * sign),
+        );
     }
     if let Some(rs) = hb.right_shoulder.filter(|&i| i < local_rots.len()) {
-        local_rots[rs] = local_rots[rs]
-            .mul(Quat::from_axis_angle(Vec3::Z, -sh_lift * sign))
-            .normalize();
+        local_rots[rs] = apply_norm_delta(
+            local_rots[rs],
+            parent_rest_rot(parent_rest_world_rots, rs),
+            Quat::from_axis_angle(Vec3::Z, -sh_lift * sign),
+        );
     }
 
     // Upper arms: subtle outward abduction (~0.024 rad * amp) following ribcage expansion.
     let arm_abduct = 0.024 * amp * b_arm;
     if let Some(lua) = hb.left_upper_arm.filter(|&i| i < local_rots.len()) {
-        local_rots[lua] = Quat::from_axis_angle(Vec3::Z, arm_abduct * sign)
-            .mul(local_rots[lua])
-            .normalize();
+        local_rots[lua] = apply_norm_delta(
+            local_rots[lua],
+            parent_rest_rot(parent_rest_world_rots, lua),
+            Quat::from_axis_angle(Vec3::Z, arm_abduct * sign),
+        );
     }
     if let Some(rua) = hb.right_upper_arm.filter(|&i| i < local_rots.len()) {
-        local_rots[rua] = Quat::from_axis_angle(Vec3::Z, -arm_abduct * sign)
-            .mul(local_rots[rua])
-            .normalize();
+        local_rots[rua] = apply_norm_delta(
+            local_rots[rua],
+            parent_rest_rot(parent_rest_world_rots, rua),
+            Quat::from_axis_angle(Vec3::Z, -arm_abduct * sign),
+        );
     }
 
     // Head: light 40% counter-pitch so gaze stays comfortable while keeping natural breathing nod.
@@ -2168,9 +2297,11 @@ pub(crate) fn apply_breathing_overlay(
         && torso_pitch_acc.abs() > 1e-5
     {
         let head_comp = -torso_pitch_acc * 0.40;
-        local_rots[hd] = local_rots[hd]
-            .mul(Quat::from_axis_angle(Vec3::X, head_comp * sign))
-            .normalize();
+        local_rots[hd] = apply_norm_delta(
+            local_rots[hd],
+            parent_rest_rot(parent_rest_world_rots, hd),
+            Quat::from_axis_angle(Vec3::X, head_comp * sign),
+        );
     }
 }
 
@@ -2182,6 +2313,7 @@ pub(crate) fn apply_inertia_and_impact_overlay(
     damp: &ProceduralDampState,
     pose: &PoseInput,
     scale: f32,
+    parent_rest_world_rots: &[Quat],
     local_rots: &mut [Quat],
     local_trans: &mut [Vec3],
 ) {
@@ -2232,13 +2364,16 @@ pub(crate) fn apply_inertia_and_impact_overlay(
 
     // 1. Pelvis: inward banking roll (55%) and landing impact hip drop (-0.16m * squash).
     if let Some(hips) = hb.hips.filter(|&i| i < local_rots.len() && i < local_trans.len()) {
+        let p_hips = parent_rest_rot(parent_rest_world_rots, hips);
         if squash > 1e-5 {
-            local_trans[hips].y -= 0.16 * squash;
+            local_trans[hips] += p_hips.conjugate().rotate_vec3(Vec3::new(0.0, -0.16 * squash, 0.0));
         }
         if bank_z.abs() > 1e-5 {
-            local_rots[hips] = local_rots[hips]
-                .mul(Quat::from_axis_angle(Vec3::Z, bank_z * 0.55))
-                .normalize();
+            local_rots[hips] = apply_norm_delta(
+                local_rots[hips],
+                p_hips,
+                Quat::from_axis_angle(Vec3::Z, bank_z * 0.55),
+            );
         }
     }
 
@@ -2269,11 +2404,11 @@ pub(crate) fn apply_inertia_and_impact_overlay(
         let s_bank = if chest_idx.is_some() { 0.30 } else { 0.45 } * bank_z;
         let s_flinch_yaw = flinch_dir * 0.07 * flinch;
         if s_pitch.abs() > 1e-5 || s_bank.abs() > 1e-5 || s_flinch_yaw.abs() > 1e-5 {
-            local_rots[s] = local_rots[s]
-                .mul(Quat::from_axis_angle(Vec3::Y, s_flinch_yaw))
+            let q = Quat::from_axis_angle(Vec3::Y, s_flinch_yaw)
                 .mul(Quat::from_axis_angle(Vec3::Z, s_bank))
-                .mul(Quat::from_axis_angle(Vec3::X, s_pitch))
-                .normalize();
+                .mul(Quat::from_axis_angle(Vec3::X, s_pitch));
+            local_rots[s] =
+                apply_norm_delta(local_rots[s], parent_rest_rot(parent_rest_world_rots, s), q);
         }
     }
     if let Some(c) = chest_idx {
@@ -2281,19 +2416,21 @@ pub(crate) fn apply_inertia_and_impact_overlay(
         let c_roll = bank_z * 0.15 + flinch_dir * 0.08 * flinch * sign;
         let c_yaw = flinch_dir * 0.09 * flinch;
         if c_pitch.abs() > 1e-5 || c_roll.abs() > 1e-5 || c_yaw.abs() > 1e-5 {
-            local_rots[c] = local_rots[c]
-                .mul(Quat::from_axis_angle(Vec3::Y, c_yaw))
+            let q = Quat::from_axis_angle(Vec3::Y, c_yaw)
                 .mul(Quat::from_axis_angle(Vec3::Z, c_roll))
-                .mul(Quat::from_axis_angle(Vec3::X, c_pitch))
-                .normalize();
+                .mul(Quat::from_axis_angle(Vec3::X, c_pitch));
+            local_rots[c] =
+                apply_norm_delta(local_rots[c], parent_rest_rot(parent_rest_world_rots, c), q);
         }
     }
     if let Some(uc) = upper_idx {
         let uc_pitch = (eff_lean * uc_lean_k) * sign;
         if uc_pitch.abs() > 1e-5 {
-            local_rots[uc] = local_rots[uc]
-                .mul(Quat::from_axis_angle(Vec3::X, uc_pitch))
-                .normalize();
+            local_rots[uc] = apply_norm_delta(
+                local_rots[uc],
+                parent_rest_rot(parent_rest_world_rots, uc),
+                Quat::from_axis_angle(Vec3::X, uc_pitch),
+            );
         }
     }
 
@@ -2303,25 +2440,29 @@ pub(crate) fn apply_inertia_and_impact_overlay(
         let head_roll = -bank_z * 0.35 - flinch_dir * 0.06 * flinch * sign;
         let head_yaw = -flinch_dir * 0.07 * flinch;
         if head_pitch.abs() > 1e-5 || head_roll.abs() > 1e-5 || head_yaw.abs() > 1e-5 {
-            local_rots[hd] = local_rots[hd]
-                .mul(Quat::from_axis_angle(Vec3::Y, head_yaw))
+            let q = Quat::from_axis_angle(Vec3::Y, head_yaw)
                 .mul(Quat::from_axis_angle(Vec3::Z, head_roll))
-                .mul(Quat::from_axis_angle(Vec3::X, head_pitch))
-                .normalize();
+                .mul(Quat::from_axis_angle(Vec3::X, head_pitch));
+            local_rots[hd] =
+                apply_norm_delta(local_rots[hd], parent_rest_rot(parent_rest_world_rots, hd), q);
         }
     }
 
     // 4. Arms & shoulders: outward balance spread on landing squash + defensive tuck/shrug on hurt flinch.
     if flinch > 1e-5 {
         if let Some(ls) = hb.left_shoulder.filter(|&i| i < local_rots.len()) {
-            local_rots[ls] = local_rots[ls]
-                .mul(Quat::from_axis_angle(Vec3::Z, 0.06 * flinch * sign))
-                .normalize();
+            local_rots[ls] = apply_norm_delta(
+                local_rots[ls],
+                parent_rest_rot(parent_rest_world_rots, ls),
+                Quat::from_axis_angle(Vec3::Z, 0.06 * flinch * sign),
+            );
         }
         if let Some(rs) = hb.right_shoulder.filter(|&i| i < local_rots.len()) {
-            local_rots[rs] = local_rots[rs]
-                .mul(Quat::from_axis_angle(Vec3::Z, -0.06 * flinch * sign))
-                .normalize();
+            local_rots[rs] = apply_norm_delta(
+                local_rots[rs],
+                parent_rest_rot(parent_rest_world_rots, rs),
+                Quat::from_axis_angle(Vec3::Z, -0.06 * flinch * sign),
+            );
         }
     }
     if squash > 1e-5 || flinch > 1e-5 {
@@ -2330,12 +2471,14 @@ pub(crate) fn apply_inertia_and_impact_overlay(
         if let Some(lua) = hb.left_upper_arm.filter(|&i| i < local_rots.len()) {
             let q = Quat::from_axis_angle(Vec3::X, arm_tuck_x * sign)
                 .mul(Quat::from_axis_angle(Vec3::Z, arm_spread * sign));
-            local_rots[lua] = q.mul(local_rots[lua]).normalize();
+            local_rots[lua] =
+                apply_norm_delta(local_rots[lua], parent_rest_rot(parent_rest_world_rots, lua), q);
         }
         if let Some(rua) = hb.right_upper_arm.filter(|&i| i < local_rots.len()) {
             let q = Quat::from_axis_angle(Vec3::X, arm_tuck_x * sign)
                 .mul(Quat::from_axis_angle(Vec3::Z, -arm_spread * sign));
-            local_rots[rua] = q.mul(local_rots[rua]).normalize();
+            local_rots[rua] =
+                apply_norm_delta(local_rots[rua], parent_rest_rot(parent_rest_world_rots, rua), q);
         }
     }
 
@@ -2345,22 +2488,28 @@ pub(crate) fn apply_inertia_and_impact_overlay(
         let knee_q = Quat::from_axis_angle(Vec3::X, 0.80 * squash * sign);
         let foot_q = Quat::from_axis_angle(Vec3::X, -0.38 * squash * sign);
         if let Some(lul) = hb.left_upper_leg.filter(|&i| i < local_rots.len()) {
-            local_rots[lul] = local_rots[lul].mul(thigh_q).normalize();
+            local_rots[lul] =
+                apply_norm_delta(local_rots[lul], parent_rest_rot(parent_rest_world_rots, lul), thigh_q);
         }
         if let Some(rul) = hb.right_upper_leg.filter(|&i| i < local_rots.len()) {
-            local_rots[rul] = local_rots[rul].mul(thigh_q).normalize();
+            local_rots[rul] =
+                apply_norm_delta(local_rots[rul], parent_rest_rot(parent_rest_world_rots, rul), thigh_q);
         }
         if let Some(lll) = hb.left_lower_leg.filter(|&i| i < local_rots.len()) {
-            local_rots[lll] = local_rots[lll].mul(knee_q).normalize();
+            local_rots[lll] =
+                apply_norm_delta(local_rots[lll], parent_rest_rot(parent_rest_world_rots, lll), knee_q);
         }
         if let Some(rll) = hb.right_lower_leg.filter(|&i| i < local_rots.len()) {
-            local_rots[rll] = local_rots[rll].mul(knee_q).normalize();
+            local_rots[rll] =
+                apply_norm_delta(local_rots[rll], parent_rest_rot(parent_rest_world_rots, rll), knee_q);
         }
         if let Some(lf) = hb.left_foot.filter(|&i| i < local_rots.len()) {
-            local_rots[lf] = local_rots[lf].mul(foot_q).normalize();
+            local_rots[lf] =
+                apply_norm_delta(local_rots[lf], parent_rest_rot(parent_rest_world_rots, lf), foot_q);
         }
         if let Some(rf) = hb.right_foot.filter(|&i| i < local_rots.len()) {
-            local_rots[rf] = local_rots[rf].mul(foot_q).normalize();
+            local_rots[rf] =
+                apply_norm_delta(local_rots[rf], parent_rest_rot(parent_rest_world_rots, rf), foot_q);
         }
     }
 }
@@ -2475,10 +2624,12 @@ fn evaluate_leg_gait_ik(
 }
 
 /// Procedural humanoid fallback pose mapping Minecraft player state directly to VRM bones.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_procedural_pose(
     model: &VrmModel,
     pose: &PoseInput,
     damp: &ProceduralDampState,
+    parent_rest_world_rots: &[Quat],
     world_mats: &mut [Mat4],
     local_trans: &mut [Vec3],
     local_rots: &mut [Quat],
@@ -2525,76 +2676,96 @@ pub(crate) fn evaluate_procedural_pose(
         };
 
         if let Some(hips) = hb.hips {
+            let p_hips = parent_rest_rot(parent_rest_world_rots, hips);
             let drop_y = (model.rest_hips_y - 0.18).max(0.0) * sleep_w;
-            local_trans[hips].y -= drop_y;
-            local_rots[hips] = local_rots[hips]
-                .mul(Quat::from_axis_angle(
-                    Vec3::X,
-                    -std::f32::consts::FRAC_PI_2 * sleep_w * sign,
-                ))
-                .normalize();
+            local_trans[hips] += p_hips.conjugate().rotate_vec3(Vec3::new(0.0, -drop_y, 0.0));
+            local_rots[hips] = apply_norm_delta(
+                local_rots[hips],
+                p_hips,
+                Quat::from_axis_angle(Vec3::X, -std::f32::consts::FRAC_PI_2 * sleep_w * sign),
+            );
         }
         if let Some(hd) = hb.head {
-            local_rots[hd] = local_rots[hd]
-                .mul(Quat::from_axis_angle(Vec3::Y, 0.12 * sleep_w))
-                .mul(Quat::from_axis_angle(Vec3::Z, 0.06 * sleep_w * sign))
-                .normalize();
+            let q_hd = Quat::from_axis_angle(Vec3::Y, 0.12 * sleep_w)
+                .mul(Quat::from_axis_angle(Vec3::Z, 0.06 * sleep_w * sign));
+            local_rots[hd] =
+                apply_norm_delta(local_rots[hd], parent_rest_rot(parent_rest_world_rots, hd), q_hd);
         }
         if let Some(lua) = hb.left_upper_arm {
             let q_down = lower_arm_down(lua, hb.left_lower_arm);
             let q_sleep = Quat::from_axis_angle(Vec3::Z, 0.14 * sleep_w * sign)
                 .mul(Quat::from_axis_angle(Vec3::X, -0.06 * sleep_w * sign));
-            local_rots[lua] = q_sleep.mul(q_down.mul(local_rots[lua])).normalize();
+            local_rots[lua] = apply_norm_delta(
+                local_rots[lua],
+                parent_rest_rot(parent_rest_world_rots, lua),
+                q_sleep.mul(q_down),
+            );
             if let Some(lla) = hb.left_lower_arm {
                 let flex_axis = q_down.conjugate().rotate_vec3(Vec3::X);
-                local_rots[lla] = Quat::from_axis_angle(flex_axis, -0.22 * sleep_w * sign)
-                    .mul(local_rots[lla])
-                    .normalize();
+                local_rots[lla] = apply_norm_delta(
+                    local_rots[lla],
+                    parent_rest_rot(parent_rest_world_rots, lla),
+                    Quat::from_axis_angle(flex_axis, -0.22 * sleep_w * sign),
+                );
             }
         }
         if let Some(rua) = hb.right_upper_arm {
             let q_down = lower_arm_down(rua, hb.right_lower_arm);
             let q_sleep = Quat::from_axis_angle(Vec3::Z, -0.14 * sleep_w * sign)
                 .mul(Quat::from_axis_angle(Vec3::X, -0.06 * sleep_w * sign));
-            local_rots[rua] = q_sleep.mul(q_down.mul(local_rots[rua])).normalize();
+            local_rots[rua] = apply_norm_delta(
+                local_rots[rua],
+                parent_rest_rot(parent_rest_world_rots, rua),
+                q_sleep.mul(q_down),
+            );
             if let Some(rla) = hb.right_lower_arm {
                 let flex_axis = q_down.conjugate().rotate_vec3(Vec3::X);
-                local_rots[rla] = Quat::from_axis_angle(flex_axis, -0.22 * sleep_w * sign)
-                    .mul(local_rots[rla])
-                    .normalize();
+                local_rots[rla] = apply_norm_delta(
+                    local_rots[rla],
+                    parent_rest_rot(parent_rest_world_rots, rla),
+                    Quat::from_axis_angle(flex_axis, -0.22 * sleep_w * sign),
+                );
             }
         }
         if let Some(lul) = hb.left_upper_leg {
-            local_rots[lul] = local_rots[lul]
-                .mul(Quat::from_axis_angle(Vec3::Z, 0.04 * sleep_w * sign))
-                .mul(Quat::from_axis_angle(Vec3::X, -0.06 * sleep_w * sign))
-                .normalize();
+            let q = Quat::from_axis_angle(Vec3::Z, 0.04 * sleep_w * sign)
+                .mul(Quat::from_axis_angle(Vec3::X, -0.06 * sleep_w * sign));
+            local_rots[lul] =
+                apply_norm_delta(local_rots[lul], parent_rest_rot(parent_rest_world_rots, lul), q);
         }
         if let Some(rul) = hb.right_upper_leg {
-            local_rots[rul] = local_rots[rul]
-                .mul(Quat::from_axis_angle(Vec3::Z, -0.04 * sleep_w * sign))
-                .mul(Quat::from_axis_angle(Vec3::X, -0.04 * sleep_w * sign))
-                .normalize();
+            let q = Quat::from_axis_angle(Vec3::Z, -0.04 * sleep_w * sign)
+                .mul(Quat::from_axis_angle(Vec3::X, -0.04 * sleep_w * sign));
+            local_rots[rul] =
+                apply_norm_delta(local_rots[rul], parent_rest_rot(parent_rest_world_rots, rul), q);
         }
         if let Some(lll) = hb.left_lower_leg {
-            local_rots[lll] = local_rots[lll]
-                .mul(Quat::from_axis_angle(Vec3::X, 0.12 * sleep_w * sign))
-                .normalize();
+            local_rots[lll] = apply_norm_delta(
+                local_rots[lll],
+                parent_rest_rot(parent_rest_world_rots, lll),
+                Quat::from_axis_angle(Vec3::X, 0.12 * sleep_w * sign),
+            );
         }
         if let Some(rll) = hb.right_lower_leg {
-            local_rots[rll] = local_rots[rll]
-                .mul(Quat::from_axis_angle(Vec3::X, 0.08 * sleep_w * sign))
-                .normalize();
+            local_rots[rll] = apply_norm_delta(
+                local_rots[rll],
+                parent_rest_rot(parent_rest_world_rots, rll),
+                Quat::from_axis_angle(Vec3::X, 0.08 * sleep_w * sign),
+            );
         }
         if let Some(lf) = hb.left_foot {
-            local_rots[lf] = local_rots[lf]
-                .mul(Quat::from_axis_angle(Vec3::X, 0.22 * sleep_w * sign))
-                .normalize();
+            local_rots[lf] = apply_norm_delta(
+                local_rots[lf],
+                parent_rest_rot(parent_rest_world_rots, lf),
+                Quat::from_axis_angle(Vec3::X, 0.22 * sleep_w * sign),
+            );
         }
         if let Some(rf) = hb.right_foot {
-            local_rots[rf] = local_rots[rf]
-                .mul(Quat::from_axis_angle(Vec3::X, 0.22 * sleep_w * sign))
-                .normalize();
+            local_rots[rf] = apply_norm_delta(
+                local_rots[rf],
+                parent_rest_rot(parent_rest_world_rots, rf),
+                Quat::from_axis_angle(Vec3::X, 0.22 * sleep_w * sign),
+            );
         }
         return;
     }
@@ -2721,46 +2892,71 @@ pub(crate) fn evaluate_procedural_pose(
     let hb = model.humanoid;
 
     if let Some(hips) = hb.hips {
+        let p_hips = parent_rest_rot(parent_rest_world_rots, hips);
         if gliding {
-            local_rots[hips] = local_rots[hips].mul(Quat::from_axis_angle(Vec3::X, 1.12 * sign));
+            local_rots[hips] = apply_norm_delta(
+                local_rots[hips],
+                p_hips,
+                Quat::from_axis_angle(Vec3::X, 1.12 * sign),
+            );
         } else if swimming {
             let swim_body_pitch =
                 (1.35 + (pose.head_pitch_deg.to_radians() * 0.55).clamp(-0.55, 0.55)) * sign;
-            local_trans[hips].y -= 0.35;
-            local_rots[hips] =
-                local_rots[hips].mul(Quat::from_axis_angle(Vec3::X, swim_body_pitch));
+            local_trans[hips] += p_hips.conjugate().rotate_vec3(Vec3::new(0.0, -0.35, 0.0));
+            local_rots[hips] = apply_norm_delta(
+                local_rots[hips],
+                p_hips,
+                Quat::from_axis_angle(Vec3::X, swim_body_pitch),
+            );
         } else if riding {
-            local_trans[hips].y -= 0.36;
+            local_trans[hips] += p_hips.conjugate().rotate_vec3(Vec3::new(0.0, -0.36, 0.0));
         } else {
-            local_trans[hips].x += idle_hip_x;
-            local_trans[hips].y += pelvis_bob - 0.006 * idle_w;
-            if pelvis_yaw.abs() > 1e-5 {
-                local_rots[hips] = local_rots[hips].mul(Quat::from_axis_angle(Vec3::Y, pelvis_yaw));
-            }
-            if idle_hip_roll.abs() > 1e-5 {
-                local_rots[hips] =
-                    local_rots[hips].mul(Quat::from_axis_angle(Vec3::Z, idle_hip_roll));
-            }
             // Continuous crouch hip drop (landing squash drop is applied in `apply_inertia_and_impact_overlay`).
-            local_trans[hips].y -= 0.11 * crouch_w;
+            let hip_offset_char = Vec3::new(
+                idle_hip_x,
+                pelvis_bob - 0.006 * idle_w - 0.11 * crouch_w,
+                0.0,
+            );
+            local_trans[hips] += p_hips.conjugate().rotate_vec3(hip_offset_char);
+            if pelvis_yaw.abs() > 1e-5 || idle_hip_roll.abs() > 1e-5 {
+                let q_hips = Quat::from_axis_angle(Vec3::Y, pelvis_yaw)
+                    .mul(Quat::from_axis_angle(Vec3::Z, idle_hip_roll));
+                local_rots[hips] = apply_norm_delta(local_rots[hips], p_hips, q_hips);
+            }
         }
     }
     if let Some(spine) = hb.spine {
         if gliding {
             if let Some(chest) = hb.chest {
-                local_rots[spine] =
-                    local_rots[spine].mul(Quat::from_axis_angle(Vec3::X, -0.07 * sign));
-                local_rots[chest] =
-                    local_rots[chest].mul(Quat::from_axis_angle(Vec3::X, -0.05 * sign));
+                local_rots[spine] = apply_norm_delta(
+                    local_rots[spine],
+                    parent_rest_rot(parent_rest_world_rots, spine),
+                    Quat::from_axis_angle(Vec3::X, -0.07 * sign),
+                );
+                local_rots[chest] = apply_norm_delta(
+                    local_rots[chest],
+                    parent_rest_rot(parent_rest_world_rots, chest),
+                    Quat::from_axis_angle(Vec3::X, -0.05 * sign),
+                );
             } else {
-                local_rots[spine] =
-                    local_rots[spine].mul(Quat::from_axis_angle(Vec3::X, -0.12 * sign));
+                local_rots[spine] = apply_norm_delta(
+                    local_rots[spine],
+                    parent_rest_rot(parent_rest_world_rots, spine),
+                    Quat::from_axis_angle(Vec3::X, -0.12 * sign),
+                );
             }
         } else if swimming {
-            local_rots[spine] = local_rots[spine].mul(Quat::from_axis_angle(Vec3::X, -0.10 * sign));
+            local_rots[spine] = apply_norm_delta(
+                local_rots[spine],
+                parent_rest_rot(parent_rest_world_rots, spine),
+                Quat::from_axis_angle(Vec3::X, -0.10 * sign),
+            );
             if let Some(chest) = hb.chest {
-                local_rots[chest] =
-                    local_rots[chest].mul(Quat::from_axis_angle(Vec3::X, -0.05 * sign));
+                local_rots[chest] = apply_norm_delta(
+                    local_rots[chest],
+                    parent_rest_rot(parent_rest_world_rots, chest),
+                    Quat::from_axis_angle(Vec3::X, -0.05 * sign),
+                );
             }
         } else if let Some(chest) = hb.chest {
             let has_upper_chest = hb.upper_chest.is_some();
@@ -2777,40 +2973,52 @@ pub(crate) fn evaluate_procedural_pose(
             let spine_twist =
                 Quat::from_axis_angle(Vec3::Y, -pelvis_yaw * 0.50 - body_swing_y * 0.45);
             let spine_pitch = (0.20 * crouch_w + run_torso_lean * s_lean_k) * sign;
-            local_rots[spine] = local_rots[spine]
-                .mul(spine_twist)
+            let q_spine = spine_twist
                 .mul(Quat::from_axis_angle(Vec3::Z, idle_hip_roll * s_roll_k))
-                .mul(Quat::from_axis_angle(Vec3::X, spine_pitch))
-                .normalize();
+                .mul(Quat::from_axis_angle(Vec3::X, spine_pitch));
+            local_rots[spine] = apply_norm_delta(
+                local_rots[spine],
+                parent_rest_rot(parent_rest_world_rots, spine),
+                q_spine,
+            );
 
             let chest_twist =
                 Quat::from_axis_angle(Vec3::Y, -pelvis_yaw * 0.45 - body_swing_y * 0.40);
             let chest_pitch = (0.12 * crouch_w + run_torso_lean * c_lean_k) * sign;
-            local_rots[chest] = local_rots[chest]
-                .mul(chest_twist)
+            let q_chest = chest_twist
                 .mul(Quat::from_axis_angle(Vec3::Z, idle_hip_roll * c_roll_k))
-                .mul(Quat::from_axis_angle(Vec3::X, chest_pitch))
-                .normalize();
+                .mul(Quat::from_axis_angle(Vec3::X, chest_pitch));
+            local_rots[chest] = apply_norm_delta(
+                local_rots[chest],
+                parent_rest_rot(parent_rest_world_rots, chest),
+                q_chest,
+            );
 
             if let Some(uc) = hb.upper_chest {
                 let uc_roll = idle_hip_roll * uc_roll_k;
                 let uc_pitch = (run_torso_lean * uc_lean_k) * sign;
                 if uc_roll.abs() > 1e-5 || uc_pitch.abs() > 1e-5 {
-                    local_rots[uc] = local_rots[uc]
-                        .mul(Quat::from_axis_angle(Vec3::Z, uc_roll))
-                        .mul(Quat::from_axis_angle(Vec3::X, uc_pitch))
-                        .normalize();
+                    let q_uc = Quat::from_axis_angle(Vec3::Z, uc_roll)
+                        .mul(Quat::from_axis_angle(Vec3::X, uc_pitch));
+                    local_rots[uc] = apply_norm_delta(
+                        local_rots[uc],
+                        parent_rest_rot(parent_rest_world_rots, uc),
+                        q_uc,
+                    );
                 }
             }
         } else {
             let spine_twist =
                 Quat::from_axis_angle(Vec3::Y, -pelvis_yaw * 0.85 - body_swing_y * 0.85);
             let spine_pitch = (0.30 * crouch_w + run_torso_lean) * sign;
-            local_rots[spine] = local_rots[spine]
-                .mul(spine_twist)
+            let q_spine = spine_twist
                 .mul(Quat::from_axis_angle(Vec3::Z, -idle_hip_roll * 0.90))
-                .mul(Quat::from_axis_angle(Vec3::X, spine_pitch))
-                .normalize();
+                .mul(Quat::from_axis_angle(Vec3::X, spine_pitch));
+            local_rots[spine] = apply_norm_delta(
+                local_rots[spine],
+                parent_rest_rot(parent_rest_world_rots, spine),
+                q_spine,
+            );
         }
     }
     // Detect horizontal T-pose arms in rest space before applying upper-body look-at yaw
@@ -2840,7 +3048,14 @@ pub(crate) fn evaluate_procedural_pose(
             let pitch_comp = (-0.24 * crouch_w - back_lean * 0.85 - sprint_lean * 0.78) * sign;
             (base_hy, (base_hp + pitch_comp).clamp(-1.1, 1.1))
         };
-        apply_distributed_look_at(model, hy, hp, !swimming && !gliding, local_rots);
+        apply_distributed_look_at(
+            model,
+            hy,
+            hp,
+            !swimming && !gliding,
+            parent_rest_world_rots,
+            local_rots,
+        );
     }
     let arm_swing_scale = if gliding || swimming || riding {
         0.0
@@ -2861,20 +3076,26 @@ pub(crate) fn evaluate_procedural_pose(
             let yaw = -gait_cos * sh_yaw_amp - l_atk_sh;
             let lift = (gait_sin * sh_lift_amp + l_atk_sh * 0.35) * sign;
             if yaw.abs() > 1e-4 || lift.abs() > 1e-4 {
-                local_rots[ls] = local_rots[ls]
-                    .mul(Quat::from_axis_angle(Vec3::Y, yaw))
-                    .mul(Quat::from_axis_angle(Vec3::Z, lift))
-                    .normalize();
+                let q_ls = Quat::from_axis_angle(Vec3::Y, yaw)
+                    .mul(Quat::from_axis_angle(Vec3::Z, lift));
+                local_rots[ls] = apply_norm_delta(
+                    local_rots[ls],
+                    parent_rest_rot(parent_rest_world_rots, ls),
+                    q_ls,
+                );
             }
         }
         if let Some(rs) = hb.right_shoulder.filter(|&i| i < local_rots.len()) {
             let yaw = -gait_cos * sh_yaw_amp + r_atk_sh;
             let lift = (gait_sin * sh_lift_amp - r_atk_sh * 0.35) * sign;
             if yaw.abs() > 1e-4 || lift.abs() > 1e-4 {
-                local_rots[rs] = local_rots[rs]
-                    .mul(Quat::from_axis_angle(Vec3::Y, yaw))
-                    .mul(Quat::from_axis_angle(Vec3::Z, lift))
-                    .normalize();
+                let q_rs = Quat::from_axis_angle(Vec3::Y, yaw)
+                    .mul(Quat::from_axis_angle(Vec3::Z, lift));
+                local_rots[rs] = apply_norm_delta(
+                    local_rots[rs],
+                    parent_rest_rot(parent_rest_world_rots, rs),
+                    q_rs,
+                );
             }
         }
     }
@@ -2898,9 +3119,11 @@ pub(crate) fn evaluate_procedural_pose(
             && let Some(la) = lower_arm_opt
         {
             let flex_axis = q_down.conjugate().rotate_vec3(Vec3::X);
-            local_rots[la] = Quat::from_axis_angle(flex_axis, -bend * sign)
-                .mul(local_rots[la])
-                .normalize();
+            local_rots[la] = apply_norm_delta(
+                local_rots[la],
+                parent_rest_rot(parent_rest_world_rots, la),
+                Quat::from_axis_angle(flex_axis, -bend * sign),
+            );
         }
     };
     let swim_t = (pose.walk_position * 0.55 + (pose.time_sec as f32) * 3.8) % std::f32::consts::TAU;
@@ -2961,6 +3184,7 @@ pub(crate) fn evaluate_procedural_pose(
     let wrist_amp = 0.07 + 0.03 * sprint_w;
 
     if let Some(lua) = hb.left_upper_arm {
+        let p_lua = parent_rest_rot(parent_rest_world_rots, lua);
         let q_down = lower_arm_down(lua, hb.left_lower_arm);
         let q_act = Quat::from_euler_yxz(-delta_l[1], delta_l[0] * sign, -delta_l[2] * sign);
         let swing_bend = ((-delta_l[0] - 0.12) * 0.45).clamp(0.0, 0.75);
@@ -2969,24 +3193,24 @@ pub(crate) fn evaluate_procedural_pose(
         if gliding {
             let q_glide = Quat::from_axis_angle(Vec3::Z, (0.28 + glide_flutter_l) * sign)
                 .mul(Quat::from_axis_angle(Vec3::X, (0.45 + glide_flutter_l * 0.7) * sign));
-            local_rots[lua] = q_act.mul(q_glide.mul(q_down.mul(local_rots[lua]))).normalize();
+            local_rots[lua] = apply_norm_delta(local_rots[lua], p_lua, q_act.mul(q_glide).mul(q_down));
             apply_elbow_bend(hb.left_lower_arm, q_down, 0.25_f32.max(swing_bend), local_rots);
         } else if swimming {
             let stroke_x = (-1.75 - 0.85 * swim_t.cos()) * sign;
             let stroke_spread = 0.35 + 0.65 * swim_t.sin().max(0.0);
             let q_swim = Quat::from_axis_angle(Vec3::Z, stroke_spread * sign)
                 .mul(Quat::from_axis_angle(Vec3::X, stroke_x));
-            local_rots[lua] = q_act.mul(q_swim.mul(q_down.mul(local_rots[lua]))).normalize();
+            local_rots[lua] = apply_norm_delta(local_rots[lua], p_lua, q_act.mul(q_swim).mul(q_down));
             let elbow = (0.35 + 0.30 * swim_t.sin().max(0.0)).max(swing_bend);
             apply_elbow_bend(hb.left_lower_arm, q_down, elbow, local_rots);
         } else if riding {
             let q_ride = Quat::from_axis_angle(Vec3::X, -0.45 * sign);
-            local_rots[lua] = q_act.mul(q_ride.mul(q_down.mul(local_rots[lua]))).normalize();
+            local_rots[lua] = apply_norm_delta(local_rots[lua], p_lua, q_act.mul(q_ride).mul(q_down));
             apply_elbow_bend(hb.left_lower_arm, q_down, 0.35_f32.max(swing_bend), local_rots);
         } else if treading_water {
             let q_tread = Quat::from_axis_angle(Vec3::Z, (0.28 + tread_paddle * 0.35) * sign)
                 .mul(Quat::from_axis_angle(Vec3::X, (-0.30 + tread_paddle) * sign));
-            local_rots[lua] = q_act.mul(q_tread.mul(q_down.mul(local_rots[lua]))).normalize();
+            local_rots[lua] = apply_norm_delta(local_rots[lua], p_lua, q_act.mul(q_tread).mul(q_down));
             apply_elbow_bend(hb.left_lower_arm, q_down, 0.25_f32.max(swing_bend), local_rots);
         } else {
             let total_spread_l = air_arm_spread + idle_l_arm_spread + strafe_arm_spread;
@@ -2999,7 +3223,7 @@ pub(crate) fn evaluate_procedural_pose(
                         + air_l_arm_pitch
                         + idle_l_arm_pitch,
                 ));
-            local_rots[lua] = q_act.mul(q_walk.mul(q_down.mul(local_rots[lua]))).normalize();
+            local_rots[lua] = apply_norm_delta(local_rots[lua], p_lua, q_act.mul(q_walk).mul(q_down));
             let base_elbow = idle_l_elbow + walk_l_elbow;
             apply_elbow_bend(
                 hb.left_lower_arm,
@@ -3008,23 +3232,26 @@ pub(crate) fn evaluate_procedural_pose(
                 local_rots,
             );
             if let Some(lh) = hb.left_hand {
+                let p_lh = parent_rest_rot(parent_rest_world_rots, lh);
                 if idle_hand_l > 1e-4 {
-                    local_rots[lh] = local_rots[lh]
-                        .mul(Quat::from_axis_angle(Vec3::Z, -0.08 * idle_hand_l * sign))
-                        .mul(Quat::from_axis_angle(Vec3::X, -0.04 * idle_hand_l * sign))
-                        .normalize();
+                    let q_idle_h = Quat::from_axis_angle(Vec3::Z, -0.08 * idle_hand_l * sign)
+                        .mul(Quat::from_axis_angle(Vec3::X, -0.04 * idle_hand_l * sign));
+                    local_rots[lh] = apply_norm_delta(local_rots[lh], p_lh, q_idle_h);
                 }
                 let wrist_whip_l = wrist_lag * wrist_amp + (-delta_l[0] * 0.18).clamp(-0.22, 0.28);
                 if wrist_whip_l.abs() > 1e-4 {
                     let flex_axis = q_down.conjugate().rotate_vec3(Vec3::X);
-                    local_rots[lh] = Quat::from_axis_angle(flex_axis, wrist_whip_l * sign)
-                        .mul(local_rots[lh])
-                        .normalize();
+                    local_rots[lh] = apply_norm_delta(
+                        local_rots[lh],
+                        p_lh,
+                        Quat::from_axis_angle(flex_axis, wrist_whip_l * sign),
+                    );
                 }
             }
         }
     }
     if let Some(rua) = hb.right_upper_arm {
+        let p_rua = parent_rest_rot(parent_rest_world_rots, rua);
         let q_down = lower_arm_down(rua, hb.right_lower_arm);
         let q_act = Quat::from_euler_yxz(-delta_r[1], delta_r[0] * sign, -delta_r[2] * sign);
         let swing_bend = ((-delta_r[0] - 0.12) * 0.45).clamp(0.0, 0.75);
@@ -3033,24 +3260,24 @@ pub(crate) fn evaluate_procedural_pose(
         if gliding {
             let q_glide = Quat::from_axis_angle(Vec3::Z, -(0.28 + glide_flutter_r) * sign)
                 .mul(Quat::from_axis_angle(Vec3::X, (0.45 + glide_flutter_r * 0.7) * sign));
-            local_rots[rua] = q_act.mul(q_glide.mul(q_down.mul(local_rots[rua]))).normalize();
+            local_rots[rua] = apply_norm_delta(local_rots[rua], p_rua, q_act.mul(q_glide).mul(q_down));
             apply_elbow_bend(hb.right_lower_arm, q_down, 0.25_f32.max(swing_bend), local_rots);
         } else if swimming {
             let stroke_x = (-1.75 - 0.85 * swim_t.cos()) * sign;
             let stroke_spread = 0.35 + 0.65 * swim_t.sin().max(0.0);
             let q_swim = Quat::from_axis_angle(Vec3::Z, -stroke_spread * sign)
                 .mul(Quat::from_axis_angle(Vec3::X, stroke_x));
-            local_rots[rua] = q_act.mul(q_swim.mul(q_down.mul(local_rots[rua]))).normalize();
+            local_rots[rua] = apply_norm_delta(local_rots[rua], p_rua, q_act.mul(q_swim).mul(q_down));
             let elbow = (0.35 + 0.30 * swim_t.sin().max(0.0)).max(swing_bend);
             apply_elbow_bend(hb.right_lower_arm, q_down, elbow, local_rots);
         } else if riding {
             let q_ride = Quat::from_axis_angle(Vec3::X, -0.45 * sign);
-            local_rots[rua] = q_act.mul(q_ride.mul(q_down.mul(local_rots[rua]))).normalize();
+            local_rots[rua] = apply_norm_delta(local_rots[rua], p_rua, q_act.mul(q_ride).mul(q_down));
             apply_elbow_bend(hb.right_lower_arm, q_down, 0.35_f32.max(swing_bend), local_rots);
         } else if treading_water {
             let q_tread = Quat::from_axis_angle(Vec3::Z, (-0.28 - tread_paddle * 0.35) * sign)
                 .mul(Quat::from_axis_angle(Vec3::X, (-0.30 - tread_paddle) * sign));
-            local_rots[rua] = q_act.mul(q_tread.mul(q_down.mul(local_rots[rua]))).normalize();
+            local_rots[rua] = apply_norm_delta(local_rots[rua], p_rua, q_act.mul(q_tread).mul(q_down));
             apply_elbow_bend(hb.right_lower_arm, q_down, 0.25_f32.max(swing_bend), local_rots);
         } else {
             let total_spread_r = air_arm_spread + idle_r_arm_spread + strafe_arm_spread;
@@ -3063,7 +3290,7 @@ pub(crate) fn evaluate_procedural_pose(
                         + air_r_arm_pitch
                         + idle_r_arm_pitch,
                 ));
-            local_rots[rua] = q_act.mul(q_walk.mul(q_down.mul(local_rots[rua]))).normalize();
+            local_rots[rua] = apply_norm_delta(local_rots[rua], p_rua, q_act.mul(q_walk).mul(q_down));
             let base_elbow = idle_r_elbow + walk_r_elbow;
             apply_elbow_bend(
                 hb.right_lower_arm,
@@ -3072,18 +3299,20 @@ pub(crate) fn evaluate_procedural_pose(
                 local_rots,
             );
             if let Some(rh) = hb.right_hand {
+                let p_rh = parent_rest_rot(parent_rest_world_rots, rh);
                 if idle_hand_r > 1e-4 {
-                    local_rots[rh] = local_rots[rh]
-                        .mul(Quat::from_axis_angle(Vec3::Z, 0.08 * idle_hand_r * sign))
-                        .mul(Quat::from_axis_angle(Vec3::X, -0.04 * idle_hand_r * sign))
-                        .normalize();
+                    let q_idle_h = Quat::from_axis_angle(Vec3::Z, 0.08 * idle_hand_r * sign)
+                        .mul(Quat::from_axis_angle(Vec3::X, -0.04 * idle_hand_r * sign));
+                    local_rots[rh] = apply_norm_delta(local_rots[rh], p_rh, q_idle_h);
                 }
                 let wrist_whip_r = -wrist_lag * wrist_amp + (-delta_r[0] * 0.18).clamp(-0.22, 0.28);
                 if wrist_whip_r.abs() > 1e-4 {
                     let flex_axis = q_down.conjugate().rotate_vec3(Vec3::X);
-                    local_rots[rh] = Quat::from_axis_angle(flex_axis, wrist_whip_r * sign)
-                        .mul(local_rots[rh])
-                        .normalize();
+                    local_rots[rh] = apply_norm_delta(
+                        local_rots[rh],
+                        p_rh,
+                        Quat::from_axis_angle(flex_axis, wrist_whip_r * sign),
+                    );
                 }
             }
         }
@@ -3093,104 +3322,148 @@ pub(crate) fn evaluate_procedural_pose(
     if gliding {
         let glide_leg_wave = ((pose.time_sec as f32) * 2.6).sin() * 0.025;
         if let Some(lul) = hb.left_upper_leg {
-            local_rots[lul] = local_rots[lul]
-                .mul(Quat::from_axis_angle(Vec3::X, (0.10 - 0.06 + glide_leg_wave) * sign))
-                .normalize();
+            local_rots[lul] = apply_norm_delta(
+                local_rots[lul],
+                parent_rest_rot(parent_rest_world_rots, lul),
+                Quat::from_axis_angle(Vec3::X, (0.10 - 0.06 + glide_leg_wave) * sign),
+            );
         }
         if let Some(rul) = hb.right_upper_leg {
-            local_rots[rul] = local_rots[rul]
-                .mul(Quat::from_axis_angle(Vec3::X, (0.10 + 0.06 - glide_leg_wave) * sign))
-                .normalize();
+            local_rots[rul] = apply_norm_delta(
+                local_rots[rul],
+                parent_rest_rot(parent_rest_world_rots, rul),
+                Quat::from_axis_angle(Vec3::X, (0.10 + 0.06 - glide_leg_wave) * sign),
+            );
         }
         if let Some(lll) = hb.left_lower_leg {
-            local_rots[lll] = local_rots[lll]
-                .mul(Quat::from_axis_angle(Vec3::X, (0.18 + glide_leg_wave * 0.5) * sign))
-                .normalize();
+            local_rots[lll] = apply_norm_delta(
+                local_rots[lll],
+                parent_rest_rot(parent_rest_world_rots, lll),
+                Quat::from_axis_angle(Vec3::X, (0.18 + glide_leg_wave * 0.5) * sign),
+            );
         }
         if let Some(rll) = hb.right_lower_leg {
-            local_rots[rll] = local_rots[rll]
-                .mul(Quat::from_axis_angle(Vec3::X, (0.28 - glide_leg_wave * 0.5) * sign))
-                .normalize();
+            local_rots[rll] = apply_norm_delta(
+                local_rots[rll],
+                parent_rest_rot(parent_rest_world_rots, rll),
+                Quat::from_axis_angle(Vec3::X, (0.28 - glide_leg_wave * 0.5) * sign),
+            );
         }
         if let Some(lf) = hb.left_foot {
-            local_rots[lf] = local_rots[lf]
-                .mul(Quat::from_axis_angle(Vec3::X, 0.35 * sign))
-                .normalize();
+            local_rots[lf] = apply_norm_delta(
+                local_rots[lf],
+                parent_rest_rot(parent_rest_world_rots, lf),
+                Quat::from_axis_angle(Vec3::X, 0.35 * sign),
+            );
         }
         if let Some(rf) = hb.right_foot {
-            local_rots[rf] = local_rots[rf]
-                .mul(Quat::from_axis_angle(Vec3::X, 0.35 * sign))
-                .normalize();
+            local_rots[rf] = apply_norm_delta(
+                local_rots[rf],
+                parent_rest_rot(parent_rest_world_rots, rf),
+                Quat::from_axis_angle(Vec3::X, 0.35 * sign),
+            );
         }
     } else if riding {
         if let Some(lul) = hb.left_upper_leg {
-            local_rots[lul] = Quat::from_axis_angle(Vec3::Y, 0.20)
-                .mul(Quat::from_axis_angle(Vec3::X, -1.38 * sign))
-                .mul(local_rots[lul])
-                .normalize();
+            let q = Quat::from_axis_angle(Vec3::Y, 0.20)
+                .mul(Quat::from_axis_angle(Vec3::X, -1.38 * sign));
+            local_rots[lul] =
+                apply_norm_delta(local_rots[lul], parent_rest_rot(parent_rest_world_rots, lul), q);
         }
         if let Some(rul) = hb.right_upper_leg {
-            local_rots[rul] = Quat::from_axis_angle(Vec3::Y, -0.20)
-                .mul(Quat::from_axis_angle(Vec3::X, -1.38 * sign))
-                .mul(local_rots[rul])
-                .normalize();
+            let q = Quat::from_axis_angle(Vec3::Y, -0.20)
+                .mul(Quat::from_axis_angle(Vec3::X, -1.38 * sign));
+            local_rots[rul] =
+                apply_norm_delta(local_rots[rul], parent_rest_rot(parent_rest_world_rots, rul), q);
         }
         if let Some(lll) = hb.left_lower_leg {
-            local_rots[lll] = local_rots[lll].mul(Quat::from_axis_angle(Vec3::X, 1.18 * sign));
+            local_rots[lll] = apply_norm_delta(
+                local_rots[lll],
+                parent_rest_rot(parent_rest_world_rots, lll),
+                Quat::from_axis_angle(Vec3::X, 1.18 * sign),
+            );
         }
         if let Some(rll) = hb.right_lower_leg {
-            local_rots[rll] = local_rots[rll].mul(Quat::from_axis_angle(Vec3::X, 1.18 * sign));
+            local_rots[rll] = apply_norm_delta(
+                local_rots[rll],
+                parent_rest_rot(parent_rest_world_rots, rll),
+                Quat::from_axis_angle(Vec3::X, 1.18 * sign),
+            );
         }
         if let Some(lf) = hb.left_foot {
-            local_rots[lf] = local_rots[lf].mul(Quat::from_axis_angle(Vec3::X, 0.15 * sign));
+            local_rots[lf] = apply_norm_delta(
+                local_rots[lf],
+                parent_rest_rot(parent_rest_world_rots, lf),
+                Quat::from_axis_angle(Vec3::X, 0.15 * sign),
+            );
         }
         if let Some(rf) = hb.right_foot {
-            local_rots[rf] = local_rots[rf].mul(Quat::from_axis_angle(Vec3::X, 0.15 * sign));
+            local_rots[rf] = apply_norm_delta(
+                local_rots[rf],
+                parent_rest_rot(parent_rest_world_rots, rf),
+                Quat::from_axis_angle(Vec3::X, 0.15 * sign),
+            );
         }
     } else if swimming {
         let kick_phase = pose.walk_position * 0.9 + (pose.time_sec as f32) * 7.5;
         let kick = kick_phase.sin() * 0.38;
         if let Some(lul) = hb.left_upper_leg {
-            local_rots[lul] =
-                local_rots[lul].mul(Quat::from_axis_angle(Vec3::X, (0.15 + kick) * sign));
+            local_rots[lul] = apply_norm_delta(
+                local_rots[lul],
+                parent_rest_rot(parent_rest_world_rots, lul),
+                Quat::from_axis_angle(Vec3::X, (0.15 + kick) * sign),
+            );
         }
         if let Some(rul) = hb.right_upper_leg {
-            local_rots[rul] =
-                local_rots[rul].mul(Quat::from_axis_angle(Vec3::X, (0.15 - kick) * sign));
+            local_rots[rul] = apply_norm_delta(
+                local_rots[rul],
+                parent_rest_rot(parent_rest_world_rots, rul),
+                Quat::from_axis_angle(Vec3::X, (0.15 - kick) * sign),
+            );
         }
         if let Some(lll) = hb.left_lower_leg {
-            local_rots[lll] = local_rots[lll].mul(Quat::from_axis_angle(
-                Vec3::X,
-                (0.25 + (-kick).max(0.0) * 0.45) * sign,
-            ));
+            local_rots[lll] = apply_norm_delta(
+                local_rots[lll],
+                parent_rest_rot(parent_rest_world_rots, lll),
+                Quat::from_axis_angle(Vec3::X, (0.25 + (-kick).max(0.0) * 0.45) * sign),
+            );
         }
         if let Some(rll) = hb.right_lower_leg {
-            local_rots[rll] = local_rots[rll].mul(Quat::from_axis_angle(
-                Vec3::X,
-                (0.25 + kick.max(0.0) * 0.45) * sign,
-            ));
+            local_rots[rll] = apply_norm_delta(
+                local_rots[rll],
+                parent_rest_rot(parent_rest_world_rots, rll),
+                Quat::from_axis_angle(Vec3::X, (0.25 + kick.max(0.0) * 0.45) * sign),
+            );
         }
     } else if treading_water {
         let tread = (pose.time_sec as f32 * 5.0).sin() * 0.32;
         if let Some(lul) = hb.left_upper_leg {
-            local_rots[lul] =
-                local_rots[lul].mul(Quat::from_axis_angle(Vec3::X, (-0.22 + tread) * sign));
+            local_rots[lul] = apply_norm_delta(
+                local_rots[lul],
+                parent_rest_rot(parent_rest_world_rots, lul),
+                Quat::from_axis_angle(Vec3::X, (-0.22 + tread) * sign),
+            );
         }
         if let Some(rul) = hb.right_upper_leg {
-            local_rots[rul] =
-                local_rots[rul].mul(Quat::from_axis_angle(Vec3::X, (-0.22 - tread) * sign));
+            local_rots[rul] = apply_norm_delta(
+                local_rots[rul],
+                parent_rest_rot(parent_rest_world_rots, rul),
+                Quat::from_axis_angle(Vec3::X, (-0.22 - tread) * sign),
+            );
         }
         if let Some(lll) = hb.left_lower_leg {
-            local_rots[lll] = local_rots[lll].mul(Quat::from_axis_angle(
-                Vec3::X,
-                (0.45 + (-tread).max(0.0) * 0.45) * sign,
-            ));
+            local_rots[lll] = apply_norm_delta(
+                local_rots[lll],
+                parent_rest_rot(parent_rest_world_rots, lll),
+                Quat::from_axis_angle(Vec3::X, (0.45 + (-tread).max(0.0) * 0.45) * sign),
+            );
         }
         if let Some(rll) = hb.right_lower_leg {
-            local_rots[rll] = local_rots[rll].mul(Quat::from_axis_angle(
-                Vec3::X,
-                (0.45 + tread.max(0.0) * 0.45) * sign,
-            ));
+            local_rots[rll] = apply_norm_delta(
+                local_rots[rll],
+                parent_rest_rot(parent_rest_world_rots, rll),
+                Quat::from_axis_angle(Vec3::X, (0.45 + tread.max(0.0) * 0.45) * sign),
+            );
         }
     } else {
         let crouch_thigh = (-0.52 * crouch_w) * sign;
@@ -3359,25 +3632,32 @@ pub(crate) fn evaluate_procedural_pose(
             + air_leg_spread * sign;
 
         if let Some(lul) = hb.left_upper_leg {
-            local_rots[lul] = local_rots[lul]
-                .mul(Quat::from_axis_angle(Vec3::Y, idle_l_turnout * (1.0 - air_w)))
+            let q = Quat::from_axis_angle(Vec3::Y, idle_l_turnout * (1.0 - air_w))
                 .mul(Quat::from_axis_angle(Vec3::Z, left_hip_z))
-                .mul(Quat::from_axis_angle(Vec3::X, left_thigh))
-                .normalize();
+                .mul(Quat::from_axis_angle(Vec3::X, left_thigh));
+            local_rots[lul] =
+                apply_norm_delta(local_rots[lul], parent_rest_rot(parent_rest_world_rots, lul), q);
         }
         if let Some(rul) = hb.right_upper_leg {
-            local_rots[rul] = local_rots[rul]
-                .mul(Quat::from_axis_angle(Vec3::Y, idle_r_turnout * (1.0 - air_w)))
+            let q = Quat::from_axis_angle(Vec3::Y, idle_r_turnout * (1.0 - air_w))
                 .mul(Quat::from_axis_angle(Vec3::Z, right_hip_z))
-                .mul(Quat::from_axis_angle(Vec3::X, right_thigh))
-                .normalize();
+                .mul(Quat::from_axis_angle(Vec3::X, right_thigh));
+            local_rots[rul] =
+                apply_norm_delta(local_rots[rul], parent_rest_rot(parent_rest_world_rots, rul), q);
         }
         if let Some(lll) = hb.left_lower_leg {
-            local_rots[lll] = local_rots[lll].mul(Quat::from_axis_angle(Vec3::X, left_knee * sign));
+            local_rots[lll] = apply_norm_delta(
+                local_rots[lll],
+                parent_rest_rot(parent_rest_world_rots, lll),
+                Quat::from_axis_angle(Vec3::X, left_knee * sign),
+            );
         }
         if let Some(rll) = hb.right_lower_leg {
-            local_rots[rll] =
-                local_rots[rll].mul(Quat::from_axis_angle(Vec3::X, right_knee * sign));
+            local_rots[rll] = apply_norm_delta(
+                local_rots[rll],
+                parent_rest_rot(parent_rest_world_rots, rll),
+                Quat::from_axis_angle(Vec3::X, right_knee * sign),
+            );
         }
 
         let left_foot_pitch = g_left_foot * (1.0 - air_w) + sj_l_foot * sj_w * air_w;
@@ -3387,34 +3667,194 @@ pub(crate) fn evaluate_procedural_pose(
         if (left_foot_pitch.abs() > 1e-4 || left_foot_roll.abs() > 1e-4)
             && let Some(lf) = hb.left_foot
         {
-            local_rots[lf] = local_rots[lf]
-                .mul(Quat::from_axis_angle(Vec3::Z, left_foot_roll))
-                .mul(Quat::from_axis_angle(Vec3::X, left_foot_pitch))
-                .normalize();
+            let q = Quat::from_axis_angle(Vec3::Z, left_foot_roll)
+                .mul(Quat::from_axis_angle(Vec3::X, left_foot_pitch));
+            local_rots[lf] =
+                apply_norm_delta(local_rots[lf], parent_rest_rot(parent_rest_world_rots, lf), q);
         }
         if (right_foot_pitch.abs() > 1e-4 || right_foot_roll.abs() > 1e-4)
             && let Some(rf) = hb.right_foot
         {
-            local_rots[rf] = local_rots[rf]
-                .mul(Quat::from_axis_angle(Vec3::Z, right_foot_roll))
-                .mul(Quat::from_axis_angle(Vec3::X, right_foot_pitch))
-                .normalize();
+            let q = Quat::from_axis_angle(Vec3::Z, right_foot_roll)
+                .mul(Quat::from_axis_angle(Vec3::X, right_foot_pitch));
+            local_rots[rf] =
+                apply_norm_delta(local_rots[rf], parent_rest_rot(parent_rest_world_rots, rf), q);
         }
         let left_toe_pitch = ik_l_toe * gait_w * (1.0 - air_w);
         let right_toe_pitch = ik_r_toe * gait_w * (1.0 - air_w);
         if left_toe_pitch.abs() > 1e-4
             && let Some(lt) = hb.left_toes.filter(|&i| i < local_rots.len())
         {
-            local_rots[lt] = local_rots[lt]
-                .mul(Quat::from_axis_angle(Vec3::X, left_toe_pitch * sign))
-                .normalize();
+            local_rots[lt] = apply_norm_delta(
+                local_rots[lt],
+                parent_rest_rot(parent_rest_world_rots, lt),
+                Quat::from_axis_angle(Vec3::X, left_toe_pitch * sign),
+            );
         }
         if right_toe_pitch.abs() > 1e-4
             && let Some(rt) = hb.right_toes.filter(|&i| i < local_rots.len())
         {
-            local_rots[rt] = local_rots[rt]
-                .mul(Quat::from_axis_angle(Vec3::X, right_toe_pitch * sign))
-                .normalize();
+            local_rots[rt] = apply_norm_delta(
+                local_rots[rt],
+                parent_rest_rot(parent_rest_world_rots, rt),
+                Quat::from_axis_angle(Vec3::X, right_toe_pitch * sign),
+            );
+        }
+    }
+}
+
+/// Evaluates VRM 1.0 `VRMC_node_constraint` (`Rotation`, `Roll`, `Aim`) in topologically sorted
+/// dependency order, updating each constrained node's subtree in `world_mats` immediately so
+/// chained constraints observe fresh world transforms.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_node_constraints(
+    model: &VrmModel,
+    rest_world_mats: &[Mat4],
+    local_trans: &[Vec3],
+    local_rots: &mut [Quat],
+    local_scales: &[Vec3],
+    head_node: Option<usize>,
+    head_scale: f32,
+    world_mats: &mut [Mat4],
+) {
+    if model.node_constraints.is_empty() {
+        return;
+    }
+    let n = model.nodes.len();
+    let mut stack: Vec<usize> = Vec::with_capacity(16);
+
+    for constraint in &model.node_constraints {
+        let dst = constraint.dst_node;
+        if dst >= n || dst >= local_rots.len() || dst >= world_mats.len() {
+            continue;
+        }
+        let dst_rest_local = model.nodes[dst].rest_rotation.normalize();
+        let dst_parent_world_rot = model.nodes[dst]
+            .parent
+            .and_then(|p| world_mats.get(p))
+            .map(|m| m.rotation_quat())
+            .unwrap_or(Quat::IDENTITY);
+
+        match constraint.kind {
+            NodeConstraintKind::Rotation { source, weight } => {
+                if source >= n || source >= local_rots.len() || weight <= 1e-6 {
+                    continue;
+                }
+                let src_rest_local = model.nodes[source].rest_rotation.normalize();
+                let src_delta = src_rest_local.conjugate().mul(local_rots[source]).normalize();
+                let target_local = dst_rest_local.mul(src_delta).normalize();
+                local_rots[dst] = dst_rest_local.slerp(target_local, weight);
+            }
+            NodeConstraintKind::Roll {
+                source,
+                axis,
+                weight,
+            } => {
+                if source >= n || source >= world_mats.len() || weight <= 1e-6 {
+                    continue;
+                }
+                let dst_rest_world_rot = rest_world_mats
+                    .get(dst)
+                    .map(|m| m.rotation_quat())
+                    .unwrap_or(Quat::IDENTITY);
+                let src_rest_world_rot = rest_world_mats
+                    .get(source)
+                    .map(|m| m.rotation_quat())
+                    .unwrap_or(Quat::IDENTITY);
+                let src_world_rot = world_mats[source].rotation_quat();
+                let dst_cur_rest_world_rot = dst_parent_world_rot.mul(dst_rest_local).normalize();
+                let delta_src = dst_cur_rest_world_rot
+                    .conjugate()
+                    .mul(src_world_rot)
+                    .mul(src_rest_world_rot.conjugate())
+                    .mul(dst_rest_world_rot)
+                    .normalize();
+                let axis_v = axis.as_vec3();
+                let rotated_axis = delta_src.rotate_vec3(axis_v);
+                let from_to = Quat::from_rotation_arc(axis_v, rotated_axis);
+                let twist = from_to.conjugate().mul(delta_src).normalize();
+                let target_local = dst_rest_local.mul(twist).normalize();
+                local_rots[dst] = dst_rest_local.slerp(target_local, weight);
+            }
+            NodeConstraintKind::Aim {
+                source,
+                axis,
+                weight,
+            } => {
+                if source >= n || source >= world_mats.len() || weight <= 1e-6 {
+                    continue;
+                }
+                let dst_rest_in_parent_world = dst_parent_world_rot.mul(dst_rest_local).normalize();
+                let from_vec = dst_rest_in_parent_world
+                    .rotate_vec3(axis.as_vec3())
+                    .normalize_or_zero();
+                let to_vec = (world_mats[source].translation() - world_mats[dst].translation())
+                    .normalize_or_zero();
+                if from_vec.length_sq() > 1e-6 && to_vec.length_sq() > 1e-6 {
+                    let aim_delta_world = Quat::from_rotation_arc(from_vec, to_vec);
+                    let target_world_rot = aim_delta_world
+                        .mul(dst_rest_in_parent_world)
+                        .normalize();
+                    let target_local = dst_parent_world_rot
+                        .conjugate()
+                        .mul(target_world_rot)
+                        .normalize();
+                    local_rots[dst] = dst_rest_local.slerp(target_local, weight);
+                }
+            }
+        }
+
+        update_subtree_world_matrices(
+            model,
+            dst,
+            local_trans,
+            local_rots,
+            local_scales,
+            head_node,
+            head_scale,
+            world_mats,
+            &mut stack,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_subtree_world_matrices(
+    model: &VrmModel,
+    root_idx: usize,
+    local_trans: &[Vec3],
+    local_rots: &[Quat],
+    local_scales: &[Vec3],
+    head_node: Option<usize>,
+    head_scale: f32,
+    world_mats: &mut [Mat4],
+    stack: &mut Vec<usize>,
+) {
+    let apply_head = (head_scale - 1.0).abs() > 1e-4;
+    stack.clear();
+    stack.push(root_idx);
+    while let Some(idx) = stack.pop() {
+        if idx >= model.nodes.len() || idx >= world_mats.len() {
+            continue;
+        }
+        let base_scale = local_scales
+            .get(idx)
+            .copied()
+            .unwrap_or(model.nodes[idx].rest_scale);
+        let scale = if apply_head && head_node == Some(idx) {
+            base_scale * head_scale
+        } else {
+            base_scale
+        };
+        let local = Mat4::from_trs(local_trans[idx], local_rots[idx], scale);
+        world_mats[idx] = match model.nodes[idx].parent {
+            Some(p) if p < world_mats.len() => world_mats[p].mul(local),
+            _ => local,
+        };
+        for &child in &model.nodes[idx].children {
+            if child < model.nodes.len() {
+                stack.push(child);
+            }
         }
     }
 }
@@ -3748,5 +4188,195 @@ mod tests {
             1.0,
         );
         assert!(sw_knee > 1.30, "expected athletic sprint knee tuck, got {sw_knee}");
+    }
+
+    #[test]
+    fn non_identity_rest_pose_lowers_arms_downward() {
+        use crate::gltf_anim::TargetRigCache;
+        use crate::vrm::build_procedural_test_avatar;
+
+        let mut model = build_procedural_test_avatar();
+        model.version = VrmVersion::Vrm1;
+        let lua = model.humanoid.left_upper_arm.expect("left_upper_arm");
+        let lla = model.humanoid.left_lower_arm.expect("left_lower_arm");
+        let chest = model.humanoid.chest.expect("chest");
+
+        // Simulate a Blender-exported VRM 1.0 rig with ~90° rest rotations on the shoulder/arm chain:
+        // chest rotated +90° around X, leftUpperArm counter-rotated -90° around X so T-pose arm still points +X in world.
+        let r_chest = Quat::from_axis_angle(Vec3::X, std::f32::consts::FRAC_PI_2);
+        let r_lua = Quat::from_axis_angle(Vec3::Z, -std::f32::consts::FRAC_PI_2);
+        model.nodes[chest].rest_rotation = r_chest;
+        model.nodes[lua].rest_rotation = r_lua;
+        // Put leftLowerArm along local +Y of rotated leftUpperArm so in world space it points +X (T-pose).
+        let lua_world_rest = r_chest.mul(r_lua).normalize();
+        model.nodes[lla].rest_translation =
+            lua_world_rest.conjugate().rotate_vec3(Vec3::new(0.28, 0.0, 0.0));
+
+        let rig = TargetRigCache::build(&model);
+        let pose = PoseInput {
+            on_ground: true,
+            ..PoseInput::default()
+        };
+        let damp = ProceduralDampState::default();
+        let n = model.nodes.len();
+        let mut world_mats = vec![Mat4::IDENTITY; n];
+        let mut local_trans = vec![Vec3::ZERO; n];
+        let mut local_rots = vec![Quat::IDENTITY; n];
+        let mut local_scales = vec![Vec3::new(1.0, 1.0, 1.0); n];
+
+        evaluate_procedural_pose(
+            &model,
+            &pose,
+            &damp,
+            &rig.parent_rest_world_rots,
+            &mut world_mats,
+            &mut local_trans,
+            &mut local_rots,
+            &mut local_scales,
+        );
+        compute_world_matrices(
+            &model,
+            &local_trans,
+            &local_rots,
+            &local_scales,
+            model.humanoid.head,
+            1.0,
+            &mut world_mats,
+        );
+
+        let arm_dir = (world_mats[lla].translation() - world_mats[lua].translation())
+            .normalize_or_zero();
+        assert!(
+            arm_dir.y < -0.80,
+            "Blender 90°-rest arm should hang down toward -Y, got {:?}",
+            arm_dir
+        );
+    }
+
+    #[test]
+    fn node_constraints_rotation_roll_and_aim() {
+        use crate::gltf_anim::TargetRigCache;
+        use crate::vrm::{
+            AimAxis, NodeConstraint, NodeConstraintKind, RollAxis, build_procedural_test_avatar,
+        };
+
+        let mut model = build_procedural_test_avatar();
+        let hips = model.humanoid.hips.expect("hips");
+
+        // Append 5 test nodes under hips:
+        // src_rot, dst_rot (Rotation 0.5), src_roll, dst_roll (Roll X 0.5), aim_target, dst_aim (Aim +X 1.0)
+        let add_child = |m: &mut VrmModel, name: &str, parent: usize, t: Vec3, r: Quat| -> usize {
+            let idx = m.nodes.len();
+            m.nodes.push(crate::vrm::VrmNode {
+                name: name.to_owned(),
+                parent: Some(parent),
+                children: Vec::new(),
+                rest_translation: t,
+                rest_rotation: r,
+                rest_scale: Vec3::new(1.0, 1.0, 1.0),
+            });
+            m.nodes[parent].children.push(idx);
+            m.topo_order.push(idx);
+            idx
+        };
+
+        let src_rot = add_child(&mut model, "src_rot", hips, Vec3::ZERO, Quat::IDENTITY);
+        let dst_rot = add_child(&mut model, "dst_rot", hips, Vec3::ZERO, Quat::IDENTITY);
+        let src_roll = add_child(&mut model, "src_roll", hips, Vec3::new(0.2, 0.0, 0.0), Quat::IDENTITY);
+        let dst_roll = add_child(&mut model, "dst_roll", hips, Vec3::new(0.1, 0.0, 0.0), Quat::IDENTITY);
+        let aim_target = add_child(&mut model, "aim_target", hips, Vec3::new(0.0, 1.0, 0.0), Quat::IDENTITY);
+        let dst_aim = add_child(&mut model, "dst_aim", hips, Vec3::ZERO, Quat::IDENTITY);
+
+        model.node_constraints = vec![
+            NodeConstraint {
+                dst_node: dst_rot,
+                kind: NodeConstraintKind::Rotation {
+                    source: src_rot,
+                    weight: 0.5,
+                },
+            },
+            NodeConstraint {
+                dst_node: dst_roll,
+                kind: NodeConstraintKind::Roll {
+                    source: src_roll,
+                    axis: RollAxis::X,
+                    weight: 0.5,
+                },
+            },
+            NodeConstraint {
+                dst_node: dst_aim,
+                kind: NodeConstraintKind::Aim {
+                    source: aim_target,
+                    axis: AimAxis::PositiveX,
+                    weight: 1.0,
+                },
+            },
+        ];
+
+        let rig = TargetRigCache::build(&model);
+        let n = model.nodes.len();
+        let local_trans: Vec<Vec3> = model.nodes.iter().map(|nd| nd.rest_translation).collect();
+        let mut local_rots: Vec<Quat> = model.nodes.iter().map(|nd| nd.rest_rotation).collect();
+        let local_scales: Vec<Vec3> = model.nodes.iter().map(|nd| nd.rest_scale).collect();
+        let mut world_mats = vec![Mat4::IDENTITY; n];
+
+        // 1. Rotation source rotated +60° around Y -> dst_rot should rotate +30° around Y.
+        local_rots[src_rot] = Quat::from_axis_angle(Vec3::Y, 60.0_f32.to_radians());
+        // 2. Roll source twisted +80° around X AND bent +40° around Z -> dst_roll should only extract ~+40° X twist.
+        local_rots[src_roll] = Quat::from_axis_angle(Vec3::Z, 40.0_f32.to_radians())
+            .mul(Quat::from_axis_angle(Vec3::X, 80.0_f32.to_radians()))
+            .normalize();
+
+        compute_world_matrices(
+            &model,
+            &local_trans,
+            &local_rots,
+            &local_scales,
+            model.humanoid.head,
+            1.0,
+            &mut world_mats,
+        );
+        evaluate_node_constraints(
+            &model,
+            &rig.rest_world_mats,
+            &local_trans,
+            &mut local_rots,
+            &local_scales,
+            model.humanoid.head,
+            1.0,
+            &mut world_mats,
+        );
+
+        let expected_rot = Quat::from_axis_angle(Vec3::Y, 30.0_f32.to_radians());
+        assert!(
+            local_rots[dst_rot].dot(expected_rot).abs() > 0.999,
+            "Rotation constraint mismatch: {:?} vs {:?}",
+            local_rots[dst_rot],
+            expected_rot
+        );
+
+        // Roll dst should keep +X axis unchanged (pure X twist) and rotate +Y by ~40° around X.
+        let roll_x = local_rots[dst_roll].rotate_vec3(Vec3::X);
+        assert!(
+            (roll_x - Vec3::X).length() < 1e-4,
+            "Roll constraint should only twist around X, got X={:?}",
+            roll_x
+        );
+        let roll_y = local_rots[dst_roll].rotate_vec3(Vec3::Y);
+        let expected_roll_y = Quat::from_axis_angle(Vec3::X, 40.0_f32.to_radians()).rotate_vec3(Vec3::Y);
+        assert!(
+            (roll_y - expected_roll_y).length() < 0.05,
+            "Roll constraint twist angle mismatch: {:?} vs {:?}",
+            roll_y,
+            expected_roll_y
+        );
+
+        // Aim dst (+X) should now point directly toward aim_target (+Y).
+        let aim_dir = world_mats[dst_aim].transform_dir(Vec3::X).normalize_or_zero();
+        assert!(
+            (aim_dir - Vec3::Y).length() < 1e-4,
+            "Aim constraint should align +X to +Y, got {:?}",
+            aim_dir
+        );
     }
 }

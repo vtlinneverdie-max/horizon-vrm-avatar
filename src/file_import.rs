@@ -363,6 +363,38 @@ pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("無法開啟檔案總管 ({}): {e}", dir.display()))
 }
 
+/// Opens an `https://` URL in the user's default web browser without flashing a console window.
+pub fn open_url_in_browser(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("僅支援開啟 https:// 網址".to_owned());
+    }
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(url);
+        c
+    };
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("無法開啟瀏覽器 ({url}): {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2863,7 +2863,7 @@ fn fs_composite(in: PostVsOut) -> @location(0) vec4<f32> {
     }
     ensure_outline_pipeline(&mut renderer, world.device);
     ensure_contact_shadow_pipeline(&mut renderer, world.device);
-    let color_format = world.color_format;
+    let color_format = world.color_view.texture().format();
     ensure_composite_pipeline(&mut renderer, world.device, color_format);
 
     let Some(offscreen) = renderer.offscreen.as_ref() else {

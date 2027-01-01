@@ -1548,6 +1548,7 @@ pub fn evaluate_vrma_clip(
             hy,
             hp,
             !pose.swimming && !pose.gliding,
+            &target_rig.parent_rest_world_rots,
             local_rots,
         );
     }
@@ -1857,6 +1858,10 @@ impl AnimController {
 
     pub fn smoothed_body_yaw_deg(&self) -> f32 {
         self.proc_damp.smoothed_body_yaw_deg
+    }
+
+    pub fn rest_world_mats(&self) -> &[Mat4] {
+        &self.target_rig.rest_world_mats
     }
 
     pub fn set_eye_blinking(&mut self, is_blinking: bool) {
@@ -2725,7 +2730,13 @@ impl AnimController {
                 }
                 ActiveLayer::Clip { .. } | ActiveLayer::Emote { .. } => 0.65,
             };
-            apply_breathing_overlay(model, &self.proc_damp, breath_scale, local_rots);
+            apply_breathing_overlay(
+                model,
+                &self.proc_damp,
+                breath_scale,
+                &self.target_rig.parent_rest_world_rots,
+                local_rots,
+            );
 
             if !is_emote && !pose.sleeping {
                 let inertia_scale = match self.current_layer {
@@ -2737,6 +2748,7 @@ impl AnimController {
                     &self.proc_damp,
                     pose,
                     inertia_scale,
+                    &self.target_rig.parent_rest_world_rots,
                     local_rots,
                     local_trans,
                 );
@@ -2844,7 +2856,13 @@ impl AnimController {
                     upper_has_right_fingers = ur;
                 }
             } else if matches!(self.current_layer, ActiveLayer::Clip { .. }) {
-                apply_vanilla_upper_body_swing(model, pose, self.upper_action.weight, local_rots);
+                apply_vanilla_upper_body_swing(
+                    model,
+                    pose,
+                    self.upper_action.weight,
+                    &self.target_rig.parent_rest_world_rots,
+                    local_rots,
+                );
             }
         }
 
@@ -2855,6 +2873,7 @@ impl AnimController {
                 &self.proc_damp,
                 pose,
                 &self.target_rig.rest_world_mats,
+                &self.target_rig.parent_rest_world_rots,
                 local_rots,
             );
         }
@@ -2897,7 +2916,8 @@ impl AnimController {
         // so eyes remain lively during both procedural and .vrma/.glb clip playback without
         // contaminating the cross-fade snapshot.
         if model.humanoid.has_eyes() {
-            self.eye_ctrl.apply_bones(model, local_rots);
+            self.eye_ctrl
+                .apply_bones(model, &self.target_rig.parent_rest_world_rots, local_rots);
         }
     }
 }
@@ -3323,6 +3343,7 @@ fn evaluate_layer(
                 model,
                 pose,
                 proc_damp,
+                &target_rig.parent_rest_world_rots,
                 scratch_world,
                 local_trans,
                 local_rots,

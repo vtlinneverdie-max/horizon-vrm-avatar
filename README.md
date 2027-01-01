@@ -106,8 +106,7 @@
 ## Community Avatar Packs & Support / 社群資源與贊助
 
 - **Community Avatar Packs（社群角色包倉庫）**：
-  <!-- 待建立社群角色包索引倉庫後替換連結 -->
-  *Coming Soon — 社群公開合規角色包與 `.vrma` 動作包索引倉庫連結預留位*
+  [horizon-vrm-packs](https://github.com/vtlinneverdie-max/horizon-vrm-packs) — Official community index for compliant avatar packs, config-only patches, and `.vrma` animation packs / 官方社群合法角色包、純設定補丁包與 `.vrma` 動作包索引庫。
 - **Support Development（自願贊助）**：
   [![Support on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/vtlinneverdiemax)
   *所有核心功能永久免費開源閱覽與個人使用，贊助純屬自願支持開發維護。*
