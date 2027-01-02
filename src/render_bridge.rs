@@ -478,6 +478,7 @@ fn state() -> &'static Mutex<BridgeState> {
         morph_state.rebuild(&loaded.model);
         let mut expr_ctrl = ExpressionController::new();
         expr_ctrl.rebuild(&loaded.model);
+        let has_user_model = loaded.source_key != "builtin:procedural";
         Mutex::new(BridgeState {
             avatar_dir: dir,
             anim_dir: a_dir,
@@ -488,7 +489,7 @@ fn state() -> &'static Mutex<BridgeState> {
             active_pack_preview: loaded.pack_preview,
             active_global_anim_pack: None,
             revision: 1,
-            enabled: true,
+            enabled: has_user_model,
             physics_enabled: true,
             items_enabled: true,
             scale_override,
@@ -1109,6 +1110,7 @@ pub fn load_model(name: &str) -> Result<String, String> {
     if trimmed.eq_ignore_ascii_case("builtin") {
         s.model = build_procedural_test_avatar();
         s.model_source = "builtin:procedural".to_owned();
+        s.enabled = true;
         s.active_pack = None;
         s.active_pack_anim_dir = None;
         s.active_pack_preview = None;
@@ -1301,6 +1303,7 @@ pub fn load_model(name: &str) -> Result<String, String> {
     s.spring_config = cfg;
     s.model = loaded.model;
     s.model_source = loaded.source_key;
+    s.enabled = true;
     s.active_pack = loaded.pack_meta;
     s.active_pack_anim_dir = loaded.pack_anim_dir;
     s.active_pack_preview = loaded.pack_preview;
@@ -2299,13 +2302,23 @@ pub fn ui_menu_snapshot() -> UiMenuSnapshot {
     let active_display_name = if let Some(meta) = &s.active_pack {
         meta.name.clone()
     } else if s.model_source == "builtin:procedural" {
-        i18n::tr(
-            "Built-in Test Avatar",
-            "內建測試角色",
-            "内置测试角色",
-            "内蔵テストアバター",
-        )
-        .to_owned()
+        if !s.enabled {
+            i18n::tr(
+                "Vanilla (No VRM)",
+                "原版角色 (尚未套用 VRM)",
+                "原版角色 (尚未应用 VRM)",
+                "バニラ (VRM未適用)",
+            )
+            .to_owned()
+        } else {
+            i18n::tr(
+                "Built-in Test Avatar",
+                "內建測試角色",
+                "内置测试角色",
+                "内蔵テストアバター",
+            )
+            .to_owned()
+        }
     } else {
         s.model_source.clone()
     };

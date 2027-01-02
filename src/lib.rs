@@ -16,6 +16,7 @@ pub mod look_at;
 pub mod math;
 pub mod render_bridge;
 pub mod spring_bone;
+pub mod starter_pack;
 pub mod ui;
 pub mod vrm;
 
@@ -151,6 +152,7 @@ impl Hooks for VrmAvatarMod {
     }
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
+        ui::poll_starter_pack_completion(host);
         ui::sync_pending_previews_if_dirty(host);
     }
 

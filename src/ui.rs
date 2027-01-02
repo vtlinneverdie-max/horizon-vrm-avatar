@@ -147,6 +147,64 @@ pub fn on_files_imported() {
     let _ = refresh_menu_cache(true);
 }
 
+pub fn poll_starter_pack_completion(host: &mut dyn ClientHost) {
+    let Some(done) = crate::starter_pack::take_completion() else {
+        return;
+    };
+    if done.ok {
+        let _ = render_bridge::reload_animations();
+        if let Some(ref key) = done.first_avatar_key {
+            let _ = render_bridge::load_model(key);
+        }
+        on_files_imported();
+        let desc = match i18n::current_lang() {
+            Lang::En => format!(
+                "Installed {} avatars + {} anim pack",
+                done.avatars_installed, done.anims_installed
+            ),
+            Lang::ZhTw => format!(
+                "已安裝 {} 個示範角色與 {} 組動作包",
+                done.avatars_installed, done.anims_installed
+            ),
+            Lang::ZhCn => format!(
+                "已安装 {} 个示范角色与 {} 组动作包",
+                done.avatars_installed, done.anims_installed
+            ),
+            Lang::Ja => format!(
+                "{} アバター + {} 動作パックを導入完了",
+                done.avatars_installed, done.anims_installed
+            ),
+        };
+        let _ = host.add_toast(
+            ModToast::new(Text::literal(i18n::tr(
+                "Starter Pack Ready!",
+                "免費示範角色包已就緒！",
+                "免费示范角色包已就绪！",
+                "スターターパック導入完了！",
+            )))
+            .description(Text::literal(desc))
+            .token("vrm_starter_dl"),
+        );
+    } else {
+        let err_msg = done
+            .error
+            .unwrap_or_else(|| "Unknown download error".to_owned());
+        let _ = crate::file_import::open_url_in_browser(
+            crate::starter_pack::STARTER_PACK_RELEASE_PAGE,
+        );
+        let _ = host.add_toast(
+            ModToast::new(Text::literal(i18n::tr(
+                "Starter Pack Download Failed",
+                "示範角色包下載失敗 (已開啟網頁備用)",
+                "示范角色包下载失败 (已打开网页备用)",
+                "ダウンロード失敗 (ブラウザを開きました)",
+            )))
+            .description(Text::literal(err_msg))
+            .token("vrm_starter_dl"),
+        );
+    }
+}
+
 pub fn open_menu(host: &mut dyn ClientHost, trigger_key: &str) {
     let snap = refresh_menu_cache(false);
     if let Ok(mut s) = ui_state().lock() {
@@ -537,9 +595,45 @@ struct MenuCardItem {
     is_active: bool,
 }
 
+const STARTER_PACK_CARD_KEY: &str = "__starter_pack__";
+
+fn build_starter_pack_card() -> MenuCardItem {
+    let phase = crate::starter_pack::current_phase();
+    let busy = phase != crate::starter_pack::DownloadPhase::Idle;
+    MenuCardItem {
+        load_key: STARTER_PACK_CARD_KEY.to_owned(),
+        display_name: crate::starter_pack::phase_label(phase).to_owned(),
+        subtitle: if busy {
+            i18n::tr(
+                "Please wait, installing...",
+                "請稍候，正在自動安裝...",
+                "请稍候，正在自动安装...",
+                "自動インストール中...",
+            )
+            .to_owned()
+        } else {
+            i18n::tr(
+                "4 Avatars + 12 Anims (~41 MB)",
+                "4 個角色 + 12 動作 (約 41 MB)",
+                "4 个角色 + 12 动作 (约 41 MB)",
+                "4 アバター + 12 動作 (約41MB)",
+            )
+            .to_owned()
+        },
+        badge: if busy { "LOADING" } else { "FREE PACK" },
+        accent_color: if busy { 0xFFF59E0B } else { 0xFF0EA5E9 },
+        preview_path: None,
+        model_path: PathBuf::new(),
+        is_active: false,
+    }
+}
+
 fn build_menu_cards(snap: &UiMenuSnapshot) -> Vec<MenuCardItem> {
     let lang = i18n::current_lang();
-    let mut cards = Vec::with_capacity(snap.avatars.len() + 1);
+    let mut cards = Vec::with_capacity(snap.avatars.len() + 2);
+    if snap.avatars.is_empty() {
+        cards.push(build_starter_pack_card());
+    }
     for av in &snap.avatars {
         let (badge, accent_color, subtitle) = if av.is_pack {
             let sub = match (&av.author, av.anim_count) {
@@ -585,6 +679,9 @@ fn build_menu_cards(snap: &UiMenuSnapshot) -> Vec<MenuCardItem> {
             is_active: av.is_active,
         });
     }
+    if !snap.avatars.is_empty() {
+        cards.push(build_starter_pack_card());
+    }
     cards.push(MenuCardItem {
         load_key: "builtin".to_owned(),
         display_name: i18n::tr(
@@ -605,7 +702,7 @@ fn build_menu_cards(snap: &UiMenuSnapshot) -> Vec<MenuCardItem> {
         accent_color: 0xFF34D399,
         preview_path: None,
         model_path: PathBuf::new(),
-        is_active: snap.active_load_key == "builtin:procedural",
+        is_active: snap.enabled && snap.active_load_key == "builtin:procedural",
     });
     cards
 }
@@ -1200,12 +1297,46 @@ fn handle_menu_click(
         .map(|s| s.menu_page.min(total_pages - 1))
         .unwrap_or(0);
 
-    // Card clicks -> load selected avatar immediately
+    // Card clicks -> download starter pack or load selected avatar immediately
     let start_idx = page * CARDS_PER_PAGE;
     for slot in 0..CARDS_PER_PAGE {
         if rect_contains(layout.cards[slot], mx, my)
             && let Some(item) = cards.get(start_idx + slot)
         {
+            if item.load_key == STARTER_PACK_CARD_KEY {
+                match crate::starter_pack::start_download() {
+                    Ok(()) => {
+                        let _ = host.add_toast(
+                            ModToast::new(Text::literal(i18n::tr(
+                                "Downloading Starter Pack...",
+                                "開始下載免費示範角色包...",
+                                "开始下载免费示范角色包...",
+                                "スターターパックをダウンロード中...",
+                            )))
+                            .description(Text::literal(i18n::tr(
+                                "4 avatars + 12 anims from GitHub (~41 MB)",
+                                "從 GitHub 下載 4 個角色與 12 個動作 (約 41 MB)",
+                                "从 GitHub 下载 4 个角色与 12 个动作 (约 41 MB)",
+                                "GitHub から 4 アバター + 12 動作を取得中 (~41 MB)",
+                            )))
+                            .token("vrm_starter_dl"),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = host.add_toast(
+                            ModToast::new(Text::literal(i18n::tr(
+                                "Starter Pack Download",
+                                "示範角色包下載",
+                                "示范角色包下载",
+                                "スターターパック取得",
+                            )))
+                            .description(Text::literal(err))
+                            .token("vrm_starter_dl"),
+                        );
+                    }
+                }
+                return Flow::Cancel;
+            }
             match render_bridge::load_model(&item.load_key) {
                 Ok(msg) => {
                     let _ = refresh_menu_cache(false);
