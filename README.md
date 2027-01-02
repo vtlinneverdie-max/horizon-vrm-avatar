@@ -61,7 +61,8 @@ This is a standalone Horizon Native Mod built with a pure Rust `std` dependency 
 > **Tip**: Launch the game through Horizon Launcher, enter a world, and press **`F5`** to switch to third-person view.
 
 ### 2. Adding Avatars & Animations
-- **Easiest way**: Press **`Y`** in-game to open the Avatar Menu, then **drag and drop** `.vrm`, `.glb`, `.vrma`, or avatar pack folders straight into the game window.
+- **1-Click Free Starter Pack**: If no avatars are installed yet, the mod defaults cleanly to the vanilla player model. Press **`Y`** in-game and click **Download Starter Pack** to fetch the official ~41 MB Starter Pack ZIP (verified with pure-Rust SHA-256) containing 4 legal sample avatars and 12 general-purpose `.vrma` animations (`vrm_starter_anims`).
+- **Drag-and-Drop Import**: Press **`Y`** in-game to open the Avatar Menu, then **drag and drop** `.vrm`, `.glb`, `.vrma`, or avatar pack folders straight into the game window.
 - **Manual paths (Windows)**:
   - Avatars / Packs: `%APPDATA%\Horizon\vrm-avatars\`
   - Global `.vrma` Animations: `%APPDATA%\Horizon\vrm-animations\`
@@ -103,10 +104,15 @@ This is a standalone Horizon Native Mod built with a pure Rust `std` dependency 
 
 ---
 
-## Community Avatar Packs & Support
+## Community Avatar Packs, Starter Pack Credits & Support
 
 - **Community Avatar Packs**:
   [horizon-vrm-packs](https://github.com/vtlinneverdie-max/horizon-vrm-packs) — Official community index for compliant avatar packs, config-only patches, and `.vrma` animation packs.
+- **Optional 1-Click Starter Pack Credits** *(not bundled inside `.hmod`; downloaded only when clicked in the `Y` menu)*:
+  - **4 Sample Avatars**: Official sample VRM models by **pixiv Inc. / VRoid Studio** (CC0-1.0) and **VRM Consortium** (VRM 1.0 Seed-san).
+  - **12 General `.vrma` Animations (`vrm_starter_anims`, MIT License)**:
+    - **TK256** ([`tk256ailab/vrm-viewer`](https://github.com/tk256ailab/vrm-viewer), MIT License)
+    - **ZaberKo** ([`ZaberKo/vrm-studio`](https://github.com/ZaberKo/vrm-studio), MIT License — `idle.vrma`)
 - **Support Development**:
   [![Support on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/vtlinneverdiemax)  
   *All core features are free for personal use and source-available forever. Donations are completely voluntary.*

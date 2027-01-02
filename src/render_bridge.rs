@@ -427,15 +427,34 @@ fn apply_pack_defaults(
     }
 }
 
-fn load_global_vrma_lib(anim_dir: &Path, pack_name: Option<&str>) -> VrmaLibrary {
-    if let Some(name) = pack_name {
+fn resolve_global_vrma_lib(anim_dir: &Path, active_pack: &mut Option<String>) -> VrmaLibrary {
+    if let Some(name) = active_pack.as_deref() {
         let packs = scan_global_anim_packs(anim_dir);
         if let Some(info) = packs.into_iter().find(|p| p.id.eq_ignore_ascii_case(name)) {
             return VrmaLibrary::load_from_dir_flat(&info.vrma_dir);
         }
-        return VrmaLibrary::default();
+        *active_pack = None;
     }
-    VrmaLibrary::load_from_dir_flat(anim_dir)
+
+    let flat = VrmaLibrary::load_from_dir_flat(anim_dir);
+    if !flat.clips.is_empty() {
+        return flat;
+    }
+
+    let packs = scan_global_anim_packs(anim_dir);
+    let chosen = packs
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case("vrm_starter_anims") && p.clip_count > 0)
+        .or_else(|| packs.iter().find(|p| p.clip_count > 0));
+    if let Some(info) = chosen {
+        let lib = VrmaLibrary::load_from_dir_flat(&info.vrma_dir);
+        if !lib.clips.is_empty() {
+            *active_pack = Some(info.id.clone());
+            return lib;
+        }
+    }
+
+    flat
 }
 
 fn avatar_dir() -> PathBuf {
@@ -462,7 +481,8 @@ fn state() -> &'static Mutex<BridgeState> {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::create_dir_all(&a_dir);
         let loaded = load_initial_model(&dir);
-        let global_vrma_lib = load_global_vrma_lib(&a_dir, None);
+        let mut active_global_anim_pack = None;
+        let global_vrma_lib = resolve_global_vrma_lib(&a_dir, &mut active_global_anim_pack);
         let mut scale_override = None;
         let mut head_scale = 1.0f32;
         let mut spring_config = SpringConfig::default();
@@ -487,7 +507,7 @@ fn state() -> &'static Mutex<BridgeState> {
             active_pack: loaded.pack_meta,
             active_pack_anim_dir: loaded.pack_anim_dir,
             active_pack_preview: loaded.pack_preview,
-            active_global_anim_pack: None,
+            active_global_anim_pack,
             revision: 1,
             enabled: has_user_model,
             physics_enabled: true,
@@ -1336,8 +1356,9 @@ pub fn reload_model() -> Result<String, String> {
     {
         if let Ok(mut s) = state().lock() {
             let a_dir = s.anim_dir.clone();
-            let active_pack = s.active_global_anim_pack.clone();
-            s.global_vrma_lib = load_global_vrma_lib(&a_dir, active_pack.as_deref());
+            let mut active_pack = s.active_global_anim_pack.clone();
+            s.global_vrma_lib = resolve_global_vrma_lib(&a_dir, &mut active_pack);
+            s.active_global_anim_pack = active_pack;
         }
     }
     if current == "builtin:procedural" {
@@ -1622,9 +1643,10 @@ pub fn reload_animations() -> String {
         return lock_err_msg();
     };
     let a_dir = s.anim_dir.clone();
-    let active_global = s.active_global_anim_pack.clone();
+    let mut active_global = s.active_global_anim_pack.clone();
     let pack_dir = s.active_pack_anim_dir.clone();
-    s.global_vrma_lib = load_global_vrma_lib(&a_dir, active_global.as_deref());
+    s.global_vrma_lib = resolve_global_vrma_lib(&a_dir, &mut active_global);
+    s.active_global_anim_pack = active_global;
     s.pack_vrma_lib = pack_dir
         .as_deref()
         .map(VrmaLibrary::load_from_dir_flat)
@@ -1848,7 +1870,7 @@ pub fn anim_pack_command(arg: &str) -> Result<Vec<String>, String> {
     if trimmed.eq_ignore_ascii_case("default") {
         let a_dir = s.anim_dir.clone();
         s.active_global_anim_pack = None;
-        s.global_vrma_lib = load_global_vrma_lib(&a_dir, None);
+        s.global_vrma_lib = VrmaLibrary::load_from_dir_flat(&a_dir);
         let BridgeState {
             model,
             pack_vrma_lib,
@@ -2478,4 +2500,78 @@ pub fn open_avatar_dir() -> Result<(), String> {
 
 pub fn open_anim_dir() -> Result<(), String> {
     crate::file_import::open_folder_in_explorer(&anim_dir())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_minimal_vrma_glb() -> Vec<u8> {
+        // 2 timestamps (8 bytes) + 2 identity quaternions (32 bytes) = 40 bytes
+        let mut bin = Vec::with_capacity(40);
+        for t in [0.0f32, 1.0f32] {
+            bin.extend_from_slice(&t.to_le_bytes());
+        }
+        for q in [[0.0f32, 0.0, 0.0, 1.0], [0.0f32, 0.0, 0.0, 1.0]] {
+            for c in q {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"nodes":[{{"name":"hips"}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":8}},{{"buffer":0,"byteOffset":8,"byteLength":32}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0.0],"max":[1.0]}},{{"bufferView":1,"componentType":5126,"count":2,"type":"VEC4"}}],"animations":[{{"name":"idle","samplers":[{{"input":0,"output":1,"interpolation":"LINEAR"}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"rotation"}}}}]}}],"extensions":{{"VRMC_vrm_animation":{{"specVersion":"1.0","humanoid":{{"humanBones":{{"hips":{{"node":0}}}}}}}}}}}}"#,
+            bin.len()
+        );
+        let mut json_bytes = json_str.into_bytes();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes()); // JSON
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes()); // BIN
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn resolve_global_vrma_lib_auto_selects_starter_pack_subfolder() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon_vrm_global_pack_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let other_dir = root.join("aaa_other_pack");
+        let starter_dir = root.join("vrm_starter_anims");
+        std::fs::create_dir_all(&other_dir).expect("create other pack dir");
+        std::fs::create_dir_all(&starter_dir).expect("create starter pack dir");
+
+        let vrma_bytes = build_minimal_vrma_glb();
+        std::fs::write(other_dir.join("wave.vrma"), &vrma_bytes).expect("write other vrma");
+        std::fs::write(starter_dir.join("idle.vrma"), &vrma_bytes).expect("write starter vrma");
+
+        let mut active_pack = None;
+        let lib = resolve_global_vrma_lib(&root, &mut active_pack);
+        assert_eq!(active_pack.as_deref(), Some("vrm_starter_anims"));
+        assert_eq!(lib.clips.len(), 1);
+        assert_eq!(lib.clips[0].file_name, "idle.vrma");
+
+        // Missing previously active pack falls back cleanly to auto-selection.
+        let mut missing_pack = Some("nonexistent_pack".to_owned());
+        let lib2 = resolve_global_vrma_lib(&root, &mut missing_pack);
+        assert_eq!(missing_pack.as_deref(), Some("vrm_starter_anims"));
+        assert_eq!(lib2.clips.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

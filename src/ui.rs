@@ -153,6 +153,17 @@ pub fn poll_starter_pack_completion(host: &mut dyn ClientHost) {
     };
     if done.ok {
         let _ = render_bridge::reload_animations();
+        if done.anims_installed > 0 {
+            let snap = render_bridge::ui_menu_snapshot();
+            let wheel = render_bridge::ui_wheel_snapshot();
+            let has_global_emotes = wheel.emotes.iter().any(|e| e.source_tag == "global");
+            if !has_global_emotes || snap.active_global_anim_pack.is_none() {
+                let _ = render_bridge::anim_pack_command("vrm_starter_anims");
+            }
+            if let Ok(mut s) = ui_state().lock() {
+                s.wheel_emote_page = 0;
+            }
+        }
         if let Some(ref key) = done.first_avatar_key {
             let _ = render_bridge::load_model(key);
         }

@@ -61,7 +61,8 @@
 > **提示**：請透過 Horizon Launcher 啟動遊戲進入世界，按 **`F5`** 切換至第三人稱即可看到角色模型。
 
 ### 2. 放入角色模型與動作
-- **最簡單的方式**：進入遊戲後按 **`Y`** 開啟角色選單，直接把 `.vrm` / `.glb` / `.vrma` 或角色包資料夾**拖進遊戲視窗**即可自動匯入。
+- **一鍵下載免費示範包**：尚未安裝任何模型時會預設維持原版角色。進入遊戲後按 **`Y`** 開啟角色選單，點擊 **「下載免費示範角色包」** 即可從官方 GitHub Release 下載約 41 MB 的示範包 ZIP（內建純 Rust SHA-256 驗證），一次安裝 4 隻合法示範角色與 12 支通用 `.vrma` 動作包（`vrm_starter_anims`）。
+- **拖曳匯入**：進入遊戲後按 **`Y`** 開啟角色選單，直接把 `.vrm` / `.glb` / `.vrma` 或角色包資料夾**拖進遊戲視窗**即可自動匯入。
 - **手動放置路徑（Windows）**：
   - 角色模型／角色包：`%APPDATA%\Horizon\vrm-avatars\`
   - 全域 `.vrma` 動作：`%APPDATA%\Horizon\vrm-animations\`
@@ -103,10 +104,15 @@
 
 ---
 
-## 社群資源與贊助
+## 社群資源、示範包授權標註與贊助
 
 - **社群角色包倉庫**：
   [horizon-vrm-packs](https://github.com/vtlinneverdie-max/horizon-vrm-packs) — 官方社群合法角色包、純設定補丁包與 `.vrma` 動作包索引庫。
+- **免費示範包授權與原作者標註**（不包含於 `.hmod` 本體內，僅於玩家主動點擊 `Y` 選單按鈕時下載）：
+  - **4 隻合法示範角色**：由 **pixiv Inc. / VRoid Studio**（CC0-1.0）與 **VRM Consortium**（VRM 1.0 Seed-san）提供之官方示範模型。
+  - **12 支 MIT 授權通用 `.vrma` 動作包（`vrm_starter_anims`）**：
+    - **TK256**（[`tk256ailab/vrm-viewer`](https://github.com/tk256ailab/vrm-viewer)，MIT License）
+    - **ZaberKo**（[`ZaberKo/vrm-studio`](https://github.com/ZaberKo/vrm-studio)，MIT License — `idle.vrma`）
 - **自願贊助**：
   [![Support on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/vtlinneverdiemax)  
   *所有核心功能永久免費開源閱覽與個人使用，贊助純屬自願支持開發維護。*

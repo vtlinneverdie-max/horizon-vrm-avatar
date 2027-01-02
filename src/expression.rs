@@ -852,37 +852,37 @@ mod tests {
             VrmExpression {
                 name: "blink".to_owned(),
                 preset: Some("blink".to_owned()),
-                binds: vec![bind],
+                binds: vec![bind.clone()],
                 is_binary: false,
             },
             VrmExpression {
                 name: "happy".to_owned(),
                 preset: Some("happy".to_owned()),
-                binds: vec![bind],
+                binds: vec![bind.clone()],
                 is_binary: false,
             },
             VrmExpression {
                 name: "relaxed".to_owned(),
                 preset: Some("relaxed".to_owned()),
-                binds: vec![bind],
+                binds: vec![bind.clone()],
                 is_binary: false,
             },
             VrmExpression {
                 name: "sad".to_owned(),
                 preset: Some("sad".to_owned()),
-                binds: vec![bind],
+                binds: vec![bind.clone()],
                 is_binary: false,
             },
             VrmExpression {
                 name: "angry".to_owned(),
                 preset: Some("angry".to_owned()),
-                binds: vec![bind],
+                binds: vec![bind.clone()],
                 is_binary: false,
             },
             VrmExpression {
                 name: "surprised".to_owned(),
                 preset: Some("surprised".to_owned()),
-                binds: vec![bind],
+                binds: vec![bind.clone()],
                 is_binary: false,
             },
             VrmExpression {

@@ -1,6 +1,6 @@
 id = "horizon_vrm_avatar"
 name = "Horizon VRM Avatar"
-version = "0.1.1"
+version = "0.1.2"
 description = "Client-side VRM (.vrm / .glb) 3D character renderer with GPU skinning and SpringBone physics."
 authors = ["yeti"]
 api = "0.2"
