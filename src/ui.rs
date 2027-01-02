@@ -1,5 +1,5 @@
 //! In-game GUI for `horizon-vrm-avatar`:
-//! - **Step 2 (Avatar Menu, `K`)**: taller balanced panel with a paginated 2x2 avatar/pack card
+//! - **Step 2 (Avatar Menu, `Y`)**: taller balanced panel with a paginated 2x2 avatar/pack card
 //!   grid on the left and a compact right sidebar containing the narrow drag-and-drop zone,
 //!   quick toggles/scale controls, and folder/rescan actions.
 //! - **Step 3 (Hold-`V` Radial Wheel)**: 8-sector smooth ring wheel for expressions and emotes
@@ -16,6 +16,7 @@ use mod_api::{
     ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, Text,
 };
 
+use crate::i18n::{self, Lang};
 use crate::render_bridge::{self, UiAvatarItem, UiMenuSnapshot, UiWheelSnapshot};
 use crate::MOD_ID;
 
@@ -537,20 +538,41 @@ struct MenuCardItem {
 }
 
 fn build_menu_cards(snap: &UiMenuSnapshot) -> Vec<MenuCardItem> {
+    let lang = i18n::current_lang();
     let mut cards = Vec::with_capacity(snap.avatars.len() + 1);
     for av in &snap.avatars {
         let (badge, accent_color, subtitle) = if av.is_pack {
             let sub = match (&av.author, av.anim_count) {
-                (Some(author), n) if n > 0 => format!("{author} · {n}動作"),
+                (Some(author), n) if n > 0 => match lang {
+                    Lang::En => format!("{author} · {n} anims"),
+                    Lang::ZhTw => format!("{author} · {n}動作"),
+                    Lang::ZhCn => format!("{author} · {n}动作"),
+                    Lang::Ja => format!("{author} · {n}動作"),
+                },
                 (Some(author), _) => author.clone(),
-                (None, n) if n > 0 => format!("角色包 · {n} 專屬動作"),
-                (None, _) => "標準角色包".to_owned(),
+                (None, n) if n > 0 => match lang {
+                    Lang::En => format!("Avatar Pack · {n} anims"),
+                    Lang::ZhTw => format!("角色包 · {n} 專屬動作"),
+                    Lang::ZhCn => format!("角色包 · {n} 专属动作"),
+                    Lang::Ja => format!("パック · {n} 専用動作"),
+                },
+                (None, _) => i18n::tr(
+                    "Avatar Pack",
+                    "標準角色包",
+                    "标准角色包",
+                    "アバターパック",
+                )
+                .to_owned(),
             };
             ("PACK", 0xFF38BDF8, sub)
         } else {
             let is_glb = av.load_key.to_ascii_lowercase().ends_with(".glb");
             let b = if is_glb { "GLB" } else { "VRM" };
-            (b, 0xFFA78BFA, "單檔模型".to_owned())
+            (
+                b,
+                0xFFA78BFA,
+                i18n::tr("Single Model", "單檔模型", "单文件模型", "単体モデル").to_owned(),
+            )
         };
         cards.push(MenuCardItem {
             load_key: av.load_key.clone(),
@@ -565,8 +587,20 @@ fn build_menu_cards(snap: &UiMenuSnapshot) -> Vec<MenuCardItem> {
     }
     cards.push(MenuCardItem {
         load_key: "builtin".to_owned(),
-        display_name: "內建測試角色".to_owned(),
-        subtitle: "內建裙擺測試模型".to_owned(),
+        display_name: i18n::tr(
+            "Built-in Test Avatar",
+            "內建測試角色",
+            "内置测试角色",
+            "内蔵テストアバター",
+        )
+        .to_owned(),
+        subtitle: i18n::tr(
+            "Built-in skirt physics model",
+            "內建裙擺測試模型",
+            "内置裙摆测试模型",
+            "スカート物理テスト用",
+        )
+        .to_owned(),
         badge: "BUILTIN",
         accent_color: 0xFF34D399,
         preview_path: None,
@@ -578,6 +612,7 @@ fn build_menu_cards(snap: &UiMenuSnapshot) -> Vec<MenuCardItem> {
 
 struct MenuLayout {
     panel: [f32; 4],
+    btn_lang: [f32; 4],
     left_area: [f32; 4],
     cards: [[f32; 4]; CARDS_PER_PAGE],
     btn_prev_page: [f32; 4],
@@ -610,6 +645,8 @@ fn compute_menu_layout(sw: f32, sh: f32) -> MenuLayout {
 
     let pad = 12.0;
     let header_h = 34.0;
+    let lang_w = 48.0;
+    let btn_lang = [px + panel_w - pad - lang_w, py + 7.0, lang_w, 16.0];
     let body_y = py + header_h + 6.0;
     let body_h = (panel_h - header_h - 6.0 - pad).max(180.0);
     let inner_w = panel_w - pad * 2.0;
@@ -687,7 +724,7 @@ fn compute_menu_layout(sw: f32, sh: f32) -> MenuLayout {
     let btn_rescan = [right_x, btn_rescan_y, right_w, foot_h];
 
     // Floating Ko-fi pill tucked outside the bottom-right corner of the menu panel
-    let kofi_w = 104.0;
+    let kofi_w = 118.0;
     let kofi_h = 20.0;
     let kofi_x = px + panel_w - kofi_w;
     let kofi_y = (py + panel_h + 6.0).min(sh - kofi_h - 4.0);
@@ -695,6 +732,7 @@ fn compute_menu_layout(sw: f32, sh: f32) -> MenuLayout {
 
     MenuLayout {
         panel: [px, py, panel_w, panel_h],
+        btn_lang,
         left_area: [left_x, body_y, left_w, body_h],
         cards,
         btn_prev_page,
@@ -797,7 +835,7 @@ fn draw_avatar_card(
 
     // Active pill at top-right of thumbnail
     if item.is_active {
-        let active_txt = "使用中";
+        let active_txt = i18n::tr("Active", "使用中", "使用中", "使用中");
         let pw = draw.text_width(active_txt) + 6.0;
         let pill = [thumb[0] + thumb[2] - pw - 2.0, thumb[1] + 2.0, pw, 12.0];
         draw.fill(pill, 0xEE0284C7);
@@ -864,27 +902,69 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
         0xFF38BDF8,
     );
 
+    // Top-right language switch label + pill
+    let lang_hint = "Language →";
+    let lang_hint_w = draw.text_width(lang_hint);
+    let lang_hint_x = (layout.btn_lang[0] - lang_hint_w - 5.0).floor();
+    let lang_hint_y = (layout.btn_lang[1] + (layout.btn_lang[3] - 8.0) * 0.5).floor();
+
     // Header
     let title_x = layout.panel[0] + 12.0;
+    let header_max_w = (lang_hint_x - title_x - 8.0).max(80.0);
+    let header_title = truncate_to_width(
+        draw,
+        i18n::tr(
+            "VRM Avatar Menu (Y / Esc to close)",
+            "VRM 角色選單（Y / Esc 關閉）",
+            "VRM 角色菜单（Y / Esc 关闭）",
+            "VRM アバターメニュー（Y / Esc で閉じる）",
+        ),
+        header_max_w,
+    );
     draw.text(
-        "VRM 角色選單（K / Esc 關閉）",
+        &header_title,
         [title_x, layout.panel[1] + 9.0],
         0xFFF8FAFC,
         true,
     );
-    let active_summary = truncate_to_width(
-        draw,
-        &format!(
+    let lang = i18n::current_lang();
+    let summary_raw = match lang {
+        Lang::En => format!(
+            "Active: {}  |  {} installed",
+            snap.active_display_name,
+            snap.avatars.len()
+        ),
+        Lang::ZhTw => format!(
             "目前: {}  |  已裝 {} 個模型",
             snap.active_display_name,
             snap.avatars.len()
         ),
-        layout.panel[2] - 24.0,
-    );
+        Lang::ZhCn => format!(
+            "当前: {}  |  已装 {} 个模型",
+            snap.active_display_name,
+            snap.avatars.len()
+        ),
+        Lang::Ja => format!(
+            "使用中: {}  |  {} 件導入済み",
+            snap.active_display_name,
+            snap.avatars.len()
+        ),
+    };
+    let active_summary = truncate_to_width(draw, &summary_raw, header_max_w);
     draw.text(
         &active_summary,
         [title_x, layout.panel[1] + 22.0],
         0xFF94A3B8,
+        true,
+    );
+
+    draw.text(lang_hint, [lang_hint_x, lang_hint_y], 0xFFCBD5E1, true);
+    draw_button(
+        draw,
+        layout.btn_lang,
+        lang.short_label(),
+        rect_contains(layout.btn_lang, mx, my),
+        false,
         true,
     );
 
@@ -915,7 +995,7 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     draw_button(
         draw,
         layout.btn_prev_page,
-        "< 上一頁",
+        i18n::tr("< Prev", "< 上一頁", "< 上一页", "< 前へ"),
         rect_contains(layout.btn_prev_page, mx, my),
         false,
         page > 0,
@@ -923,12 +1003,17 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     draw_button(
         draw,
         layout.btn_next_page,
-        "下一頁 >",
+        i18n::tr("Next >", "下一頁 >", "下一页 >", "次へ >"),
         rect_contains(layout.btn_next_page, mx, my),
         false,
         page + 1 < total_pages,
     );
-    let page_txt = format!("第 {} / {} 頁", page + 1, total_pages);
+    let page_txt = match lang {
+        Lang::En => format!("Page {} / {}", page + 1, total_pages),
+        Lang::ZhTw => format!("第 {} / {} 頁", page + 1, total_pages),
+        Lang::ZhCn => format!("第 {} / {} 页", page + 1, total_pages),
+        Lang::Ja => format!("{} / {} ページ", page + 1, total_pages),
+    };
     draw_centered_text(
         draw,
         &page_txt,
@@ -942,7 +1027,18 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     draw_rect_border(draw, layout.drop_zone, 1.0, 0x9938BDF8);
     let dz_cx = layout.drop_zone[0] + layout.drop_zone[2] * 0.5;
     let dz_cy = layout.drop_zone[1] + layout.drop_zone[3] * 0.5;
-    draw_centered_text(draw, "拖放匯入", dz_cx, (dz_cy - 20.0).floor(), 0xFF7DD3FC);
+    let dz_max_w = (layout.drop_zone[2] - 8.0).max(20.0);
+    let dz_line1 = truncate_to_width(
+        draw,
+        i18n::tr("Drop to Import", "拖放匯入", "拖放导入", "ドロップで読込"),
+        dz_max_w,
+    );
+    let dz_line3 = truncate_to_width(
+        draw,
+        i18n::tr("or Avatar Pack", "或角色包資料夾", "或角色包文件夹", "またはパック"),
+        dz_max_w,
+    );
+    draw_centered_text(draw, &dz_line1, dz_cx, (dz_cy - 20.0).floor(), 0xFF7DD3FC);
     draw_centered_text(
         draw,
         ".vrm / .glb / .vrma",
@@ -950,19 +1046,17 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
         (dz_cy - 5.0).floor(),
         0xFFE0F2FE,
     );
-    draw_centered_text(
-        draw,
-        "或角色包資料夾",
-        dz_cx,
-        (dz_cy + 10.0).floor(),
-        0xFF94A3B8,
-    );
+    draw_centered_text(draw, &dz_line3, dz_cx, (dz_cy + 10.0).floor(), 0xFF94A3B8);
 
     // Right quick toggles & scale row
     draw_button(
         draw,
         layout.btn_toggle_render,
-        if snap.enabled { "渲染:開" } else { "渲染:關" },
+        if snap.enabled {
+            i18n::tr("Render:ON", "渲染:開", "渲染:开", "表示:ON")
+        } else {
+            i18n::tr("Render:OFF", "渲染:關", "渲染:关", "表示:OFF")
+        },
         rect_contains(layout.btn_toggle_render, mx, my),
         snap.enabled,
         true,
@@ -971,9 +1065,9 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
         draw,
         layout.btn_toggle_physics,
         if snap.physics_enabled {
-            "物理:開"
+            i18n::tr("Phys: ON", "物理:開", "物理:开", "物理:ON")
         } else {
-            "物理:關"
+            i18n::tr("Phys: OFF", "物理:關", "物理:关", "物理:OFF")
         },
         rect_contains(layout.btn_toggle_physics, mx, my),
         snap.physics_enabled,
@@ -983,9 +1077,9 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
         draw,
         layout.btn_toggle_anim,
         if snap.anim_enabled {
-            "動畫:開"
+            i18n::tr("Anim: ON", "動畫:開", "动画:开", "動作:ON")
         } else {
-            "動畫:關"
+            i18n::tr("Anim: OFF", "動畫:關", "动画:关", "動作:OFF")
         },
         rect_contains(layout.btn_toggle_anim, mx, my),
         snap.anim_enabled,
@@ -994,7 +1088,7 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     draw_button(
         draw,
         layout.btn_scale_auto,
-        "縮放自動",
+        i18n::tr("AutoScale", "縮放自動", "自动缩放", "自動縮尺"),
         rect_contains(layout.btn_scale_auto, mx, my),
         false,
         true,
@@ -1016,7 +1110,12 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
         false,
         true,
     );
-    let scale_txt = format!("縮放 {:.2}", snap.scale);
+    let scale_txt = match lang {
+        Lang::En => format!("Scale {:.2}", snap.scale),
+        Lang::ZhTw => format!("縮放 {:.2}", snap.scale),
+        Lang::ZhCn => format!("缩放 {:.2}", snap.scale),
+        Lang::Ja => format!("縮尺 {:.2}", snap.scale),
+    };
     draw_centered_text(
         draw,
         &scale_txt,
@@ -1029,7 +1128,7 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     draw_button(
         draw,
         layout.btn_avatar_dir,
-        "開啟角色資料夾",
+        i18n::tr("Avatars Folder", "開啟角色資料夾", "打开角色文件夹", "アバターフォルダ"),
         rect_contains(layout.btn_avatar_dir, mx, my),
         false,
         true,
@@ -1037,7 +1136,7 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     draw_button(
         draw,
         layout.btn_anim_dir,
-        "開啟動作資料夾",
+        i18n::tr("Anims Folder", "開啟動作資料夾", "打开动作文件夹", "動作フォルダ"),
         rect_contains(layout.btn_anim_dir, mx, my),
         false,
         true,
@@ -1045,7 +1144,7 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     draw_button(
         draw,
         layout.btn_rescan,
-        "重新掃描",
+        i18n::tr("Rescan", "重新掃描", "重新扫描", "再スキャン"),
         rect_contains(layout.btn_rescan, mx, my),
         false,
         true,
@@ -1057,7 +1156,13 @@ fn render_menu(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     let kofi_border = if kofi_hovered { 0xFFFFE4E1 } else { 0xCC3B1313 };
     draw.fill(layout.btn_kofi, kofi_bg);
     draw_rect_border(draw, layout.btn_kofi, 1.0, kofi_border);
-    let kofi_text = truncate_to_width(draw, "♥ Ko-fi 贊助", (layout.btn_kofi[2] - 8.0).max(8.0));
+    let kofi_label = i18n::tr(
+        "♥ Support on Ko-fi",
+        "♥ Ko-fi 支持開發",
+        "♥ Ko-fi 支持开发",
+        "♥ Ko-fi で支援",
+    );
+    let kofi_text = truncate_to_width(draw, kofi_label, (layout.btn_kofi[2] - 8.0).max(8.0));
     let kofi_cx = layout.btn_kofi[0] + layout.btn_kofi[2] * 0.5;
     let kofi_ty = (layout.btn_kofi[1] + (layout.btn_kofi[3] - 8.0) * 0.5).floor();
     draw_centered_text(draw, &kofi_text, kofi_cx, kofi_ty, 0xFFFFFFFF);
@@ -1079,6 +1184,14 @@ fn handle_menu_click(
             Flow::Continue
         };
     }
+
+    // Top-right language toggle pill
+    if rect_contains(layout.btn_lang, mx, my) {
+        let _ = i18n::cycle_lang();
+        let _ = refresh_menu_cache(false);
+        return Flow::Cancel;
+    }
+
     let snap = cached_menu_snapshot();
     let cards = build_menu_cards(&snap);
     let total_pages = cards.len().div_ceil(CARDS_PER_PAGE).max(1);
@@ -1096,17 +1209,28 @@ fn handle_menu_click(
             match render_bridge::load_model(&item.load_key) {
                 Ok(msg) => {
                     let _ = refresh_menu_cache(false);
+                    let title = match i18n::current_lang() {
+                        Lang::En => format!("Switched Avatar: {}", item.display_name),
+                        Lang::ZhTw => format!("已切換角色: {}", item.display_name),
+                        Lang::ZhCn => format!("已切换角色: {}", item.display_name),
+                        Lang::Ja => format!("アバター切替: {}", item.display_name),
+                    };
                     let _ = host.add_toast(
-                        ModToast::new(Text::literal(format!("已切換角色: {}", item.display_name)))
+                        ModToast::new(Text::literal(title))
                             .description(Text::literal(msg))
                             .token("vrm_switch"),
                     );
                 }
                 Err(err) => {
                     let _ = host.add_toast(
-                        ModToast::new(Text::literal("切換角色失敗"))
-                            .description(Text::literal(err))
-                            .token("vrm_switch"),
+                        ModToast::new(Text::literal(i18n::tr(
+                            "Failed to Switch Avatar",
+                            "切換角色失敗",
+                            "切换角色失败",
+                            "アバター切替に失敗",
+                        )))
+                        .description(Text::literal(err))
+                        .token("vrm_switch"),
                     );
                 }
             }
@@ -1138,9 +1262,19 @@ fn handle_menu_click(
         let _ = refresh_menu_cache(false);
         let _ = host.add_toast(
             ModToast::new(Text::literal(if on {
-                "VRM 渲染已開啟"
+                i18n::tr(
+                    "VRM Rendering Enabled",
+                    "VRM 渲染已開啟",
+                    "VRM 渲染已开启",
+                    "VRM 描画を有効化",
+                )
             } else {
-                "VRM 渲染已關閉"
+                i18n::tr(
+                    "VRM Rendering Disabled",
+                    "VRM 渲染已關閉",
+                    "VRM 渲染已关闭",
+                    "VRM 描画を無効化",
+                )
             }))
             .token("vrm_toggle"),
         );
@@ -1151,9 +1285,19 @@ fn handle_menu_click(
         let _ = refresh_menu_cache(false);
         let _ = host.add_toast(
             ModToast::new(Text::literal(if on {
-                "SpringBone 物理已開啟"
+                i18n::tr(
+                    "SpringBone Physics Enabled",
+                    "SpringBone 物理已開啟",
+                    "SpringBone 物理已开启",
+                    "SpringBone 物理を有効化",
+                )
             } else {
-                "SpringBone 物理已關閉"
+                i18n::tr(
+                    "SpringBone Physics Disabled",
+                    "SpringBone 物理已關閉",
+                    "SpringBone 物理已关闭",
+                    "SpringBone 物理を無効化",
+                )
             }))
             .token("vrm_toggle"),
         );
@@ -1164,9 +1308,19 @@ fn handle_menu_click(
         let _ = refresh_menu_cache(false);
         let _ = host.add_toast(
             ModToast::new(Text::literal(if on {
-                "關鍵幀動畫已開啟"
+                i18n::tr(
+                    "Keyframe Animation Enabled",
+                    "關鍵幀動畫已開啟",
+                    "关键帧动画已开启",
+                    "キーフレーム動作を有効化",
+                )
             } else {
-                "關鍵幀動畫已關閉"
+                i18n::tr(
+                    "Keyframe Animation Disabled",
+                    "關鍵幀動畫已關閉",
+                    "关键帧动画已关闭",
+                    "キーフレーム動作を無効化",
+                )
             }))
             .token("vrm_toggle"),
         );
@@ -1176,9 +1330,14 @@ fn handle_menu_click(
         let msg = render_bridge::reset_scale();
         let _ = refresh_menu_cache(false);
         let _ = host.add_toast(
-            ModToast::new(Text::literal("縮放已重設"))
-                .description(Text::literal(msg))
-                .token("vrm_scale"),
+            ModToast::new(Text::literal(i18n::tr(
+                "Scale Reset",
+                "縮放已重設",
+                "缩放已重置",
+                "縮尺をリセットしました",
+            )))
+            .description(Text::literal(msg))
+            .token("vrm_scale"),
         );
         return Flow::Cancel;
     }
@@ -1201,16 +1360,26 @@ fn handle_menu_click(
             Ok(()) => {
                 let dir = render_bridge::avatar_dir_path();
                 let _ = host.add_toast(
-                    ModToast::new(Text::literal("已開啟角色資料夾"))
-                        .description(Text::literal(dir.display().to_string()))
-                        .token("vrm_folder"),
+                    ModToast::new(Text::literal(i18n::tr(
+                        "Opened Avatars Folder",
+                        "已開啟角色資料夾",
+                        "已打开角色文件夹",
+                        "アバターフォルダを開きました",
+                    )))
+                    .description(Text::literal(dir.display().to_string()))
+                    .token("vrm_folder"),
                 );
             }
             Err(err) => {
                 let _ = host.add_toast(
-                    ModToast::new(Text::literal("開啟角色資料夾失敗"))
-                        .description(Text::literal(err))
-                        .token("vrm_folder"),
+                    ModToast::new(Text::literal(i18n::tr(
+                        "Failed to Open Avatars Folder",
+                        "開啟角色資料夾失敗",
+                        "打开角色文件夹失败",
+                        "アバターフォルダを開けません",
+                    )))
+                    .description(Text::literal(err))
+                    .token("vrm_folder"),
                 );
             }
         }
@@ -1221,16 +1390,26 @@ fn handle_menu_click(
             Ok(()) => {
                 let dir = render_bridge::anim_dir_path();
                 let _ = host.add_toast(
-                    ModToast::new(Text::literal("已開啟動作資料夾"))
-                        .description(Text::literal(dir.display().to_string()))
-                        .token("vrm_folder"),
+                    ModToast::new(Text::literal(i18n::tr(
+                        "Opened Anims Folder",
+                        "已開啟動作資料夾",
+                        "已打开动作文件夹",
+                        "動作フォルダを開きました",
+                    )))
+                    .description(Text::literal(dir.display().to_string()))
+                    .token("vrm_folder"),
                 );
             }
             Err(err) => {
                 let _ = host.add_toast(
-                    ModToast::new(Text::literal("開啟動作資料夾失敗"))
-                        .description(Text::literal(err))
-                        .token("vrm_folder"),
+                    ModToast::new(Text::literal(i18n::tr(
+                        "Failed to Open Anims Folder",
+                        "開啟動作資料夾失敗",
+                        "打开动作文件夹失败",
+                        "動作フォルダを開けません",
+                    )))
+                    .description(Text::literal(err))
+                    .token("vrm_folder"),
                 );
             }
         }
@@ -1240,14 +1419,37 @@ fn handle_menu_click(
         let _ = render_bridge::reload_animations();
         let fresh = refresh_menu_cache(true);
         let wheel = render_bridge::ui_wheel_snapshot();
+        let desc = match i18n::current_lang() {
+            Lang::En => format!(
+                "{} avatars/packs | {} emotes",
+                fresh.avatars.len(),
+                wheel.emotes.len()
+            ),
+            Lang::ZhTw => format!(
+                "{} 個角色/角色包 | {} 個可用動作",
+                fresh.avatars.len(),
+                wheel.emotes.len()
+            ),
+            Lang::ZhCn => format!(
+                "{} 个角色/角色包 | {} 个可用动作",
+                fresh.avatars.len(),
+                wheel.emotes.len()
+            ),
+            Lang::Ja => format!(
+                "アバター {}件 | 動作 {}件",
+                fresh.avatars.len(),
+                wheel.emotes.len()
+            ),
+        };
         let _ = host.add_toast(
-            ModToast::new(Text::literal("已重新掃描 VRM 資料夾"))
-                .description(Text::literal(format!(
-                    "{} 個角色/角色包 | {} 個可用動作",
-                    fresh.avatars.len(),
-                    wheel.emotes.len()
-                )))
-                .token("vrm_rescan"),
+            ModToast::new(Text::literal(i18n::tr(
+                "Rescanned VRM Folders",
+                "已重新掃描 VRM 資料夾",
+                "已重新扫描 VRM 文件夹",
+                "VRM フォルダを再スキャンしました",
+            )))
+            .description(Text::literal(desc))
+            .token("vrm_rescan"),
         );
         return Flow::Cancel;
     }
@@ -1256,16 +1458,26 @@ fn handle_menu_click(
         match crate::file_import::open_url_in_browser(KOFI_URL) {
             Ok(()) => {
                 let _ = host.add_toast(
-                    ModToast::new(Text::literal("感謝支持！已在瀏覽器開啟 Ko-fi"))
-                        .description(Text::literal(KOFI_URL))
-                        .token("vrm_kofi"),
+                    ModToast::new(Text::literal(i18n::tr(
+                        "Thanks! Opened Ko-fi in browser",
+                        "感謝支持！已在瀏覽器開啟 Ko-fi",
+                        "感谢支持！已在浏览器打开 Ko-fi",
+                        "ご支援ありがとうございます！Ko-fi を開きました",
+                    )))
+                    .description(Text::literal(KOFI_URL))
+                    .token("vrm_kofi"),
                 );
             }
             Err(err) => {
                 let _ = host.add_toast(
-                    ModToast::new(Text::literal("無法開啟 Ko-fi 頁面"))
-                        .description(Text::literal(err))
-                        .token("vrm_kofi"),
+                    ModToast::new(Text::literal(i18n::tr(
+                        "Failed to Open Ko-fi Page",
+                        "無法開啟 Ko-fi 頁面",
+                        "无法打开 Ko-fi 页面",
+                        "Ko-fi ページを開けません",
+                    )))
+                    .description(Text::literal(err))
+                    .token("vrm_kofi"),
                 );
             }
         }
@@ -1323,7 +1535,7 @@ fn compute_wheel_layout(sw: f32, sh: f32) -> WheelLayout {
     let inner_r = (max_r * 0.32).clamp(26.0, 36.0);
     let outer_r = max_r;
 
-    let tab_w = 82.0;
+    let tab_w = 96.0;
     let tab_h = 20.0;
     let tab_gap = 6.0;
     let tab_y = (cy - outer_r - 30.0).max(8.0);
@@ -1671,7 +1883,11 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
                     draw_centered_text(draw, &label, lx, (ly - 5.0).floor(), fg);
                     draw_centered_text(
                         draw,
-                        if is_active { "播放中" } else { &emote.source_tag },
+                        if is_active {
+                            i18n::tr("Playing", "播放中", "播放中", "再生中")
+                        } else {
+                            &emote.source_tag
+                        },
                         lx,
                         (ly + 5.0).floor(),
                         if is_active { 0xFFBAE6FD } else { 0xFF94A3B8 },
@@ -1682,6 +1898,7 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     }
 
     // Center hub status text
+    let lang = i18n::current_lang();
     let (center_top, center_bot) = if let Some(sector) = hovered_valid {
         let idx = start_idx + sector;
         match tab {
@@ -1693,7 +1910,13 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
                     .unwrap_or("");
                 (
                     truncate_to_width(draw, name, layout.inner_r * 1.8),
-                    "放開 V 套用".to_owned(),
+                    i18n::tr(
+                        "Release V",
+                        "放開 V 套用",
+                        "松开 V 应用",
+                        "V を離して適用",
+                    )
+                    .to_owned(),
                 )
             }
             WheelTab::Emotes => {
@@ -1704,7 +1927,13 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
                     .unwrap_or("");
                 (
                     truncate_to_width(draw, name, layout.inner_r * 1.8),
-                    "放開 V 播放".to_owned(),
+                    i18n::tr(
+                        "Release V",
+                        "放開 V 播放",
+                        "松开 V 播放",
+                        "V を離して再生",
+                    )
+                    .to_owned(),
                 )
             }
         }
@@ -1714,14 +1943,21 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
             WheelTab::Emotes => wheel.emotes.is_empty(),
         };
         if empty {
-            ("無可用項目".to_owned(), "右鍵切分頁".to_owned())
+            (
+                i18n::tr("No Items", "無可用項目", "无可用项目", "項目なし").to_owned(),
+                i18n::tr("R-Click Tab", "右鍵切分頁", "右键切分页", "右クリック切替").to_owned(),
+            )
         } else {
             (
                 match tab {
-                    WheelTab::Expressions => "表情輪盤".to_owned(),
-                    WheelTab::Emotes => "動作輪盤".to_owned(),
+                    WheelTab::Expressions => {
+                        i18n::tr("Expressions", "表情輪盤", "表情轮盘", "表情").to_owned()
+                    }
+                    WheelTab::Emotes => {
+                        i18n::tr("Emotes", "動作輪盤", "动作轮盘", "エモート").to_owned()
+                    }
                 },
-                "移出選擇".to_owned(),
+                i18n::tr("Cancel", "移出選擇", "移出选择", "キャンセル").to_owned(),
             )
         }
     };
@@ -1744,7 +1980,11 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     draw_button(
         draw,
         layout.tab_expr,
-        &format!("表情 ({})", wheel.expressions.len()),
+        &format!(
+            "{} ({})",
+            i18n::tr("Expressions", "表情", "表情", "表情"),
+            wheel.expressions.len()
+        ),
         rect_contains(layout.tab_expr, mx, my),
         tab == WheelTab::Expressions,
         true,
@@ -1752,7 +1992,11 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     draw_button(
         draw,
         layout.tab_emote,
-        &format!("動作 ({})", wheel.emotes.len()),
+        &format!(
+            "{} ({})",
+            i18n::tr("Emotes", "動作", "动作", "エモート"),
+            wheel.emotes.len()
+        ),
         rect_contains(layout.tab_emote, mx, my),
         tab == WheelTab::Emotes,
         true,
@@ -1764,7 +2008,7 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
             draw_button(
                 draw,
                 layout.btn_action_1,
-                "重設表情",
+                i18n::tr("Reset Expr", "重設表情", "重置表情", "表情リセット"),
                 rect_contains(layout.btn_action_1, mx, my),
                 false,
                 true,
@@ -1773,9 +2017,9 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
                 draw,
                 layout.btn_action_2,
                 if wheel.expr_auto {
-                    "自動表情:開"
+                    i18n::tr("Auto Expr: ON", "自動表情:開", "自动表情:开", "自動表情:ON")
                 } else {
-                    "自動表情:關"
+                    i18n::tr("Auto Expr: OFF", "自動表情:關", "自动表情:关", "自動表情:OFF")
                 },
                 rect_contains(layout.btn_action_2, mx, my),
                 wheel.expr_auto,
@@ -1787,9 +2031,9 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
                 draw,
                 layout.btn_emote_stop,
                 if wheel.emote_playing {
-                    "停止 ●"
+                    i18n::tr("Stop ●", "停止 ●", "停止 ●", "停止 ●")
                 } else {
-                    "停止動作"
+                    i18n::tr("Stop", "停止動作", "停止动作", "停止")
                 },
                 rect_contains(layout.btn_emote_stop, mx, my),
                 wheel.emote_playing,
@@ -1798,7 +2042,11 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
             draw_button(
                 draw,
                 layout.btn_emote_loop,
-                if emote_loop { "循環:開" } else { "單次播放" },
+                if emote_loop {
+                    i18n::tr("Loop: ON", "循環:開", "循环:开", "ループ:ON")
+                } else {
+                    i18n::tr("Play Once", "單次播放", "单次播放", "1回再生")
+                },
                 rect_contains(layout.btn_emote_loop, mx, my),
                 emote_loop,
                 true,
@@ -1806,7 +2054,7 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
             draw_button(
                 draw,
                 layout.btn_emote_reload,
-                "重載動作",
+                i18n::tr("Reload", "重載動作", "重载动作", "再読込"),
                 rect_contains(layout.btn_emote_reload, mx, my),
                 false,
                 true,
@@ -1831,9 +2079,15 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
             false,
             page + 1 < total_pages,
         );
+        let hint = match lang {
+            Lang::En => format!("Scroll {}/{}  |  Right-Click Tab", page + 1, total_pages),
+            Lang::ZhTw => format!("滾輪翻頁 {}/{}  |  右鍵切換分頁", page + 1, total_pages),
+            Lang::ZhCn => format!("滚轮翻页 {}/{}  |  右键切换分页", page + 1, total_pages),
+            Lang::Ja => format!("スクロール {}/{}  |  右クリック切替", page + 1, total_pages),
+        };
         draw_centered_text(
             draw,
-            &format!("滾輪翻頁 {}/{}  |  右鍵切換分頁", page + 1, total_pages),
+            &hint,
             layout.cx,
             layout.btn_action_1[1] + 24.0,
             0xFFCBD5E1,
@@ -1841,7 +2095,12 @@ fn render_wheel(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     } else {
         draw_centered_text(
             draw,
-            "放開 V 套用  |  右鍵切換分頁  |  Esc 取消",
+            i18n::tr(
+                "Release V to Apply  |  Right-Click Tab  |  Esc Cancel",
+                "放開 V 套用  |  右鍵切換分頁  |  Esc 取消",
+                "松开 V 应用  |  右键切换分页  |  Esc 取消",
+                "V を離して適用  |  右クリック切替  |  Esc キャンセル",
+            ),
             layout.cx,
             layout.btn_action_1[1] + 24.0,
             0xFFCBD5E1,
@@ -1858,6 +2117,7 @@ fn trigger_wheel_sector(
     emote_loop: bool,
     sector: usize,
 ) {
+    let lang = i18n::current_lang();
     match tab {
         WheelTab::Expressions => {
             let idx = expr_page * WHEEL_SECTORS + sector;
@@ -1867,25 +2127,47 @@ fn trigger_wheel_sector(
             let was_active = expr.is_manual && expr.weight > 0.5;
             let _ = render_bridge::reset_expressions();
             if was_active {
+                let title = match lang {
+                    Lang::En => format!("Cleared Expr: {}", expr.name),
+                    Lang::ZhTw => format!("取消表情: {}", expr.name),
+                    Lang::ZhCn => format!("取消表情: {}", expr.name),
+                    Lang::Ja => format!("表情解除: {}", expr.name),
+                };
                 let _ = host.add_toast(
-                    ModToast::new(Text::literal(format!("取消表情: {}", expr.name)))
-                        .description(Text::literal("已恢復自動表情"))
+                    ModToast::new(Text::literal(title))
+                        .description(Text::literal(i18n::tr(
+                            "Restored auto expressions",
+                            "已恢復自動表情",
+                            "已恢复自动表情",
+                            "自動表情に戻しました",
+                        )))
                         .token("vrm_wheel"),
                 );
             } else {
                 match render_bridge::set_expression(&expr.name, 1.0, None) {
                     Ok(msg) => {
+                        let title = match lang {
+                            Lang::En => format!("Expr: {}", expr.name),
+                            Lang::ZhTw => format!("表情: {}", expr.name),
+                            Lang::ZhCn => format!("表情: {}", expr.name),
+                            Lang::Ja => format!("表情: {}", expr.name),
+                        };
                         let _ = host.add_toast(
-                            ModToast::new(Text::literal(format!("表情: {}", expr.name)))
+                            ModToast::new(Text::literal(title))
                                 .description(Text::literal(msg))
                                 .token("vrm_wheel"),
                         );
                     }
                     Err(err) => {
                         let _ = host.add_toast(
-                            ModToast::new(Text::literal("設定表情失敗"))
-                                .description(Text::literal(err))
-                                .token("vrm_wheel"),
+                            ModToast::new(Text::literal(i18n::tr(
+                                "Failed to Set Expression",
+                                "設定表情失敗",
+                                "设置表情失败",
+                                "表情の設定に失敗",
+                            )))
+                            .description(Text::literal(err))
+                            .token("vrm_wheel"),
                         );
                     }
                 }
@@ -1898,21 +2180,33 @@ fn trigger_wheel_sector(
             };
             match render_bridge::play_emote(&emote.query, emote_loop, 1.0) {
                 Ok(msg) => {
-                    let mode_tag = if emote_loop { "循環" } else { "單次" };
+                    let mode_tag = if emote_loop {
+                        i18n::tr("Loop", "循環", "循环", "ループ")
+                    } else {
+                        i18n::tr("Once", "單次", "单次", "1回")
+                    };
+                    let title = match lang {
+                        Lang::En => format!("Play Emote ({mode_tag}): {}", emote.label),
+                        Lang::ZhTw => format!("播放動作 ({mode_tag}): {}", emote.label),
+                        Lang::ZhCn => format!("播放动作 ({mode_tag}): {}", emote.label),
+                        Lang::Ja => format!("エモート再生 ({mode_tag}): {}", emote.label),
+                    };
                     let _ = host.add_toast(
-                        ModToast::new(Text::literal(format!(
-                            "播放動作 ({mode_tag}): {}",
-                            emote.label
-                        )))
-                        .description(Text::literal(msg))
-                        .token("vrm_wheel"),
+                        ModToast::new(Text::literal(title))
+                            .description(Text::literal(msg))
+                            .token("vrm_wheel"),
                     );
                 }
                 Err(err) => {
                     let _ = host.add_toast(
-                        ModToast::new(Text::literal("播放動作失敗"))
-                            .description(Text::literal(err))
-                            .token("vrm_wheel"),
+                        ModToast::new(Text::literal(i18n::tr(
+                            "Failed to Play Emote",
+                            "播放動作失敗",
+                            "播放动作失败",
+                            "エモートの再生に失敗",
+                        )))
+                        .description(Text::literal(err))
+                        .token("vrm_wheel"),
                     );
                 }
             }
@@ -2008,9 +2302,14 @@ fn handle_wheel_click(
             if rect_contains(layout.btn_action_1, mx, my) {
                 let msg = render_bridge::reset_expressions();
                 let _ = host.add_toast(
-                    ModToast::new(Text::literal("已重設表情"))
-                        .description(Text::literal(msg))
-                        .token("vrm_wheel"),
+                    ModToast::new(Text::literal(i18n::tr(
+                        "Expressions Reset",
+                        "已重設表情",
+                        "已重置表情",
+                        "表情をリセットしました",
+                    )))
+                    .description(Text::literal(msg))
+                    .token("vrm_wheel"),
                 );
                 return Flow::Cancel;
             }
@@ -2040,9 +2339,19 @@ fn handle_wheel_click(
                 };
                 let _ = host.add_toast(
                     ModToast::new(Text::literal(if next_loop {
-                        "動作播放模式: 循環播放"
+                        i18n::tr(
+                            "Emote Mode: Loop",
+                            "動作播放模式: 循環播放",
+                            "动作播放模式: 循环播放",
+                            "エモート再生モード: ループ",
+                        )
                     } else {
-                        "動作播放模式: 單次播放"
+                        i18n::tr(
+                            "Emote Mode: Play Once",
+                            "動作播放模式: 單次播放",
+                            "动作播放模式: 单次播放",
+                            "エモート再生モード: 1回再生",
+                        )
                     }))
                     .token("vrm_wheel"),
                 );
@@ -2051,9 +2360,14 @@ fn handle_wheel_click(
             if rect_contains(layout.btn_emote_reload, mx, my) {
                 let msg = render_bridge::reload_animations();
                 let _ = host.add_toast(
-                    ModToast::new(Text::literal("動作庫已重載"))
-                        .description(Text::literal(msg))
-                        .token("vrm_wheel"),
+                    ModToast::new(Text::literal(i18n::tr(
+                        "Animations Reloaded",
+                        "動作庫已重載",
+                        "动作库已重载",
+                        "動作ライブラリを再読込しました",
+                    )))
+                    .description(Text::literal(msg))
+                    .token("vrm_wheel"),
                 );
                 return Flow::Cancel;
             }

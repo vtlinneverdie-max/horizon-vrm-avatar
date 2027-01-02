@@ -10,6 +10,7 @@ pub mod expression;
 pub mod file_import;
 pub mod gltf_anim;
 pub mod hand_pose;
+pub mod i18n;
 pub mod json;
 pub mod look_at;
 pub mod math;
@@ -122,14 +123,24 @@ pub struct VrmAvatarMod;
 impl Hooks for VrmAvatarMod {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         r.register_key_mapping(
-            KeyRegistration::new(KEY_MENU_ID, "key.keyboard.k")
-                .label("VRM 角色選單")
+            KeyRegistration::new(KEY_MENU_ID, "key.keyboard.y")
+                .label(i18n::tr(
+                    "VRM Avatar Menu",
+                    "VRM 角色選單",
+                    "VRM 角色菜单",
+                    "VRM アバターメニュー",
+                ))
                 .category("VRM Avatar")
                 .context(KeyConflictContext::InGame),
         );
         r.register_key_mapping(
             KeyRegistration::new(KEY_WHEEL_ID, "key.keyboard.v")
-                .label("VRM 表情/動作輪盤 (長按)")
+                .label(i18n::tr(
+                    "VRM Expression/Emote Wheel (Hold)",
+                    "VRM 表情/動作輪盤 (長按)",
+                    "VRM 表情/动作轮盘 (长按)",
+                    "VRM 表情/エモートホイール (長押し)",
+                ))
                 .category("VRM Avatar")
                 .context(KeyConflictContext::InGame),
         );
@@ -156,6 +167,8 @@ impl Hooks for VrmAvatarMod {
         event.commands.push(Command::new("vrm items"));
         event.commands.push(Command::new("vrm reload"));
         event.commands.push(Command::new("vrm open"));
+        event.commands.push(Command::new("vrm lang"));
+        event.commands.push(Command::new("vrm lang <lang:word>"));
         event.commands.push(Command::new("vrm anim"));
         event.commands.push(Command::new("vrm anim list"));
         event.commands.push(Command::new("vrm anim status"));
@@ -218,27 +231,57 @@ impl Hooks for VrmAvatarMod {
             "toggle" => {
                 let on = render_bridge::toggle_enabled();
                 let msg = if on {
-                    "§a[VRM] 已開啟 3D 角色渲染 (按 F5 切換第三人稱查看)"
+                    i18n::tr(
+                        "§a[VRM] 3D avatar rendering enabled (press F5 for third-person view)",
+                        "§a[VRM] 已開啟 3D 角色渲染 (按 F5 切換第三人稱查看)",
+                        "§a[VRM] 已开启 3D 角色渲染 (按 F5 切换第三人称查看)",
+                        "§a[VRM] 3Dアバター描画を有効化 (F5で三人称視点に切替)",
+                    )
                 } else {
-                    "§e[VRM] 已關閉 3D 角色渲染 (恢復原版史蒂夫)"
+                    i18n::tr(
+                        "§e[VRM] 3D avatar rendering disabled (restored vanilla player)",
+                        "§e[VRM] 已關閉 3D 角色渲染 (恢復原版史蒂夫)",
+                        "§e[VRM] 已关闭 3D 角色渲染 (恢复原版史蒂夫)",
+                        "§e[VRM] 3Dアバター描画を無効化 (バニラモデルに戻しました)",
+                    )
                 };
                 let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
             }
             "physics" => {
                 let on = render_bridge::toggle_physics();
                 let msg = if on {
-                    "§a[VRM] 已開啟 SpringBone 物理擺動"
+                    i18n::tr(
+                        "§a[VRM] SpringBone physics enabled",
+                        "§a[VRM] 已開啟 SpringBone 物理擺動",
+                        "§a[VRM] 已开启 SpringBone 物理摆动",
+                        "§a[VRM] SpringBone 物理演算を有効化",
+                    )
                 } else {
-                    "§e[VRM] 已關閉 SpringBone 物理擺動"
+                    i18n::tr(
+                        "§e[VRM] SpringBone physics disabled",
+                        "§e[VRM] 已關閉 SpringBone 物理擺動",
+                        "§e[VRM] 已关闭 SpringBone 物理摆动",
+                        "§e[VRM] SpringBone 物理演算を無効化",
+                    )
                 };
                 let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
             }
             "items" => {
                 let on = render_bridge::toggle_items();
                 let msg = if on {
-                    "§a[VRM] 已開啟第三人稱 VRM 手骨 3D 手持物品顯示"
+                    i18n::tr(
+                        "§a[VRM] Third-person VRM hand 3D held items enabled",
+                        "§a[VRM] 已開啟第三人稱 VRM 手骨 3D 手持物品顯示",
+                        "§a[VRM] 已开启第三人称 VRM 手骨 3D 手持物品显示",
+                        "§a[VRM] 三人称 VRM 手ボーン 3D 手持ちアイテム表示を有効化",
+                    )
                 } else {
-                    "§e[VRM] 已關閉第三人稱手持物品顯示 (純空手模式)"
+                    i18n::tr(
+                        "§e[VRM] Third-person held items hidden (bare-hand mode)",
+                        "§e[VRM] 已關閉第三人稱手持物品顯示 (純空手模式)",
+                        "§e[VRM] 已关闭第三人称手持物品显示 (纯空手模式)",
+                        "§e[VRM] 三人称の手持ちアイテム表示を無効化 (素手モード)",
+                    )
                 };
                 let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
             }
@@ -247,21 +290,119 @@ impl Hooks for VrmAvatarMod {
                     let _ = host.chat_line(Text::literal(format!("§a[VRM] {msg}")));
                 }
                 Err(err) => {
-                    let _ = host.chat_line(Text::literal(format!("§c[VRM] 重載失敗: {err}")));
+                    let prefix = i18n::tr(
+                        "§c[VRM] Reload failed",
+                        "§c[VRM] 重載失敗",
+                        "§c[VRM] 重载失败",
+                        "§c[VRM] 再読込に失敗",
+                    );
+                    let _ = host.chat_line(Text::literal(format!("{prefix}: {err}")));
                 }
             },
             "open" => match render_bridge::open_avatar_dir() {
                 Ok(()) => {
                     let dir = render_bridge::avatar_dir_path();
+                    let prefix = i18n::tr(
+                        "§a[VRM] Opened avatar folder",
+                        "§a[VRM] 已開啟角色資料夾",
+                        "§a[VRM] 已打开角色文件夹",
+                        "§a[VRM] アバターフォルダを開きました",
+                    );
                     let _ = host.chat_line_tagged(
                         "vrm_status",
-                        Text::literal(format!("§a[VRM] 已開啟角色資料夾: {}", dir.display())),
+                        Text::literal(format!("{prefix}: {}", dir.display())),
                     );
                 }
                 Err(err) => {
                     let _ = host.chat_line(Text::literal(format!("§c[VRM] {err}")));
                 }
             },
+            "lang" => {
+                if arg.is_empty() {
+                    let cur = i18n::current_lang();
+                    let msg = match cur {
+                        i18n::Lang::En => format!(
+                            "§b[VRM] Current language: §f{} ({}) §7| Usage: /vrm lang <en|zh_tw|zh_cn|ja|auto>",
+                            cur.display_name(),
+                            cur.code()
+                        ),
+                        i18n::Lang::ZhTw => format!(
+                            "§b[VRM] 目前語言: §f{} ({}) §7| 用法: /vrm lang <en|zh_tw|zh_cn|ja|auto>",
+                            cur.display_name(),
+                            cur.code()
+                        ),
+                        i18n::Lang::ZhCn => format!(
+                            "§b[VRM] 当前语言: §f{} ({}) §7| 用法: /vrm lang <en|zh_tw|zh_cn|ja|auto>",
+                            cur.display_name(),
+                            cur.code()
+                        ),
+                        i18n::Lang::Ja => format!(
+                            "§b[VRM] 現在の言語: §f{} ({}) §7| 使い方: /vrm lang <en|zh_tw|zh_cn|ja|auto>",
+                            cur.display_name(),
+                            cur.code()
+                        ),
+                    };
+                    let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
+                } else if arg.eq_ignore_ascii_case("auto") {
+                    let detected = i18n::set_lang_auto();
+                    let msg = match detected {
+                        i18n::Lang::En => format!(
+                            "§a[VRM] Language set to auto (detected: {} [{}])",
+                            detected.display_name(),
+                            detected.code()
+                        ),
+                        i18n::Lang::ZhTw => format!(
+                            "§a[VRM] 已恢復自動偵測語言 (目前: {} [{}])",
+                            detected.display_name(),
+                            detected.code()
+                        ),
+                        i18n::Lang::ZhCn => format!(
+                            "§a[VRM] 已恢复自动检测语言 (当前: {} [{}])",
+                            detected.display_name(),
+                            detected.code()
+                        ),
+                        i18n::Lang::Ja => format!(
+                            "§a[VRM] 言語を自動検出に戻しました (現在: {} [{}])",
+                            detected.display_name(),
+                            detected.code()
+                        ),
+                    };
+                    let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
+                } else if let Some(lang) = i18n::Lang::from_code(arg) {
+                    i18n::set_lang(lang);
+                    let msg = match lang {
+                        i18n::Lang::En => format!(
+                            "§a[VRM] Language switched to {} ({})",
+                            lang.display_name(),
+                            lang.code()
+                        ),
+                        i18n::Lang::ZhTw => format!(
+                            "§a[VRM] 已切換語言為 {} ({})",
+                            lang.display_name(),
+                            lang.code()
+                        ),
+                        i18n::Lang::ZhCn => format!(
+                            "§a[VRM] 已切换语言为 {} ({})",
+                            lang.display_name(),
+                            lang.code()
+                        ),
+                        i18n::Lang::Ja => format!(
+                            "§a[VRM] 言語を {} ({}) に切り替えました",
+                            lang.display_name(),
+                            lang.code()
+                        ),
+                    };
+                    let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
+                } else {
+                    let msg = i18n::tr(
+                        "§e[VRM] Usage: /vrm lang <en|zh_tw|zh_cn|ja|auto>",
+                        "§e[VRM] 用法: /vrm lang <en|zh_tw|zh_cn|ja|auto>",
+                        "§e[VRM] 用法: /vrm lang <en|zh_tw|zh_cn|ja|auto>",
+                        "§e[VRM] 使い方: /vrm lang <en|zh_tw|zh_cn|ja|auto>",
+                    );
+                    let _ = host.chat_line(Text::literal(msg));
+                }
+            }
             "anim" => {
                 let (anim_sub, anim_rest) = match arg.split_once(' ') {
                     Some((s, r)) => (s.trim(), r.trim()),
@@ -281,9 +422,19 @@ impl Hooks for VrmAvatarMod {
                     "toggle" => {
                         let on = render_bridge::toggle_anim();
                         let msg = if on {
-                            "§a[VRM] 已開啟 glTF/VRMA 關鍵幀動畫 (無動畫時自動退回程序姿勢)"
+                            i18n::tr(
+                                "§a[VRM] glTF/VRMA keyframe animation enabled (falls back to procedural when unbound)",
+                                "§a[VRM] 已開啟 glTF/VRMA 關鍵幀動畫 (無動畫時自動退回程序姿勢)",
+                                "§a[VRM] 已开启 glTF/VRMA 关键帧动画 (无动画时自动退回程序姿势)",
+                                "§a[VRM] glTF/VRMA キーフレーム動作を有効化 (未割当時は自動プロシージャル)",
+                            )
                         } else {
-                            "§e[VRM] 已關閉 glTF/VRMA 關鍵幀動畫 (強制使用程序姿勢)"
+                            i18n::tr(
+                                "§e[VRM] glTF/VRMA keyframe animation disabled (procedural pose only)",
+                                "§e[VRM] 已關閉 glTF/VRMA 關鍵幀動畫 (強制使用程序姿勢)",
+                                "§e[VRM] 已关闭 glTF/VRMA 关键帧动画 (强制使用程序姿势)",
+                                "§e[VRM] glTF/VRMA キーフレーム動作を無効化 (プロシージャル姿勢のみ)",
+                            )
                         };
                         let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
                     }
@@ -301,9 +452,12 @@ impl Hooks for VrmAvatarMod {
                     "play" => {
                         let tokens: Vec<&str> = anim_rest.split_whitespace().collect();
                         if tokens.is_empty() {
-                            let _ = host.chat_line(Text::literal(
+                            let _ = host.chat_line(Text::literal(i18n::tr(
+                                "§e[VRM] Usage: /vrm anim play <query> [loop|once] [speed]",
                                 "§e[VRM] 用法: /vrm anim play <檔名關鍵字> [loop|once] [速度]",
-                            ));
+                                "§e[VRM] 用法: /vrm anim play <文件名关键字> [loop|once] [速度]",
+                                "§e[VRM] 使い方: /vrm anim play <キーワード> [loop|once] [速度]",
+                            )));
                         } else {
                             let mut looping = true;
                             let mut speed = 1.0f32;
@@ -357,9 +511,12 @@ impl Hooks for VrmAvatarMod {
                                 }
                             }
                         } else {
-                            let _ = host.chat_line(Text::literal(
+                            let _ = host.chat_line(Text::literal(i18n::tr(
+                                "§e[VRM] Usage: /vrm anim bind <state> <query|procedural>",
                                 "§e[VRM] 用法: /vrm anim bind <狀態名> <檔名關鍵字|procedural>",
-                            ));
+                                "§e[VRM] 用法: /vrm anim bind <状态名> <文件名关键字|procedural>",
+                                "§e[VRM] 使い方: /vrm anim bind <状態名> <キーワード|procedural>",
+                            )));
                         }
                     }
                     "pack" => match render_bridge::anim_pack_command(anim_rest) {
@@ -373,9 +530,12 @@ impl Hooks for VrmAvatarMod {
                         }
                     },
                     _ => {
-                        let _ = host.chat_line(Text::literal(
+                        let _ = host.chat_line(Text::literal(i18n::tr(
+                            "§e[VRM] Usage: /vrm anim [list|status|play|stop|bind|pack|toggle|reload]",
                             "§e[VRM] 用法: /vrm anim [list|status|play|stop|bind|pack|toggle|reload]",
-                        ));
+                            "§e[VRM] 用法: /vrm anim [list|status|play|stop|bind|pack|toggle|reload]",
+                            "§e[VRM] 使い方: /vrm anim [list|status|play|stop|bind|pack|toggle|reload]",
+                        )));
                     }
                 }
             }
@@ -396,7 +556,13 @@ impl Hooks for VrmAvatarMod {
                     let msg = match state_str.as_str() {
                         "on" | "true" | "1" => format!("§a[VRM] {}", render_bridge::set_expression_auto(true)),
                         "off" | "false" | "0" => format!("§e[VRM] {}", render_bridge::set_expression_auto(false)),
-                        _ => "§e[VRM] 用法: /vrm expr auto <on|off>".to_owned(),
+                        _ => i18n::tr(
+                            "§e[VRM] Usage: /vrm expr auto <on|off>",
+                            "§e[VRM] 用法: /vrm expr auto <on|off>",
+                            "§e[VRM] 用法: /vrm expr auto <on|off>",
+                            "§e[VRM] 使い方: /vrm expr auto <on|off>",
+                        )
+                        .to_owned(),
                     };
                     let _ = host.chat_line_tagged("vrm_status", Text::literal(msg));
                 } else {
@@ -440,7 +606,13 @@ impl Hooks for VrmAvatarMod {
                 } else if let Ok(v) = arg.parse::<f32>() {
                     render_bridge::set_scale(v)
                 } else {
-                    "請輸入有效數字，例如 /vrm scale 1.0 或 /vrm scale auto".to_owned()
+                    i18n::tr(
+                        "Enter a valid number, e.g. /vrm scale 1.0 or /vrm scale auto",
+                        "請輸入有效數字，例如 /vrm scale 1.0 或 /vrm scale auto",
+                        "请输入有效数字，例如 /vrm scale 1.0 或 /vrm scale auto",
+                        "有効な数値を入力してください (例: /vrm scale 1.0 または /vrm scale auto)",
+                    )
+                    .to_owned()
                 };
                 let _ = host.chat_line_tagged("vrm_status", Text::literal(format!("§b[VRM] {msg}")));
             }
@@ -450,7 +622,13 @@ impl Hooks for VrmAvatarMod {
                 } else if let Ok(v) = arg.parse::<f32>() {
                     render_bridge::set_head_scale(v)
                 } else {
-                    "請輸入有效數字，例如 /vrm headscale 1.2 或 /vrm headscale reset".to_owned()
+                    i18n::tr(
+                        "Enter a valid number, e.g. /vrm headscale 1.2 or /vrm headscale reset",
+                        "請輸入有效數字，例如 /vrm headscale 1.2 或 /vrm headscale reset",
+                        "请输入有效数字，例如 /vrm headscale 1.2 或 /vrm headscale reset",
+                        "有効な数値を入力してください (例: /vrm headscale 1.2 または /vrm headscale reset)",
+                    )
+                    .to_owned()
                 };
                 let _ = host.chat_line_tagged("vrm_status", Text::literal(format!("§b[VRM] {msg}")));
             }
@@ -463,11 +641,22 @@ impl Hooks for VrmAvatarMod {
                     if let Ok(v) = val_str.trim().parse::<f32>() {
                         render_bridge::set_spring_param(param.trim(), v)
                     } else {
-                        "請輸入有效數字，例如 /vrm spring stiffness 0.8".to_owned()
+                        i18n::tr(
+                            "Enter a valid number, e.g. /vrm spring stiffness 0.8",
+                            "請輸入有效數字，例如 /vrm spring stiffness 0.8",
+                            "请输入有效数字，例如 /vrm spring stiffness 0.8",
+                            "有効な数値を入力してください (例: /vrm spring stiffness 0.8)",
+                        )
+                        .to_owned()
                     }
                 } else {
-                    "用法: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> 或 /vrm spring reset"
-                        .to_owned()
+                    i18n::tr(
+                        "Usage: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> or /vrm spring reset",
+                        "用法: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> 或 /vrm spring reset",
+                        "用法: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> 或 /vrm spring reset",
+                        "使い方: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> または /vrm spring reset",
+                    )
+                    .to_owned()
                 };
                 let _ = host.chat_line_tagged("vrm_status", Text::literal(format!("§b[VRM] {msg}")));
             }
@@ -476,13 +665,22 @@ impl Hooks for VrmAvatarMod {
                     let _ = host.chat_line(Text::literal(format!("§a[VRM] {msg}")));
                 }
                 Err(err) => {
-                    let _ = host.chat_line(Text::literal(format!("§c[VRM] 載入失敗: {err}")));
+                    let prefix = i18n::tr(
+                        "§c[VRM] Load failed",
+                        "§c[VRM] 載入失敗",
+                        "§c[VRM] 加载失败",
+                        "§c[VRM] 読込に失敗",
+                    );
+                    let _ = host.chat_line(Text::literal(format!("{prefix}: {err}")));
                 }
             },
             _ => {
-                let _ = host.chat_line(Text::literal(
+                let _ = host.chat_line(Text::literal(i18n::tr(
+                    "§e[VRM] Unknown subcommand. Type §f/vrm info §efor usage",
                     "§e[VRM] 未知子指令，輸入 §f/vrm info §e查看用法",
-                ));
+                    "§e[VRM] 未知子命令，输入 §f/vrm info §e查看用法",
+                    "§e[VRM] 不明なサブコマンドです。§f/vrm info §eで使い方を確認してください",
+                )));
             }
         }
 

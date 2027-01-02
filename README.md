@@ -14,7 +14,7 @@
 ### MToon Cel-Shading & Lighting
 ![MToon Cel-Shading Showcase](docs/images/showcase-rendering.png)
 
-### In-Game Avatar Menu (`K`)
+### In-Game Avatar Menu (`Y`)
 ![In-Game Avatar Menu](docs/images/showcase-ui.png)
 
 ### Third-Person 3D Held Items & Poses
@@ -41,7 +41,7 @@
 - **Upper-Body Layered Attack Blending**: Attacking or mining while running, jumping, or swimming preserves smooth lower-body locomotion while seamlessly blending upper-body swing animations (compatible with both procedural poses and external `.vrma` clips).
 
 ### 4. Creator Ecosystem & Zero-Friction UI
-- **Visual Avatar Menu (`K`)**: Paginated avatar pack cards that automatically extract embedded `.vrm` thumbnails or pack `preview.png`, with instant toggles (render / physics / animations / auto-scale) and scale fine-tuning.
+- **Visual Avatar Menu (`Y`)**: Paginated avatar pack cards that automatically extract embedded `.vrm` thumbnails or pack `preview.png`, with instant toggles (render / physics / animations / auto-scale) and scale fine-tuning.
 - **Expression & Emote Radial Wheel (Hold `V`)**: 8-sector radial menu applied on release; switch between Expressions and Emotes via mouse wheel or right-click, with exclusive expression selection and loop/once emote playback.
 - **Drag-and-Drop Import**: Drag `.vrm`, `.glb`, `.vrma`, or entire avatar pack folders directly into the game window to auto-organize and switch immediately.
 - **3-Tier Animation Fallback**: Every motion state resolves strictly in order: **Pack-specific animation → Global `.vrma` animation pack → Built-in procedural fallback**, so any model works out of the box.
@@ -61,12 +61,12 @@ This is a standalone Horizon Native Mod built with a pure Rust `std` dependency 
 > **Tip**: Launch the game through Horizon Launcher, enter a world, and press **`F5`** to switch to third-person view.
 
 ### 2. Adding Avatars & Animations
-- **Easiest way**: Press **`K`** in-game to open the Avatar Menu, then **drag and drop** `.vrm`, `.glb`, `.vrma`, or avatar pack folders straight into the game window.
+- **Easiest way**: Press **`Y`** in-game to open the Avatar Menu, then **drag and drop** `.vrm`, `.glb`, `.vrma`, or avatar pack folders straight into the game window.
 - **Manual paths (Windows)**:
   - Avatars / Packs: `%APPDATA%\Horizon\vrm-avatars\`
   - Global `.vrma` Animations: `%APPDATA%\Horizon\vrm-animations\`
 - **Default Keybinds** *(customizable under Options → Controls → VRM Avatar)*:
-  - **`K`**: Open / close the visual Avatar Menu
+  - **`Y`**: Open / close the visual Avatar Menu
   - **Hold `V`**: Open the Expression / Emote Radial Wheel (right-click or use the top tab to switch between Expressions and Emotes)
 
 ---

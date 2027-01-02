@@ -13,6 +13,7 @@ use crate::avatar_pack::{
 };
 use crate::expression::ExpressionController;
 use crate::gltf_anim::{AnimController, AnimState, VrmaLibrary};
+use crate::i18n::{self, Lang};
 use crate::math::{Mat4, Quat, Vec3};
 use crate::spring_bone::{SpringBoneState, SpringConfig};
 use crate::vrm::{
@@ -855,112 +856,207 @@ pub fn toggle_physics() -> bool {
     s.physics_enabled
 }
 
+fn lock_err_msg() -> String {
+    i18n::tr(
+        "Failed to lock state",
+        "狀態鎖定失敗",
+        "状态锁定失败",
+        "状態のロックに失敗",
+    )
+    .to_owned()
+}
+
 pub fn set_scale(scale: f32) -> String {
     let Ok(mut s) = state().lock() else {
-        return "狀態鎖定失敗".to_owned();
+        return lock_err_msg();
     };
     if !scale.is_finite() || !(0.1..=10.0).contains(&scale) {
-        return "縮放比例需在 0.1 ~ 10.0 之間 (輸入 auto 可重設)".to_owned();
+        return i18n::tr(
+            "Scale must be between 0.1 and 10.0 (use 'auto' to reset)",
+            "縮放比例需在 0.1 ~ 10.0 之間 (輸入 auto 可重設)",
+            "缩放比例需在 0.1 ~ 10.0 之间 (输入 auto 可重置)",
+            "縮尺は 0.1 ~ 10.0 の範囲で指定してください (auto でリセット)",
+        )
+        .to_owned();
     }
     s.scale_override = Some(scale);
-    format!("已設定縮放比例為 {scale:.2}")
+    match i18n::current_lang() {
+        Lang::En => format!("Scale set to {scale:.2}"),
+        Lang::ZhTw => format!("已設定縮放比例為 {scale:.2}"),
+        Lang::ZhCn => format!("已设置缩放比例为 {scale:.2}"),
+        Lang::Ja => format!("縮尺を {scale:.2} に設定しました"),
+    }
 }
 
 pub fn reset_scale() -> String {
     let Ok(mut s) = state().lock() else {
-        return "狀態鎖定失敗".to_owned();
+        return lock_err_msg();
     };
     s.scale_override = None;
-    format!("已恢復自動縮放 (依模型高度 {:.2}m)", s.model.height_meters)
+    let h = s.model.height_meters;
+    match i18n::current_lang() {
+        Lang::En => format!("Restored auto scale (model height {h:.2}m)"),
+        Lang::ZhTw => format!("已恢復自動縮放 (依模型高度 {h:.2}m)"),
+        Lang::ZhCn => format!("已恢复自动缩放 (依模型高度 {h:.2}m)"),
+        Lang::Ja => format!("自動縮尺に戻しました (モデル身長 {h:.2}m)"),
+    }
 }
 
 pub fn set_spring_param(param: &str, value: f32) -> String {
     let Ok(mut s) = state().lock() else {
-        return "狀態鎖定失敗".to_owned();
+        return lock_err_msg();
     };
     if !value.is_finite() || !(0.0..=3.0).contains(&value) {
-        return "SpringBone 參數倍率需在 0.0 ~ 3.0 之間".to_owned();
+        return i18n::tr(
+            "SpringBone multiplier must be between 0.0 and 3.0",
+            "SpringBone 參數倍率需在 0.0 ~ 3.0 之間",
+            "SpringBone 参数倍率需在 0.0 ~ 3.0 之间",
+            "SpringBone 倍率は 0.0 ~ 3.0 の範囲で指定してください",
+        )
+        .to_owned();
     }
-    match param.to_ascii_lowercase().as_str() {
-        "stiffness" => {
-            s.spring_config.stiffness_scale = value;
-            format!("已設定 SpringBone stiffness 倍率為 {value:.2}")
+    let key = param.to_ascii_lowercase();
+    match key.as_str() {
+        "stiffness" => s.spring_config.stiffness_scale = value,
+        "drag" => s.spring_config.drag_scale = value,
+        "gravity" => s.spring_config.gravity_scale = value,
+        "wind" => s.spring_config.wind_scale = value,
+        _ => {
+            return i18n::tr(
+                "Usage: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> or /vrm spring reset",
+                "用法: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> 或 /vrm spring reset",
+                "用法: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> 或 /vrm spring reset",
+                "使い方: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> または /vrm spring reset",
+            )
+            .to_owned();
         }
-        "drag" => {
-            s.spring_config.drag_scale = value;
-            format!("已設定 SpringBone drag 倍率為 {value:.2}")
-        }
-        "gravity" => {
-            s.spring_config.gravity_scale = value;
-            format!("已設定 SpringBone gravity 倍率為 {value:.2}")
-        }
-        "wind" => {
-            s.spring_config.wind_scale = value;
-            format!("已設定 SpringBone wind 倍率為 {value:.2}")
-        }
-        _ => "用法: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> 或 /vrm spring reset".to_owned(),
+    }
+    match i18n::current_lang() {
+        Lang::En => format!("SpringBone {key} multiplier set to {value:.2}"),
+        Lang::ZhTw => format!("已設定 SpringBone {key} 倍率為 {value:.2}"),
+        Lang::ZhCn => format!("已设置 SpringBone {key} 倍率为 {value:.2}"),
+        Lang::Ja => format!("SpringBone {key} 倍率を {value:.2} に設定しました"),
     }
 }
 
 pub fn reset_spring_config() -> String {
     let Ok(mut s) = state().lock() else {
-        return "狀態鎖定失敗".to_owned();
+        return lock_err_msg();
     };
     s.spring_config = SpringConfig::default();
     s.springs.reset();
-    "已重設 SpringBone 參數倍率 (stiffness/drag/gravity/wind = 1.00)".to_owned()
+    i18n::tr(
+        "Reset SpringBone multipliers (stiffness/drag/gravity/wind = 1.00)",
+        "已重設 SpringBone 參數倍率 (stiffness/drag/gravity/wind = 1.00)",
+        "已重置 SpringBone 参数倍率 (stiffness/drag/gravity/wind = 1.00)",
+        "SpringBone 倍率をリセットしました (stiffness/drag/gravity/wind = 1.00)",
+    )
+    .to_owned()
 }
 
 pub fn spring_status() -> String {
     let Ok(s) = state().lock() else {
-        return "狀態鎖定失敗".to_owned();
+        return lock_err_msg();
     };
     let cfg = s.spring_config;
-    format!(
-        "SpringBone 倍率: stiffness={:.2} | drag={:.2} | gravity={:.2} | wind={:.2} (用法: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> | reset)",
-        cfg.stiffness_scale, cfg.drag_scale, cfg.gravity_scale, cfg.wind_scale
-    )
+    match i18n::current_lang() {
+        Lang::En => format!(
+            "SpringBone multipliers: stiffness={:.2} | drag={:.2} | gravity={:.2} | wind={:.2} (Usage: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> | reset)",
+            cfg.stiffness_scale, cfg.drag_scale, cfg.gravity_scale, cfg.wind_scale
+        ),
+        Lang::ZhTw => format!(
+            "SpringBone 倍率: stiffness={:.2} | drag={:.2} | gravity={:.2} | wind={:.2} (用法: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> | reset)",
+            cfg.stiffness_scale, cfg.drag_scale, cfg.gravity_scale, cfg.wind_scale
+        ),
+        Lang::ZhCn => format!(
+            "SpringBone 倍率: stiffness={:.2} | drag={:.2} | gravity={:.2} | wind={:.2} (用法: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> | reset)",
+            cfg.stiffness_scale, cfg.drag_scale, cfg.gravity_scale, cfg.wind_scale
+        ),
+        Lang::Ja => format!(
+            "SpringBone 倍率: stiffness={:.2} | drag={:.2} | gravity={:.2} | wind={:.2} (使い方: /vrm spring stiffness|drag|gravity|wind <0.0~3.0> | reset)",
+            cfg.stiffness_scale, cfg.drag_scale, cfg.gravity_scale, cfg.wind_scale
+        ),
+    }
 }
 
 pub fn set_head_scale(scale: f32) -> String {
     let Ok(mut s) = state().lock() else {
-        return "狀態鎖定失敗".to_owned();
+        return lock_err_msg();
     };
     if !scale.is_finite() || !(0.5..=2.0).contains(&scale) {
-        return "頭部縮放倍率需在 0.5 ~ 2.0 之間 (輸入 reset 或 auto 可恢復 1.0)".to_owned();
+        return i18n::tr(
+            "Head scale must be between 0.5 and 2.0 (use 'reset' or 'auto' for 1.0)",
+            "頭部縮放倍率需在 0.5 ~ 2.0 之間 (輸入 reset 或 auto 可恢復 1.0)",
+            "头部缩放倍率需在 0.5 ~ 2.0 之间 (输入 reset 或 auto 可恢复 1.0)",
+            "頭部縮尺は 0.5 ~ 2.0 の範囲で指定してください (reset/auto で 1.0)",
+        )
+        .to_owned();
     }
     s.head_scale = scale;
     s.springs.reset();
-    format!("已設定頭部縮放倍率為 {scale:.2}")
+    match i18n::current_lang() {
+        Lang::En => format!("Head scale set to {scale:.2}"),
+        Lang::ZhTw => format!("已設定頭部縮放倍率為 {scale:.2}"),
+        Lang::ZhCn => format!("已设置头部缩放倍率为 {scale:.2}"),
+        Lang::Ja => format!("頭部縮尺を {scale:.2} に設定しました"),
+    }
 }
 
 pub fn reset_head_scale() -> String {
     let Ok(mut s) = state().lock() else {
-        return "狀態鎖定失敗".to_owned();
+        return lock_err_msg();
     };
     s.head_scale = 1.0;
     s.springs.reset();
-    "已恢復頭部縮放倍率為 1.00".to_owned()
+    i18n::tr(
+        "Head scale reset to 1.00",
+        "已恢復頭部縮放倍率為 1.00",
+        "已恢复头部缩放倍率为 1.00",
+        "頭部縮尺を 1.00 に戻しました",
+    )
+    .to_owned()
 }
 
 pub fn list_models() -> Vec<String> {
     let Ok(s) = state().lock() else {
-        return vec!["狀態鎖定失敗".to_owned()];
+        return vec![lock_err_msg()];
     };
+    let lang = i18n::current_lang();
     let entries = scan_avatar_entries(&s.avatar_dir);
-    let mut lines = vec![format!("模型資料夾: {}", s.avatar_dir.display())];
+    let active_tag = i18n::tr(" §a[Active]", " §a[使用中]", " §a[使用中]", " §a[使用中]");
+    let mut lines = vec![format!(
+        "{}: {}",
+        i18n::tr("Avatar folder", "模型資料夾", "模型文件夹", "アバターフォルダ"),
+        s.avatar_dir.display()
+    )];
     let builtin_mark = if s.model_source == "builtin:procedural" {
-        " §a[使用中]"
+        active_tag
     } else {
         ""
     };
-    lines.push(format!("• builtin (內建測試裙擺角色){builtin_mark}"));
+    lines.push(format!(
+        "• builtin ({}){builtin_mark}",
+        i18n::tr(
+            "Built-in skirt test avatar",
+            "內建測試裙擺角色",
+            "内置测试裙摆角色",
+            "内蔵スカートテスト用アバター",
+        )
+    ));
     if entries.is_empty() {
-        lines.push("  (資料夾目前沒有 .vrm / .glb 檔案或角色包資料夾)".to_owned());
+        lines.push(
+            i18n::tr(
+                "  (No .vrm / .glb files or avatar pack folders found)",
+                "  (資料夾目前沒有 .vrm / .glb 檔案或角色包資料夾)",
+                "  (文件夹目前没有 .vrm / .glb 文件或角色包文件夹)",
+                "  (.vrm / .glb ファイルまたはアバターパックがありません)",
+            )
+            .to_owned(),
+        );
     } else {
         for entry in entries {
             let mark = if entry.load_key() == s.model_source {
-                " §a[使用中]"
+                active_tag
             } else {
                 ""
             };
@@ -981,8 +1077,14 @@ pub fn list_models() -> Vec<String> {
                     } else {
                         String::new()
                     };
+                    let anim_part = match lang {
+                        Lang::En => format!("{anim_count} pack anims"),
+                        Lang::ZhTw => format!("{anim_count} 專屬動作"),
+                        Lang::ZhCn => format!("{anim_count} 专属动作"),
+                        Lang::Ja => format!("専用動作 {anim_count}件"),
+                    };
                     lines.push(format!(
-                        "• §e[Pack] §f{}{}{author_part} §7({anim_count} 專屬動作){mark}",
+                        "• §e[Pack] §f{}{}{author_part} §7({anim_part}){mark}",
                         meta.name, id_hint
                     ));
                 }
@@ -995,9 +1097,15 @@ pub fn list_models() -> Vec<String> {
 pub fn load_model(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err("請指定檔名或角色包 ID，例如 /vrm load builtin 或 /vrm load <pack_id>".to_owned());
+        return Err(i18n::tr(
+            "Specify a filename or pack ID, e.g. /vrm load builtin or /vrm load <pack_id>",
+            "請指定檔名或角色包 ID，例如 /vrm load builtin 或 /vrm load <pack_id>",
+            "请指定文件名或角色包 ID，例如 /vrm load builtin 或 /vrm load <pack_id>",
+            "ファイル名またはパックIDを指定してください (例: /vrm load builtin)",
+        )
+        .to_owned());
     }
-    let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
+    let mut s = state().lock().map_err(|_| lock_err_msg())?;
     if trimmed.eq_ignore_ascii_case("builtin") {
         s.model = build_procedural_test_avatar();
         s.model_source = "builtin:procedural".to_owned();
@@ -1028,11 +1136,23 @@ pub fn load_model(name: &str) -> Result<String, String> {
         anim_ctrl.rebuild(model, pack_vrma_lib, global_vrma_lib);
         morph_state.rebuild(model);
         expr_ctrl.rebuild(model);
-        return Ok("已切換回內建測試裙擺角色 (已重置角色參數)".to_owned());
+        return Ok(i18n::tr(
+            "Switched to built-in test avatar (parameters reset)",
+            "已切換回內建測試裙擺角色 (已重置角色參數)",
+            "已切换回内置测试裙摆角色 (已重置角色参数)",
+            "内蔵テストアバターに切り替えました (パラメータをリセット)",
+        )
+        .to_owned());
     }
     // Prevent path traversal outside vrm-avatars/
     if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
-        return Err("只允許載入 vrm-avatars 資料夾內的檔名或角色包名稱".to_owned());
+        return Err(i18n::tr(
+            "Only filenames or pack names inside vrm-avatars are allowed",
+            "只允許載入 vrm-avatars 資料夾內的檔名或角色包名稱",
+            "只允许加载 vrm-avatars 文件夹内的文件名或角色包名称",
+            "vrm-avatars フォルダ内のファイル名またはパック名のみ指定できます",
+        )
+        .to_owned());
     }
 
     let entries = scan_avatar_entries(&s.avatar_dir);
@@ -1056,9 +1176,20 @@ pub fn load_model(name: &str) -> Result<String, String> {
         // Fallback direct file lookup for any valid file not caught above.
         let path = s.avatar_dir.join(trimmed);
         if path.is_dir() {
-            return Err(format!(
-                "資料夾 '{trimmed}' 內找不到 .vrm / .glb 模型檔 (請確認模型已放入資料夾，設定檔名需為 pack.json)"
-            ));
+            return Err(match i18n::current_lang() {
+                Lang::En => format!(
+                    "No .vrm / .glb model found in folder '{trimmed}' (place a model inside; optional metadata file is pack.json)"
+                ),
+                Lang::ZhTw => format!(
+                    "資料夾 '{trimmed}' 內找不到 .vrm / .glb 模型檔 (請確認模型已放入資料夾，設定檔名需為 pack.json)"
+                ),
+                Lang::ZhCn => format!(
+                    "文件夹 '{trimmed}' 内找不到 .vrm / .glb 模型文件 (请确认模型已放入文件夹，配置文件名需为 pack.json)"
+                ),
+                Lang::Ja => format!(
+                    "フォルダ '{trimmed}' 内に .vrm / .glb モデルが見つかりません (設定ファイル名は pack.json)"
+                ),
+            });
         }
         let model = load_vrm_file(&path)?;
         LoadedAvatar {
@@ -1071,32 +1202,94 @@ pub fn load_model(name: &str) -> Result<String, String> {
         }
     };
 
+    let lang = i18n::current_lang();
     let info = if let Some(meta) = &loaded.pack_meta {
         let author_part = meta
             .author
             .as_deref()
             .map(|a| format!(" by {a}"))
             .unwrap_or_default();
-        format!(
-            "已載入角色包 [Pack] {}{author_part} ({:?}, {} 網格, {} 專屬VRMA, {} 內嵌動畫, {} SpringBone 鏈, {} 表情)",
-            meta.name,
-            loaded.model.version,
-            loaded.model.meshes.len(),
-            loaded.pack_vrma.clips.len(),
-            loaded.model.animations.len(),
-            loaded.model.spring_chains.len(),
-            loaded.model.expressions.len()
-        )
+        match lang {
+            Lang::En => format!(
+                "Loaded [Pack] {}{author_part} ({:?}, {} meshes, {} pack VRMA, {} embedded anims, {} SpringBone chains, {} exprs)",
+                meta.name,
+                loaded.model.version,
+                loaded.model.meshes.len(),
+                loaded.pack_vrma.clips.len(),
+                loaded.model.animations.len(),
+                loaded.model.spring_chains.len(),
+                loaded.model.expressions.len()
+            ),
+            Lang::ZhTw => format!(
+                "已載入角色包 [Pack] {}{author_part} ({:?}, {} 網格, {} 專屬VRMA, {} 內嵌動畫, {} SpringBone 鏈, {} 表情)",
+                meta.name,
+                loaded.model.version,
+                loaded.model.meshes.len(),
+                loaded.pack_vrma.clips.len(),
+                loaded.model.animations.len(),
+                loaded.model.spring_chains.len(),
+                loaded.model.expressions.len()
+            ),
+            Lang::ZhCn => format!(
+                "已加载角色包 [Pack] {}{author_part} ({:?}, {} 网格, {} 专属VRMA, {} 内嵌动画, {} SpringBone 链, {} 表情)",
+                meta.name,
+                loaded.model.version,
+                loaded.model.meshes.len(),
+                loaded.pack_vrma.clips.len(),
+                loaded.model.animations.len(),
+                loaded.model.spring_chains.len(),
+                loaded.model.expressions.len()
+            ),
+            Lang::Ja => format!(
+                "[Pack] {}{author_part} を読込 ({:?}, メッシュ {}, 専用VRMA {}, 内蔵動作 {}, SpringBone {}鎖, 表情 {})",
+                meta.name,
+                loaded.model.version,
+                loaded.model.meshes.len(),
+                loaded.pack_vrma.clips.len(),
+                loaded.model.animations.len(),
+                loaded.model.spring_chains.len(),
+                loaded.model.expressions.len()
+            ),
+        }
     } else {
-        format!(
-            "已載入 {} ({:?}, {} 網格, {} 內嵌動畫, {} SpringBone 鏈, {} 表情)",
-            loaded.source_key,
-            loaded.model.version,
-            loaded.model.meshes.len(),
-            loaded.model.animations.len(),
-            loaded.model.spring_chains.len(),
-            loaded.model.expressions.len()
-        )
+        match lang {
+            Lang::En => format!(
+                "Loaded {} ({:?}, {} meshes, {} embedded anims, {} SpringBone chains, {} exprs)",
+                loaded.source_key,
+                loaded.model.version,
+                loaded.model.meshes.len(),
+                loaded.model.animations.len(),
+                loaded.model.spring_chains.len(),
+                loaded.model.expressions.len()
+            ),
+            Lang::ZhTw => format!(
+                "已載入 {} ({:?}, {} 網格, {} 內嵌動畫, {} SpringBone 鏈, {} 表情)",
+                loaded.source_key,
+                loaded.model.version,
+                loaded.model.meshes.len(),
+                loaded.model.animations.len(),
+                loaded.model.spring_chains.len(),
+                loaded.model.expressions.len()
+            ),
+            Lang::ZhCn => format!(
+                "已加载 {} ({:?}, {} 网格, {} 内嵌动画, {} SpringBone 链, {} 表情)",
+                loaded.source_key,
+                loaded.model.version,
+                loaded.model.meshes.len(),
+                loaded.model.animations.len(),
+                loaded.model.spring_chains.len(),
+                loaded.model.expressions.len()
+            ),
+            Lang::Ja => format!(
+                "{} を読込 ({:?}, メッシュ {}, 内蔵動作 {}, SpringBone {}鎖, 表情 {})",
+                loaded.source_key,
+                loaded.model.version,
+                loaded.model.meshes.len(),
+                loaded.model.animations.len(),
+                loaded.model.spring_chains.len(),
+                loaded.model.expressions.len()
+            ),
+        }
     };
 
     let mut sc = None;
@@ -1134,7 +1327,7 @@ pub fn load_model(name: &str) -> Result<String, String> {
 pub fn reload_model() -> Result<String, String> {
     let current = state()
         .lock()
-        .map_err(|_| "狀態鎖定失敗".to_owned())?
+        .map_err(|_| lock_err_msg())?
         .model_source
         .clone();
     {
@@ -1145,7 +1338,7 @@ pub fn reload_model() -> Result<String, String> {
         }
     }
     if current == "builtin:procedural" {
-        let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
+        let mut s = state().lock().map_err(|_| lock_err_msg())?;
         let loaded = load_initial_model(&s.avatar_dir);
         let source = loaded.source_key.clone();
         let mut sc = None;
@@ -1177,7 +1370,12 @@ pub fn reload_model() -> Result<String, String> {
         anim_ctrl.rebuild(model, pack_vrma_lib, global_vrma_lib);
         morph_state.rebuild(model);
         expr_ctrl.rebuild(model);
-        Ok(format!("已重新掃描並載入: {source}"))
+        Ok(match i18n::current_lang() {
+            Lang::En => format!("Rescanned and loaded: {source}"),
+            Lang::ZhTw => format!("已重新掃描並載入: {source}"),
+            Lang::ZhCn => format!("已重新扫描并加载: {source}"),
+            Lang::Ja => format!("再スキャンして読込: {source}"),
+        })
     } else {
         load_model(&current)
     }
@@ -1185,20 +1383,38 @@ pub fn reload_model() -> Result<String, String> {
 
 pub fn list_expressions() -> Vec<String> {
     let Ok(s) = state().lock() else {
-        return vec!["狀態鎖定失敗".to_owned()];
+        return vec![lock_err_msg()];
     };
     if s.model.expressions.is_empty() {
-        return vec!["§e[VRM] 目前模型沒有定義任何表情".to_owned()];
+        return vec![i18n::tr(
+            "§e[VRM] Current model defines no expressions",
+            "§e[VRM] 目前模型沒有定義任何表情",
+            "§e[VRM] 当前模型没有定义任何表情",
+            "§e[VRM] 現在のモデルに表情が定義されていません",
+        )
+        .to_owned()];
     }
-    let auto_str = if s.expr_ctrl.is_auto_enabled() {
-        "開"
-    } else {
-        "關"
+    let auto_str = i18n::on_off(s.expr_ctrl.is_auto_enabled());
+    let header = match i18n::current_lang() {
+        Lang::En => format!(
+            "§b[VRM] Expressions ({}, auto={auto_str}):",
+            s.model.expressions.len()
+        ),
+        Lang::ZhTw => format!(
+            "§b[VRM] 可用表情 ({} 個, 自動表情={auto_str}):",
+            s.model.expressions.len()
+        ),
+        Lang::ZhCn => format!(
+            "§b[VRM] 可用表情 ({} 个, 自动表情={auto_str}):",
+            s.model.expressions.len()
+        ),
+        Lang::Ja => format!(
+            "§b[VRM] 利用可能な表情 ({}件, 自動={auto_str}):",
+            s.model.expressions.len()
+        ),
     };
-    let mut lines = vec![format!(
-        "§b[VRM] 可用表情 ({} 個, 自動表情={auto_str}):",
-        s.model.expressions.len()
-    )];
+    let empty_tag = i18n::tr("§8[empty]§f", "§8[空]§f", "§8[空]§f", "§8[空]§f");
+    let mut lines = vec![header];
     let mut items = Vec::with_capacity(s.model.expressions.len());
     let active_weights = s.expr_ctrl.current_weights();
     for (i, expr) in s.model.expressions.iter().enumerate() {
@@ -1207,7 +1423,7 @@ pub fn list_expressions() -> Vec<String> {
             _ => expr.name.clone(),
         };
         if expr.binds.is_empty() {
-            label.push_str("§8[空]§f");
+            label.push_str(empty_tag);
         }
         if let Some((mw, rem)) = s.expr_ctrl.manual_info(i) {
             match rem {
@@ -1226,8 +1442,13 @@ pub fn list_expressions() -> Vec<String> {
         lines.push(format!("§f• {}", chunk.join("§7, §f")));
     }
     lines.push(
-        "§7用法: /vrm expr <名稱> [權重] [持續秒數] | /vrm expr auto <on|off> | /vrm expr reset"
-            .to_owned(),
+        i18n::tr(
+            "§7Usage: /vrm expr <name> [weight] [duration_sec] | /vrm expr auto <on|off> | /vrm expr reset",
+            "§7用法: /vrm expr <名稱> [權重] [持續秒數] | /vrm expr auto <on|off> | /vrm expr reset",
+            "§7用法: /vrm expr <名称> [权重] [持续秒数] | /vrm expr auto <on|off> | /vrm expr reset",
+            "§7使い方: /vrm expr <名前> [重み] [秒数] | /vrm expr auto <on|off> | /vrm expr reset",
+        )
+        .to_owned(),
     );
     lines
 }
@@ -1238,75 +1459,150 @@ pub fn set_expression(
     duration_sec: Option<f32>,
 ) -> Result<String, String> {
     if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
-        return Err("表情權重需在 0.0 ~ 1.0 之間".to_owned());
+        return Err(i18n::tr(
+            "Expression weight must be between 0.0 and 1.0",
+            "表情權重需在 0.0 ~ 1.0 之間",
+            "表情权重需在 0.0 ~ 1.0 之间",
+            "表情の重みは 0.0 ~ 1.0 の範囲で指定してください",
+        )
+        .to_owned());
     }
     if let Some(d) = duration_sec {
         if !d.is_finite() || d <= 0.0 || d > 3600.0 {
-            return Err("持續秒數需在 0.0 ~ 3600.0 之間".to_owned());
+            return Err(i18n::tr(
+                "Duration must be between 0.0 and 3600.0 seconds",
+                "持續秒數需在 0.0 ~ 3600.0 之間",
+                "持续秒数需在 0.0 ~ 3600.0 之间",
+                "継続時間は 0.0 ~ 3600.0 秒の範囲で指定してください",
+            )
+            .to_owned());
         }
     }
-    let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
+    let mut s = state().lock().map_err(|_| lock_err_msg())?;
+    let lang = i18n::current_lang();
     let Some(idx) = s.model.find_expression_by_name(query) else {
-        return Err(format!(
-            "找不到表情 '{query}' (輸入 /vrm expr list 查看可用清單)"
-        ));
+        return Err(match lang {
+            Lang::En => format!("Expression '{query}' not found (use /vrm expr list)"),
+            Lang::ZhTw => format!("找不到表情 '{query}' (輸入 /vrm expr list 查看可用清單)"),
+            Lang::ZhCn => format!("找不到表情 '{query}' (输入 /vrm expr list 查看可用列表)"),
+            Lang::Ja => format!("表情 '{query}' が見つかりません (/vrm expr list で確認)"),
+        });
     };
     s.expr_ctrl.set_manual(idx, weight, duration_sec);
     let expr = &s.model.expressions[idx];
     let dur_suffix = match duration_sec {
-        Some(d) if weight > 1e-4 => format!("，維持 {d:.1}s 後平滑淡出"),
+        Some(d) if weight > 1e-4 => match lang {
+            Lang::En => format!(", fading out after {d:.1}s"),
+            Lang::ZhTw => format!("，維持 {d:.1}s 後平滑淡出"),
+            Lang::ZhCn => format!("，维持 {d:.1}s 后平滑淡出"),
+            Lang::Ja => format!(" ({d:.1}秒後にフェードアウト)"),
+        },
         _ => String::new(),
     };
     if expr.binds.is_empty() {
-        Ok(format!(
-            "已設定表情 {} = {weight:.2}{dur_suffix} (注意: 此表情未綁定任何 Morph Target)",
-            expr.name
-        ))
+        Ok(match lang {
+            Lang::En => format!(
+                "Set expression {} = {weight:.2}{dur_suffix} (note: no morph targets bound)",
+                expr.name
+            ),
+            Lang::ZhTw => format!(
+                "已設定表情 {} = {weight:.2}{dur_suffix} (注意: 此表情未綁定任何 Morph Target)",
+                expr.name
+            ),
+            Lang::ZhCn => format!(
+                "已设置表情 {} = {weight:.2}{dur_suffix} (注意: 此表情未绑定任何 Morph Target)",
+                expr.name
+            ),
+            Lang::Ja => format!(
+                "表情 {} = {weight:.2}{dur_suffix} (注意: Morph Target 未割当)",
+                expr.name
+            ),
+        })
     } else {
-        Ok(format!(
-            "已設定表情 {} = {weight:.2}{dur_suffix} ({} 條綁定)",
-            expr.name,
-            expr.binds.len()
-        ))
+        Ok(match lang {
+            Lang::En => format!(
+                "Set expression {} = {weight:.2}{dur_suffix} ({} binds)",
+                expr.name,
+                expr.binds.len()
+            ),
+            Lang::ZhTw => format!(
+                "已設定表情 {} = {weight:.2}{dur_suffix} ({} 條綁定)",
+                expr.name,
+                expr.binds.len()
+            ),
+            Lang::ZhCn => format!(
+                "已设置表情 {} = {weight:.2}{dur_suffix} ({} 条绑定)",
+                expr.name,
+                expr.binds.len()
+            ),
+            Lang::Ja => format!(
+                "表情 {} = {weight:.2}{dur_suffix} ({} バインド)",
+                expr.name,
+                expr.binds.len()
+            ),
+        })
     }
 }
 
 pub fn reset_expressions() -> String {
     let Ok(mut s) = state().lock() else {
-        return "狀態鎖定失敗".to_owned();
+        return lock_err_msg();
     };
     s.expr_ctrl.clear_manual();
     if s.expr_ctrl.is_auto_enabled() {
-        "已清除所有手動表情覆蓋 (恢復自動表情系統)".to_owned()
+        i18n::tr(
+            "Cleared manual expressions (auto expressions active)",
+            "已清除所有手動表情覆蓋 (恢復自動表情系統)",
+            "已清除所有手动表情覆盖 (恢复自动表情系统)",
+            "手動表情をクリアしました (自動表情が有効)",
+        )
+        .to_owned()
     } else {
-        "已清除所有手動表情覆蓋 (自動表情目前為關閉狀態)".to_owned()
+        i18n::tr(
+            "Cleared manual expressions (auto expressions currently OFF)",
+            "已清除所有手動表情覆蓋 (自動表情目前為關閉狀態)",
+            "已清除所有手动表情覆盖 (自动表情目前为关闭状态)",
+            "手動表情をクリアしました (自動表情は現在OFF)",
+        )
+        .to_owned()
     }
 }
 
 pub fn set_expression_auto(enabled: bool) -> String {
     let Ok(mut s) = state().lock() else {
-        return "狀態鎖定失敗".to_owned();
+        return lock_err_msg();
     };
     s.expr_ctrl.set_auto_enabled(enabled);
     if enabled {
-        "已開啟自動表情系統 (自動眨眼 + 狀態聯動微表情)".to_owned()
+        i18n::tr(
+            "Auto expressions enabled (auto-blink + reactive micro-expressions)",
+            "已開啟自動表情系統 (自動眨眼 + 狀態聯動微表情)",
+            "已开启自动表情系统 (自动眨眼 + 状态联动微表情)",
+            "自動表情を有効化 (自動まばたき + 状態連動表情)",
+        )
+        .to_owned()
     } else {
-        "已關閉自動表情系統 (僅套用手動表情)".to_owned()
+        i18n::tr(
+            "Auto expressions disabled (manual expressions only)",
+            "已關閉自動表情系統 (僅套用手動表情)",
+            "已关闭自动表情系统 (仅应用手动表情)",
+            "自動表情を無効化 (手動表情のみ適用)",
+        )
+        .to_owned()
     }
 }
 
 pub fn expression_auto_status() -> String {
     let Ok(s) = state().lock() else {
-        return "狀態鎖定失敗".to_owned();
+        return lock_err_msg();
     };
-    format!(
-        "自動表情系統目前: {} (用法: /vrm expr auto <on|off>)",
-        if s.expr_ctrl.is_auto_enabled() {
-            "開"
-        } else {
-            "關"
-        }
-    )
+    let st = i18n::on_off(s.expr_ctrl.is_auto_enabled());
+    match i18n::current_lang() {
+        Lang::En => format!("Auto expressions: {st} (Usage: /vrm expr auto <on|off>)"),
+        Lang::ZhTw => format!("自動表情系統目前: {st} (用法: /vrm expr auto <on|off>)"),
+        Lang::ZhCn => format!("自动表情系统当前: {st} (用法: /vrm expr auto <on|off>)"),
+        Lang::Ja => format!("自動表情システム: {st} (使い方: /vrm expr auto <on|off>)"),
+    }
 }
 
 pub fn toggle_anim() -> bool {
@@ -1320,7 +1616,7 @@ pub fn toggle_anim() -> bool {
 
 pub fn reload_animations() -> String {
     let Ok(mut s) = state().lock() else {
-        return "狀態鎖定失敗".to_owned();
+        return lock_err_msg();
     };
     let a_dir = s.anim_dir.clone();
     let active_global = s.active_global_anim_pack.clone();
@@ -1338,31 +1634,65 @@ pub fn reload_animations() -> String {
         ..
     } = &mut *s;
     anim_ctrl.rebuild(model, pack_vrma_lib, global_vrma_lib);
-    format!(
-        "已重新載入動畫 (角色專屬 {} 個, 全域通用 {} 個, 模型內嵌 {} 個)",
-        pack_vrma_lib.clips.len(),
-        global_vrma_lib.clips.len(),
-        model.animations.len()
-    )
+    match i18n::current_lang() {
+        Lang::En => format!(
+            "Reloaded animations (pack: {}, global: {}, embedded: {})",
+            pack_vrma_lib.clips.len(),
+            global_vrma_lib.clips.len(),
+            model.animations.len()
+        ),
+        Lang::ZhTw => format!(
+            "已重新載入動畫 (角色專屬 {} 個, 全域通用 {} 個, 模型內嵌 {} 個)",
+            pack_vrma_lib.clips.len(),
+            global_vrma_lib.clips.len(),
+            model.animations.len()
+        ),
+        Lang::ZhCn => format!(
+            "已重新加载动画 (角色专属 {} 个, 全局通用 {} 个, 模型内嵌 {} 个)",
+            pack_vrma_lib.clips.len(),
+            global_vrma_lib.clips.len(),
+            model.animations.len()
+        ),
+        Lang::Ja => format!(
+            "動作を再読込しました (専用 {}, 共通 {}, 内蔵 {})",
+            pack_vrma_lib.clips.len(),
+            global_vrma_lib.clips.len(),
+            model.animations.len()
+        ),
+    }
 }
 
 pub fn anim_status_lines() -> Vec<String> {
     let Ok(s) = state().lock() else {
-        return vec!["狀態鎖定失敗".to_owned()];
+        return vec![lock_err_msg()];
     };
     let mut lines = s
         .anim_ctrl
         .status_lines(&s.model, &s.pack_vrma_lib, &s.global_vrma_lib);
     let global_pack = s.active_global_anim_pack.as_deref().unwrap_or("default");
-    lines.push(format!("§7全域動作包 (Layer 2): §f{global_pack}"));
+    lines.push(format!(
+        "{}: §f{global_pack}",
+        i18n::tr(
+            "§7Global anim pack (Layer 2)",
+            "§7全域動作包 (Layer 2)",
+            "§7全局动作包 (Layer 2)",
+            "§7共通動作パック (Layer 2)",
+        )
+    ));
     lines
 }
 
 pub fn play_emote(query: &str, looping: bool, speed: f32) -> Result<String, String> {
     if !speed.is_finite() || !(0.05..=8.0).contains(&speed) {
-        return Err("播放速度需在 0.05 ~ 8.0 之間".to_owned());
+        return Err(i18n::tr(
+            "Playback speed must be between 0.05 and 8.0",
+            "播放速度需在 0.05 ~ 8.0 之間",
+            "播放速度需在 0.05 ~ 8.0 之间",
+            "再生速度は 0.05 ~ 8.0 の範囲で指定してください",
+        )
+        .to_owned());
     }
-    let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
+    let mut s = state().lock().map_err(|_| lock_err_msg())?;
     let BridgeState {
         model,
         pack_vrma_lib,
@@ -1371,29 +1701,48 @@ pub fn play_emote(query: &str, looping: bool, speed: f32) -> Result<String, Stri
         ..
     } = &mut *s;
     let desc = anim_ctrl.play_emote(query, looping, speed, model, pack_vrma_lib, global_vrma_lib)?;
-    Ok(format!("開始播放 Emote: {desc} (移動/起跳/蹲下/受傷自動平滑退出)"))
+    Ok(match i18n::current_lang() {
+        Lang::En => format!("Playing emote: {desc} (exits smoothly on move/jump/crouch/hurt)"),
+        Lang::ZhTw => format!("開始播放 Emote: {desc} (移動/起跳/蹲下/受傷自動平滑退出)"),
+        Lang::ZhCn => format!("开始播放 Emote: {desc} (移动/起跳/蹲下/受伤自动平滑退出)"),
+        Lang::Ja => format!("エモート再生開始: {desc} (移動/ジャンプ/しゃがみ/被弾で自動終了)"),
+    })
 }
 
 pub fn stop_emote() -> String {
     let Ok(mut s) = state().lock() else {
-        return "狀態鎖定失敗".to_owned();
+        return lock_err_msg();
     };
     if s.anim_ctrl.stop_emote() {
-        "已停止 Emote 播放 (平滑回歸正常動作)".to_owned()
+        i18n::tr(
+            "Stopped emote (blending back to normal pose)",
+            "已停止 Emote 播放 (平滑回歸正常動作)",
+            "已停止 Emote 播放 (平滑回归正常动作)",
+            "エモートを停止しました (通常動作に戻ります)",
+        )
+        .to_owned()
     } else {
-        "目前沒有正在播放的 Emote".to_owned()
+        i18n::tr(
+            "No emote is currently playing",
+            "目前沒有正在播放的 Emote",
+            "当前没有正在播放的 Emote",
+            "再生中のエモートはありません",
+        )
+        .to_owned()
     }
 }
 
 pub fn bind_anim_state(state_str: &str, target: &str) -> Result<String, String> {
     let Some(anim_state) = AnimState::from_key(state_str) else {
         let valid: Vec<&str> = AnimState::ALL.iter().map(|st| st.as_key()).collect();
-        return Err(format!(
-            "未知的狀態名 '{state_str}'，可用狀態: {}",
-            valid.join(", ")
-        ));
+        return Err(match i18n::current_lang() {
+            Lang::En => format!("Unknown state '{state_str}'. Valid states: {}", valid.join(", ")),
+            Lang::ZhTw => format!("未知的狀態名 '{state_str}'，可用狀態: {}", valid.join(", ")),
+            Lang::ZhCn => format!("未知的状态名 '{state_str}'，可用状态: {}", valid.join(", ")),
+            Lang::Ja => format!("不明な状態名 '{state_str}'。有効な状態: {}", valid.join(", ")),
+        });
     };
-    let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
+    let mut s = state().lock().map_err(|_| lock_err_msg())?;
     let BridgeState {
         model,
         pack_vrma_lib,
@@ -1402,29 +1751,48 @@ pub fn bind_anim_state(state_str: &str, target: &str) -> Result<String, String> 
         ..
     } = &mut *s;
     let desc = anim_ctrl.bind_state(anim_state, target, model, pack_vrma_lib, global_vrma_lib)?;
-    Ok(format!("已即時綁定: {desc}"))
+    Ok(match i18n::current_lang() {
+        Lang::En => format!("Bound: {desc}"),
+        Lang::ZhTw => format!("已即時綁定: {desc}"),
+        Lang::ZhCn => format!("已实时绑定: {desc}"),
+        Lang::Ja => format!("割り当て完了: {desc}"),
+    })
 }
 
 pub fn anim_pack_command(arg: &str) -> Result<Vec<String>, String> {
     let trimmed = arg.trim();
-    let mut s = state().lock().map_err(|_| "狀態鎖定失敗".to_owned())?;
+    let mut s = state().lock().map_err(|_| lock_err_msg())?;
+    let lang = i18n::current_lang();
     if trimmed.is_empty() {
         let packs = scan_global_anim_packs(&s.anim_dir);
         let default_count = crate::avatar_pack::count_vrma_in_dir(&s.anim_dir);
+        let active_tag = i18n::tr(" §a[Active]", " §a[使用中]", " §a[使用中]", " §a[使用中]");
         let mut lines = vec![format!(
-            "§b[VRM] 全域動作庫 (Layer 2): §7{}",
+            "{}: §7{}",
+            i18n::tr(
+                "§b[VRM] Global anim library (Layer 2)",
+                "§b[VRM] 全域動作庫 (Layer 2)",
+                "§b[VRM] 全局动作库 (Layer 2)",
+                "§b[VRM] 共通動作ライブラリ (Layer 2)",
+            ),
             s.anim_dir.display()
         )];
         let def_mark = if s.active_global_anim_pack.is_none() {
-            " §a[使用中]"
+            active_tag
         } else {
             ""
         };
-        lines.push(format!(
-            "§f• default §7({default_count} 個 .vrma){def_mark}"
-        ));
+        lines.push(format!("§f• default §7({default_count} .vrma){def_mark}"));
         if packs.is_empty() {
-            lines.push("§7  (尚無子資料夾動作包，可放於 vrm-animations/<pack>/)".to_owned());
+            lines.push(
+                i18n::tr(
+                    "§7  (No subfolder anim packs yet; place under vrm-animations/<pack>/)",
+                    "§7  (尚無子資料夾動作包，可放於 vrm-animations/<pack>/)",
+                    "§7  (尚无子文件夹动作包，可放于 vrm-animations/<pack>/)",
+                    "§7  (サブフォルダ動作パックなし: vrm-animations/<pack>/ に配置)",
+                )
+                .to_owned(),
+            );
         } else {
             for p in packs {
                 let mark = if s
@@ -1432,7 +1800,7 @@ pub fn anim_pack_command(arg: &str) -> Result<Vec<String>, String> {
                     .as_deref()
                     .is_some_and(|cur| cur.eq_ignore_ascii_case(&p.id))
                 {
-                    " §a[使用中]"
+                    active_tag
                 } else {
                     ""
                 };
@@ -1447,17 +1815,31 @@ pub fn anim_pack_command(arg: &str) -> Result<Vec<String>, String> {
                     String::new()
                 };
                 lines.push(format!(
-                    "§f• §e[AnimPack] §f{}{}{author_part} §7({} 個 .vrma){mark}",
+                    "§f• §e[AnimPack] §f{}{}{author_part} §7({} .vrma){mark}",
                     p.name, id_hint, p.clip_count
                 ));
             }
         }
-        lines.push("§7用法: /vrm anim pack <名稱|default>".to_owned());
+        lines.push(
+            i18n::tr(
+                "§7Usage: /vrm anim pack <name|default>",
+                "§7用法: /vrm anim pack <名稱|default>",
+                "§7用法: /vrm anim pack <名称|default>",
+                "§7使い方: /vrm anim pack <名前|default>",
+            )
+            .to_owned(),
+        );
         return Ok(lines);
     }
 
     if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
-        return Err("只允許選擇 vrm-animations 資料夾內的子資料夾名稱或 default".to_owned());
+        return Err(i18n::tr(
+            "Only subfolder names inside vrm-animations or 'default' are allowed",
+            "只允許選擇 vrm-animations 資料夾內的子資料夾名稱或 default",
+            "只允许选择 vrm-animations 文件夹内的子文件夹名称或 default",
+            "vrm-animations 内のサブフォルダ名または default のみ指定できます",
+        )
+        .to_owned());
     }
 
     if trimmed.eq_ignore_ascii_case("default") {
@@ -1472,10 +1854,13 @@ pub fn anim_pack_command(arg: &str) -> Result<Vec<String>, String> {
             ..
         } = &mut *s;
         anim_ctrl.rebuild(model, pack_vrma_lib, global_vrma_lib);
-        return Ok(vec![format!(
-            "§a[VRM] 已切換全域通用動作庫為 default ({} 個 .vrma)",
-            global_vrma_lib.clips.len()
-        )]);
+        let n = global_vrma_lib.clips.len();
+        return Ok(vec![match lang {
+            Lang::En => format!("§a[VRM] Switched global anim library to default ({n} .vrma)"),
+            Lang::ZhTw => format!("§a[VRM] 已切換全域通用動作庫為 default ({n} 個 .vrma)"),
+            Lang::ZhCn => format!("§a[VRM] 已切换全局通用动作库为 default ({n} 个 .vrma)"),
+            Lang::Ja => format!("§a[VRM] 共通動作ライブラリを default に切替 ({n} .vrma)"),
+        }]);
     }
 
     let packs = scan_global_anim_packs(&s.anim_dir);
@@ -1483,9 +1868,12 @@ pub fn anim_pack_command(arg: &str) -> Result<Vec<String>, String> {
         .into_iter()
         .find(|p| p.id.eq_ignore_ascii_case(trimmed) || p.name.eq_ignore_ascii_case(trimmed))
     else {
-        return Err(format!(
-            "找不到全域動作包 '{trimmed}' (輸入 /vrm anim pack 查看清單)"
-        ));
+        return Err(match lang {
+            Lang::En => format!("Global anim pack '{trimmed}' not found (use /vrm anim pack)"),
+            Lang::ZhTw => format!("找不到全域動作包 '{trimmed}' (輸入 /vrm anim pack 查看清單)"),
+            Lang::ZhCn => format!("找不到全局动作包 '{trimmed}' (输入 /vrm anim pack 查看列表)"),
+            Lang::Ja => format!("共通動作パック '{trimmed}' が見つかりません (/vrm anim pack で確認)"),
+        });
     };
     let lib = VrmaLibrary::load_from_dir_flat(&found.vrma_dir);
     let count = lib.clips.len();
@@ -1500,21 +1888,30 @@ pub fn anim_pack_command(arg: &str) -> Result<Vec<String>, String> {
         ..
     } = &mut *s;
     anim_ctrl.rebuild(model, pack_vrma_lib, global_vrma_lib);
-    Ok(vec![format!(
-        "§a[VRM] 已切換全域通用動作庫為 {label} ({count} 個 .vrma)"
-    )])
+    Ok(vec![match lang {
+        Lang::En => format!("§a[VRM] Switched global anim library to {label} ({count} .vrma)"),
+        Lang::ZhTw => format!("§a[VRM] 已切換全域通用動作庫為 {label} ({count} 個 .vrma)"),
+        Lang::ZhCn => format!("§a[VRM] 已切换全局通用动作库为 {label} ({count} 个 .vrma)"),
+        Lang::Ja => format!("§a[VRM] 共通動作ライブラリを {label} に切替 ({count} .vrma)"),
+    }])
 }
 
 pub fn anim_info_lines() -> Vec<String> {
     let Ok(s) = state().lock() else {
-        return vec!["狀態鎖定失敗".to_owned()];
+        return vec![lock_err_msg()];
     };
     let mut lines =
         s.anim_ctrl
             .binding_summary_lines(&s.model, &s.pack_vrma_lib, &s.global_vrma_lib);
     let global_pack = s.active_global_anim_pack.as_deref().unwrap_or("default");
     lines.push(format!(
-        "§7全域動作庫 (Layer 2 = {global_pack}): {}",
+        "{} (Layer 2 = {global_pack}): {}",
+        i18n::tr(
+            "§7Global anim folder",
+            "§7全域動作庫",
+            "§7全局动作库",
+            "§7共通動作フォルダ",
+        ),
         s.anim_dir.display()
     ));
     if !s.pack_vrma_lib.clips.is_empty() {
@@ -1524,7 +1921,11 @@ pub fn anim_info_lines() -> Vec<String> {
             .iter()
             .map(|c| format!("{} ({:.2}s)", c.file_name, c.clip.duration))
             .collect();
-        lines.push(format!("§e角色專屬 VRMA: §f{}", names.join(", ")));
+        lines.push(format!(
+            "{}: §f{}",
+            i18n::tr("§ePack VRMA", "§e角色專屬 VRMA", "§e角色专属 VRMA", "§e専用 VRMA"),
+            names.join(", ")
+        ));
     }
     if !s.model.animations.is_empty() {
         let names: Vec<String> = s
@@ -1534,7 +1935,11 @@ pub fn anim_info_lines() -> Vec<String> {
             .enumerate()
             .map(|(i, c)| format!("[{i}] {} ({:.2}s)", c.name, c.duration))
             .collect();
-        lines.push(format!("§7內嵌軌道: {}", names.join(", ")));
+        lines.push(format!(
+            "{}: {}",
+            i18n::tr("§7Embedded clips", "§7內嵌軌道", "§7内嵌轨道", "§7内蔵クリップ"),
+            names.join(", ")
+        ));
     }
     if !s.global_vrma_lib.clips.is_empty() {
         let names: Vec<String> = s
@@ -1543,28 +1948,51 @@ pub fn anim_info_lines() -> Vec<String> {
             .iter()
             .map(|c| format!("{} ({:.2}s)", c.file_name, c.clip.duration))
             .collect();
-        lines.push(format!("§7全域 VRMA: {}", names.join(", ")));
+        lines.push(format!(
+            "{}: {}",
+            i18n::tr("§7Global VRMA", "§7全域 VRMA", "§7全局 VRMA", "§7共通 VRMA"),
+            names.join(", ")
+        ));
     }
     if s.model.anim_overrides.is_some() {
-        lines.push("§7覆蓋設定: 已載入 pack.json / .anim.json".to_owned());
+        lines.push(
+            i18n::tr(
+                "§7Overrides: loaded pack.json / .anim.json",
+                "§7覆蓋設定: 已載入 pack.json / .anim.json",
+                "§7覆盖设置: 已加载 pack.json / .anim.json",
+                "§7上書き設定: pack.json / .anim.json 読込済み",
+            )
+            .to_owned(),
+        );
     }
     lines.push(
-        "§7用法: /vrm anim [list|status|play <關鍵字> [loop|once] [速度]|stop|bind <狀態> <關鍵字|procedural>|pack [名稱|default]|toggle|reload]"
-            .to_owned(),
+        i18n::tr(
+            "§7Usage: /vrm anim [list|status|play <query> [loop|once] [speed]|stop|bind <state> <query|procedural>|pack [name|default]|toggle|reload]",
+            "§7用法: /vrm anim [list|status|play <關鍵字> [loop|once] [速度]|stop|bind <狀態> <關鍵字|procedural>|pack [名稱|default]|toggle|reload]",
+            "§7用法: /vrm anim [list|status|play <关键字> [loop|once] [速度]|stop|bind <状态> <关键字|procedural>|pack [名称|default]|toggle|reload]",
+            "§7使い方: /vrm anim [list|status|play <検索> [loop|once] [速度]|stop|bind <状態> <検索|procedural>|pack [名前|default]|toggle|reload]",
+        )
+        .to_owned(),
     );
     lines
 }
 
 pub fn info_lines() -> Vec<String> {
     let Ok(s) = state().lock() else {
-        return vec!["狀態鎖定失敗".to_owned()];
+        return vec![lock_err_msg()];
     };
+    let lang = i18n::current_lang();
     let scale = s
         .scale_override
         .unwrap_or_else(|| (1.8 / s.model.height_meters).clamp(0.3, 4.0));
     let auto_cols = crate::spring_bone::auto_body_colliders(&s.model).len();
     let auto_label = if auto_cols > 0 {
-        format!(" (+{auto_cols} 自動身體)")
+        match lang {
+            Lang::En => format!(" (+{auto_cols} auto-body)"),
+            Lang::ZhTw => format!(" (+{auto_cols} 自動身體)"),
+            Lang::ZhCn => format!(" (+{auto_cols} 自动身体)"),
+            Lang::Ja => format!(" (+{auto_cols} 自動ボディ)"),
+        }
     } else {
         String::new()
     };
@@ -1580,6 +2008,7 @@ pub fn info_lines() -> Vec<String> {
         .iter()
         .map(|m| m.morph_targets.iter().filter(|t| !t.deltas.is_empty()).count())
         .sum();
+    let model_lbl = i18n::tr("Current model", "目前模型", "当前模型", "現在のモデル");
     let model_header = if let Some(meta) = &s.active_pack {
         let author_part = meta
             .author
@@ -1587,31 +2016,61 @@ pub fn info_lines() -> Vec<String> {
             .map(|a| format!(" by {a}"))
             .unwrap_or_default();
         format!(
-            "§b[VRM] 目前模型: §e[Pack] §f{}{author_part} ({:?})",
+            "§b[VRM] {model_lbl}: §e[Pack] §f{}{author_part} ({:?})",
             meta.name, s.model.version
         )
     } else {
-        format!("§b[VRM] 目前模型: §f{} ({:?})", s.model_source, s.model.version)
+        format!(
+            "§b[VRM] {model_lbl}: §f{} ({:?})",
+            s.model_source, s.model.version
+        )
     };
     let global_pack = s.active_global_anim_pack.as_deref().unwrap_or("default");
-    vec![
-        model_header,
-        format!(
-            "§b[VRM] 狀態: §f渲染={} §7| §f物理={} §7| §f手持物品={} §7| §f縮放={:.2} §7| §f頭比例={:.2}",
-            if s.enabled { "開" } else { "關" },
-            if s.physics_enabled { "開" } else { "關" },
-            if s.items_enabled { "開" } else { "關" },
+    let on_off = i18n::on_off;
+    let status_line = match lang {
+        Lang::En => format!(
+            "§b[VRM] Status: §fRender={} §7| §fPhysics={} §7| §fItems={} §7| §fScale={:.2} §7| §fHeadScale={:.2}",
+            on_off(s.enabled),
+            on_off(s.physics_enabled),
+            on_off(s.items_enabled),
             scale,
             s.head_scale
         ),
-        format!(
-            "§b[VRM] SpringBone: §fstiffness={:.2} §7| §fdrag={:.2} §7| §fgravity={:.2} §7| §fwind={:.2}",
-            s.spring_config.stiffness_scale,
-            s.spring_config.drag_scale,
-            s.spring_config.gravity_scale,
-            s.spring_config.wind_scale
+        Lang::ZhTw => format!(
+            "§b[VRM] 狀態: §f渲染={} §7| §f物理={} §7| §f手持物品={} §7| §f縮放={:.2} §7| §f頭比例={:.2}",
+            on_off(s.enabled),
+            on_off(s.physics_enabled),
+            on_off(s.items_enabled),
+            scale,
+            s.head_scale
         ),
-        format!(
+        Lang::ZhCn => format!(
+            "§b[VRM] 状态: §f渲染={} §7| §f物理={} §7| §f手持物品={} §7| §f缩放={:.2} §7| §f头比例={:.2}",
+            on_off(s.enabled),
+            on_off(s.physics_enabled),
+            on_off(s.items_enabled),
+            scale,
+            s.head_scale
+        ),
+        Lang::Ja => format!(
+            "§b[VRM] 状態: §f描画={} §7| §f物理={} §7| §f手持ち={} §7| §f縮尺={:.2} §7| §f頭比率={:.2}",
+            on_off(s.enabled),
+            on_off(s.physics_enabled),
+            on_off(s.items_enabled),
+            scale,
+            s.head_scale
+        ),
+    };
+    let geom_line = match lang {
+        Lang::En => format!(
+            "§b[VRM] Geometry: §f{} meshes / {} nodes / {} SpringBone chains / {} colliders{}",
+            s.model.meshes.len(),
+            s.model.nodes.len(),
+            s.model.spring_chains.len(),
+            s.model.spring_colliders.len(),
+            auto_label
+        ),
+        Lang::ZhTw => format!(
             "§b[VRM] 幾何: §f{} 網格 / {} 節點 / {} SpringBone 鏈 / {} 碰撞體{}",
             s.model.meshes.len(),
             s.model.nodes.len(),
@@ -1619,33 +2078,124 @@ pub fn info_lines() -> Vec<String> {
             s.model.spring_colliders.len(),
             auto_label
         ),
-        format!(
-            "§b[VRM] 骨架: §ffingers: {}/30 §7| §feyes: {}",
-            s.model.humanoid.finger_bone_count(),
-            if s.model.humanoid.has_eyes() {
-                "yes"
-            } else {
-                "no"
-            }
+        Lang::ZhCn => format!(
+            "§b[VRM] 几何: §f{} 网格 / {} 节点 / {} SpringBone 链 / {} 碰撞体{}",
+            s.model.meshes.len(),
+            s.model.nodes.len(),
+            s.model.spring_chains.len(),
+            s.model.spring_colliders.len(),
+            auto_label
         ),
-        format!(
-            "§b[VRM] 表情: §f{} 個 §7| §fBlink 眨眼={} §7| §f自動={} §7| §fmorphs: {} meshes, {} targets",
+        Lang::Ja => format!(
+            "§b[VRM] 形状: §fメッシュ {} / ノード {} / SpringBone {}鎖 / コライダー {}{}",
+            s.model.meshes.len(),
+            s.model.nodes.len(),
+            s.model.spring_chains.len(),
+            s.model.spring_colliders.len(),
+            auto_label
+        ),
+    };
+    let rig_line = format!(
+        "§b[VRM] {}: §ffingers: {}/30 §7| §feyes: {}",
+        i18n::tr("Rig", "骨架", "骨架", "リグ"),
+        s.model.humanoid.finger_bone_count(),
+        if s.model.humanoid.has_eyes() {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    let expr_line = match lang {
+        Lang::En => format!(
+            "§b[VRM] Expressions: §f{} §7| §fBlink={} §7| §fAuto={} §7| §fmorphs: {} meshes, {} targets",
             s.model.expressions.len(),
-            if s.model.has_blink() { "有" } else { "無" },
-            if s.expr_ctrl.is_auto_enabled() { "開" } else { "關" },
+            if s.model.has_blink() { "yes" } else { "no" },
+            on_off(s.expr_ctrl.is_auto_enabled()),
             morph_meshes,
             morph_targets
         ),
-        format!(
-            "§b[VRM] 動畫: §f{} §7| §f專屬={} §7| §f內嵌={} §7| §f全域({global_pack})={} §7| §f目前={} ({})",
-            if s.anim_ctrl.is_enabled() { "開" } else { "關" },
+        Lang::ZhTw => format!(
+            "§b[VRM] 表情: §f{} 個 §7| §fBlink 眨眼={} §7| §f自動={} §7| §fmorphs: {} meshes, {} targets",
+            s.model.expressions.len(),
+            if s.model.has_blink() { "有" } else { "無" },
+            on_off(s.expr_ctrl.is_auto_enabled()),
+            morph_meshes,
+            morph_targets
+        ),
+        Lang::ZhCn => format!(
+            "§b[VRM] 表情: §f{} 个 §7| §fBlink 眨眼={} §7| §f自动={} §7| §fmorphs: {} meshes, {} targets",
+            s.model.expressions.len(),
+            if s.model.has_blink() { "有" } else { "无" },
+            on_off(s.expr_ctrl.is_auto_enabled()),
+            morph_meshes,
+            morph_targets
+        ),
+        Lang::Ja => format!(
+            "§b[VRM] 表情: §f{}件 §7| §fまばたき={} §7| §f自動={} §7| §fmorphs: {} meshes, {} targets",
+            s.model.expressions.len(),
+            if s.model.has_blink() { "あり" } else { "なし" },
+            on_off(s.expr_ctrl.is_auto_enabled()),
+            morph_meshes,
+            morph_targets
+        ),
+    };
+    let anim_line = match lang {
+        Lang::En => format!(
+            "§b[VRM] Anim: §f{} §7| §fPack={} §7| §fEmbedded={} §7| §fGlobal({global_pack})={} §7| §fNow={} ({})",
+            on_off(s.anim_ctrl.is_enabled()),
             s.pack_vrma_lib.clips.len(),
             s.model.animations.len(),
             s.global_vrma_lib.clips.len(),
             s.anim_ctrl.current_state().as_key(),
             s.anim_ctrl.current_source_label()
         ),
-        "§7指令: /vrm list | load <名稱|builtin> | reload | open | toggle | physics | items | anim [list|status|play|stop|bind|pack|toggle|reload] | expr [...] | scale | headscale | spring".to_owned(),
+        Lang::ZhTw => format!(
+            "§b[VRM] 動畫: §f{} §7| §f專屬={} §7| §f內嵌={} §7| §f全域({global_pack})={} §7| §f目前={} ({})",
+            on_off(s.anim_ctrl.is_enabled()),
+            s.pack_vrma_lib.clips.len(),
+            s.model.animations.len(),
+            s.global_vrma_lib.clips.len(),
+            s.anim_ctrl.current_state().as_key(),
+            s.anim_ctrl.current_source_label()
+        ),
+        Lang::ZhCn => format!(
+            "§b[VRM] 动画: §f{} §7| §f专属={} §7| §f内嵌={} §7| §f全局({global_pack})={} §7| §f当前={} ({})",
+            on_off(s.anim_ctrl.is_enabled()),
+            s.pack_vrma_lib.clips.len(),
+            s.model.animations.len(),
+            s.global_vrma_lib.clips.len(),
+            s.anim_ctrl.current_state().as_key(),
+            s.anim_ctrl.current_source_label()
+        ),
+        Lang::Ja => format!(
+            "§b[VRM] 動作: §f{} §7| §f専用={} §7| §f内蔵={} §7| §f共通({global_pack})={} §7| §f現在={} ({})",
+            on_off(s.anim_ctrl.is_enabled()),
+            s.pack_vrma_lib.clips.len(),
+            s.model.animations.len(),
+            s.global_vrma_lib.clips.len(),
+            s.anim_ctrl.current_state().as_key(),
+            s.anim_ctrl.current_source_label()
+        ),
+    };
+    let cmds_line = format!(
+        "§7{}: /vrm list | load <name|builtin> | reload | open | lang [en|zh_tw|zh_cn|ja|auto] | toggle | physics | items | anim [...] | expr [...] | scale | headscale | spring",
+        i18n::tr("Commands", "指令", "命令", "コマンド")
+    );
+    vec![
+        model_header,
+        status_line,
+        format!(
+            "§b[VRM] SpringBone: §fstiffness={:.2} §7| §fdrag={:.2} §7| §fgravity={:.2} §7| §fwind={:.2}",
+            s.spring_config.stiffness_scale,
+            s.spring_config.drag_scale,
+            s.spring_config.gravity_scale,
+            s.spring_config.wind_scale
+        ),
+        geom_line,
+        rig_line,
+        expr_line,
+        anim_line,
+        cmds_line,
     ]
 }
 
@@ -1749,7 +2299,13 @@ pub fn ui_menu_snapshot() -> UiMenuSnapshot {
     let active_display_name = if let Some(meta) = &s.active_pack {
         meta.name.clone()
     } else if s.model_source == "builtin:procedural" {
-        "內建測試角色".to_owned()
+        i18n::tr(
+            "Built-in Test Avatar",
+            "內建測試角色",
+            "内置测试角色",
+            "内蔵テストアバター",
+        )
+        .to_owned()
     } else {
         s.model_source.clone()
     };

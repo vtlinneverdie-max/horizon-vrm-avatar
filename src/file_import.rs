@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::i18n::{self, Lang};
+
 #[derive(Clone, Debug, Default)]
 pub struct ImportReport {
     pub avatars_imported: Vec<String>,
@@ -21,36 +23,90 @@ impl ImportReport {
     pub fn summary_title(&self) -> String {
         let imported_count = self.avatars_imported.len() + self.anims_imported.len();
         if imported_count > 0 && self.skipped.is_empty() {
-            "VRM 匯入完成".to_owned()
+            i18n::tr(
+                "VRM Import Complete",
+                "VRM 匯入完成",
+                "VRM 导入完成",
+                "VRM インポート完了",
+            )
+            .to_owned()
         } else if imported_count > 0 {
-            "VRM 匯入完成 (部分略過)".to_owned()
+            i18n::tr(
+                "VRM Import Complete (Partial)",
+                "VRM 匯入完成 (部分略過)",
+                "VRM 导入完成 (部分跳过)",
+                "VRM インポート完了 (一部スキップ)",
+            )
+            .to_owned()
         } else if !self.skipped.is_empty() {
-            "VRM 匯入略過".to_owned()
+            i18n::tr(
+                "VRM Import Skipped",
+                "VRM 匯入略過",
+                "VRM 导入跳过",
+                "VRM インポートをスキップ",
+            )
+            .to_owned()
         } else {
-            "VRM 未匯入任何檔案".to_owned()
+            i18n::tr(
+                "No VRM Files Imported",
+                "VRM 未匯入任何檔案",
+                "VRM 未导入任何文件",
+                "VRM ファイルは読み込まれませんでした",
+            )
+            .to_owned()
         }
     }
 
     pub fn summary_detail(&self) -> String {
         let mut parts = Vec::new();
+        let lang = i18n::current_lang();
         if !self.avatars_imported.is_empty() {
             let names = join_preview(&self.avatars_imported, 2);
-            parts.push(format!("角色 {} 項 ({names})", self.avatars_imported.len()));
+            let n = self.avatars_imported.len();
+            parts.push(match lang {
+                Lang::En => format!("Avatars: {n} ({names})"),
+                Lang::ZhTw => format!("角色 {n} 項 ({names})"),
+                Lang::ZhCn => format!("角色 {n} 项 ({names})"),
+                Lang::Ja => format!("アバター {n}件 ({names})"),
+            });
         }
         if !self.anims_imported.is_empty() {
             let names = join_preview(&self.anims_imported, 2);
-            parts.push(format!("動作 {} 項 ({names})", self.anims_imported.len()));
+            let n = self.anims_imported.len();
+            parts.push(match lang {
+                Lang::En => format!("Anims: {n} ({names})"),
+                Lang::ZhTw => format!("動作 {n} 項 ({names})"),
+                Lang::ZhCn => format!("动作 {n} 项 ({names})"),
+                Lang::Ja => format!("動作 {n}件 ({names})"),
+            });
         }
         if !self.skipped.is_empty() {
             let first = self.skipped.first().map(String::as_str).unwrap_or("");
             if self.skipped.len() == 1 {
-                parts.push(format!("略過: {first}"));
+                parts.push(match lang {
+                    Lang::En => format!("Skipped: {first}"),
+                    Lang::ZhTw => format!("略過: {first}"),
+                    Lang::ZhCn => format!("跳过: {first}"),
+                    Lang::Ja => format!("スキップ: {first}"),
+                });
             } else {
-                parts.push(format!("略過 {} 項 ({first}…)", self.skipped.len()));
+                let n = self.skipped.len();
+                parts.push(match lang {
+                    Lang::En => format!("Skipped {n} ({first}…)"),
+                    Lang::ZhTw => format!("略過 {n} 項 ({first}…)"),
+                    Lang::ZhCn => format!("跳过 {n} 项 ({first}…)"),
+                    Lang::Ja => format!("スキップ {n}件 ({first}…)"),
+                });
             }
         }
         if parts.is_empty() {
-            "沒有可處理的拖放項目".to_owned()
+            i18n::tr(
+                "No supported dropped items",
+                "沒有可處理的拖放項目",
+                "没有可处理的拖放项目",
+                "処理可能な項目がありません",
+            )
+            .to_owned()
         } else {
             parts.join(" | ")
         }
@@ -139,12 +195,32 @@ fn copy_file_if_different(src: &Path, dst: &Path) -> Result<(), String> {
         return Ok(());
     }
     if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("建立目錄失敗 ({}): {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "{} ({}): {e}",
+                i18n::tr(
+                    "Failed to create directory",
+                    "建立目錄失敗",
+                    "创建目录失败",
+                    "ディレクトリの作成に失敗",
+                ),
+                parent.display()
+            )
+        })?;
     }
-    std::fs::copy(src, dst)
-        .map(|_| ())
-        .map_err(|e| format!("複製檔案失敗 ({} -> {}): {e}", src.display(), dst.display()))
+    std::fs::copy(src, dst).map(|_| ()).map_err(|e| {
+        format!(
+            "{} ({} -> {}): {e}",
+            i18n::tr(
+                "Failed to copy file",
+                "複製檔案失敗",
+                "复制文件失败",
+                "ファイルのコピーに失敗",
+            ),
+            src.display(),
+            dst.display()
+        )
+    })
 }
 
 fn copy_dir_recursive_no_symlink(src: &Path, dst: &Path) -> Result<(), String> {
@@ -157,16 +233,52 @@ fn copy_dir_recursive_no_symlink(src: &Path, dst: &Path) -> Result<(), String> {
             && let Ok(dst_parent_canon) = std::fs::canonicalize(dst_parent)
             && dst_parent_canon.starts_with(&src_canon)
         {
-            return Err("無法將資料夾複製到自身子目錄中".to_owned());
+            return Err(i18n::tr(
+                "Cannot copy a folder into its own subfolder",
+                "無法將資料夾複製到自身子目錄中",
+                "无法将文件夹复制到自身子目录中",
+                "フォルダを自身のサブフォルダにはコピーできません",
+            )
+            .to_owned());
         }
     }
-    std::fs::create_dir_all(dst)
-        .map_err(|e| format!("建立目標資料夾失敗 ({}): {e}", dst.display()))?;
+    std::fs::create_dir_all(dst).map_err(|e| {
+        format!(
+            "{} ({}): {e}",
+            i18n::tr(
+                "Failed to create target folder",
+                "建立目標資料夾失敗",
+                "创建目标文件夹失败",
+                "出力先フォルダの作成に失敗",
+            ),
+            dst.display()
+        )
+    })?;
 
-    let rd = std::fs::read_dir(src)
-        .map_err(|e| format!("讀取資料夾失敗 ({}): {e}", src.display()))?;
+    let rd = std::fs::read_dir(src).map_err(|e| {
+        format!(
+            "{} ({}): {e}",
+            i18n::tr(
+                "Failed to read folder",
+                "讀取資料夾失敗",
+                "读取文件夹失败",
+                "フォルダの読み込みに失敗",
+            ),
+            src.display()
+        )
+    })?;
     for entry in rd {
-        let entry = entry.map_err(|e| format!("讀取目錄項目失敗: {e}"))?;
+        let entry = entry.map_err(|e| {
+            format!(
+                "{}: {e}",
+                i18n::tr(
+                    "Failed to read directory entry",
+                    "讀取目錄項目失敗",
+                    "读取目录项目失败",
+                    "ディレクトリ項目の読み込みに失敗",
+                )
+            )
+        })?;
         let name_os = entry.file_name();
         let Some(name_str) = name_os.to_str() else {
             continue;
@@ -231,17 +343,29 @@ pub fn import_dropped_paths(
         let meta = match std::fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(_) => {
-                report
-                    .skipped
-                    .push(format!("{display_name} (找不到檔案或無法讀取)"));
+                report.skipped.push(format!(
+                    "{display_name} ({})",
+                    i18n::tr(
+                        "file not found or unreadable",
+                        "找不到檔案或無法讀取",
+                        "找不到文件或无法读取",
+                        "ファイルが見つからないか読込不可",
+                    )
+                ));
                 continue;
             }
         };
 
         if meta.file_type().is_symlink() {
-            report
-                .skipped
-                .push(format!("{display_name} (不支援符號連結)"));
+            report.skipped.push(format!(
+                "{display_name} ({})",
+                i18n::tr(
+                    "symlinks not supported",
+                    "不支援符號連結",
+                    "不支持符号链接",
+                    "シンボリックリンク非対応",
+                )
+            ));
             continue;
         }
 
@@ -268,17 +392,29 @@ pub fn import_dropped_paths(
                     }
                 }
             } else {
-                report
-                    .skipped
-                    .push(format!("{display_name} (未偵測到模型或動作檔)"));
+                report.skipped.push(format!(
+                    "{display_name} ({})",
+                    i18n::tr(
+                        "no model or animation files found",
+                        "未偵測到模型或動作檔",
+                        "未检测到模型或动作文件",
+                        "モデルまたは動作ファイルが見つかりません",
+                    )
+                ));
             }
             continue;
         }
 
         if !meta.is_file() {
-            report
-                .skipped
-                .push(format!("{display_name} (不支援的格式)"));
+            report.skipped.push(format!(
+                "{display_name} ({})",
+                i18n::tr(
+                    "unsupported format",
+                    "不支援的格式",
+                    "不支持的格式",
+                    "非対応の形式",
+                )
+            ));
             continue;
         }
 
@@ -318,13 +454,25 @@ pub fn import_dropped_paths(
             }
             "zip" | "rar" | "7z" => {
                 report.skipped.push(format!(
-                    "{display_name} (請先解壓縮後再拖入資料夾)"
+                    "{display_name} ({})",
+                    i18n::tr(
+                        "extract archive first, then drop the folder",
+                        "請先解壓縮後再拖入資料夾",
+                        "请先解压后再拖入文件夹",
+                        "先に解凍してからフォルダをドロップしてください",
+                    )
                 ));
             }
             _ => {
-                report
-                    .skipped
-                    .push(format!("{display_name} (不支援的格式)"));
+                report.skipped.push(format!(
+                    "{display_name} ({})",
+                    i18n::tr(
+                        "unsupported format",
+                        "不支援的格式",
+                        "不支持的格式",
+                        "非対応の形式",
+                    )
+                ));
             }
         }
     }
@@ -334,8 +482,18 @@ pub fn import_dropped_paths(
 
 /// Ensures `dir` exists and opens it in the platform's file explorer.
 pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("建立資料夾失敗 ({}): {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "{} ({}): {e}",
+            i18n::tr(
+                "Failed to create folder",
+                "建立資料夾失敗",
+                "创建文件夹失败",
+                "フォルダの作成に失敗",
+            ),
+            dir.display()
+        )
+    })?;
 
     #[cfg(target_os = "windows")]
     let mut cmd = {
@@ -358,15 +516,30 @@ pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
         c
     };
 
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("無法開啟檔案總管 ({}): {e}", dir.display()))
+    cmd.spawn().map(|_| ()).map_err(|e| {
+        format!(
+            "{} ({}): {e}",
+            i18n::tr(
+                "Failed to open file explorer",
+                "無法開啟檔案總管",
+                "无法打开文件管理器",
+                "ファイルマネージャーを開けません",
+            ),
+            dir.display()
+        )
+    })
 }
 
 /// Opens an `https://` URL in the user's default web browser without flashing a console window.
 pub fn open_url_in_browser(url: &str) -> Result<(), String> {
     if !url.starts_with("https://") {
-        return Err("僅支援開啟 https:// 網址".to_owned());
+        return Err(i18n::tr(
+            "Only https:// URLs are supported",
+            "僅支援開啟 https:// 網址",
+            "仅支持打开 https:// 网址",
+            "https:// URL のみ対応しています",
+        )
+        .to_owned());
     }
 
     #[cfg(target_os = "windows")]
@@ -390,9 +563,17 @@ pub fn open_url_in_browser(url: &str) -> Result<(), String> {
         c
     };
 
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("無法開啟瀏覽器 ({url}): {e}"))
+    cmd.spawn().map(|_| ()).map_err(|e| {
+        format!(
+            "{} ({url}): {e}",
+            i18n::tr(
+                "Failed to open browser",
+                "無法開啟瀏覽器",
+                "无法打开浏览器",
+                "ブラウザを開けません",
+            )
+        )
+    })
 }
 
 #[cfg(test)]
@@ -488,7 +669,12 @@ mod tests {
         assert_eq!(report.last_avatar_load_key.as_deref(), Some("furina_pack"));
         assert_eq!(report.anims_imported, vec!["cute_anims".to_owned()]);
         assert_eq!(report.skipped.len(), 1);
-        assert!(report.skipped[0].contains("未偵測到模型或動作檔"));
+        assert!(report.skipped[0].contains(i18n::tr(
+            "no model or animation files found",
+            "未偵測到模型或動作檔",
+            "未检测到模型或动作文件",
+            "モデルまたは動作ファイルが見つかりません",
+        )));
 
         assert!(avatar_dir.join("furina_pack").join("pack.json").is_file());
         assert!(
@@ -527,9 +713,27 @@ mod tests {
         assert!(report.avatars_imported.is_empty());
         assert!(report.anims_imported.is_empty());
         assert_eq!(report.skipped.len(), 2);
-        assert!(report.skipped[0].contains("請先解壓縮後再拖入資料夾"));
-        assert!(report.skipped[1].contains("不支援的格式"));
-        assert_eq!(report.summary_title(), "VRM 匯入略過");
+        assert!(report.skipped[0].contains(i18n::tr(
+            "extract archive first, then drop the folder",
+            "請先解壓縮後再拖入資料夾",
+            "请先解压后再拖入文件夹",
+            "先に解凍してからフォルダをドロップしてください",
+        )));
+        assert!(report.skipped[1].contains(i18n::tr(
+            "unsupported format",
+            "不支援的格式",
+            "不支持的格式",
+            "非対応の形式",
+        )));
+        assert_eq!(
+            report.summary_title(),
+            i18n::tr(
+                "VRM Import Skipped",
+                "VRM 匯入略過",
+                "VRM 导入跳过",
+                "VRM インポートをスキップ",
+            )
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
