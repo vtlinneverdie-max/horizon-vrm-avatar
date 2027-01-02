@@ -109,7 +109,10 @@
 - **社群角色包倉庫**：
   [horizon-vrm-packs](https://github.com/vtlinneverdie-max/horizon-vrm-packs) — 官方社群合法角色包、純設定補丁包與 `.vrma` 動作包索引庫。
 - **免費示範包授權與原作者標註**（不包含於 `.hmod` 本體內，僅於玩家主動點擊 `Y` 選單按鈕時下載）：
-  - **4 隻合法示範角色**：由 **pixiv Inc. / VRoid Studio**（CC0-1.0）與 **VRM Consortium**（VRM 1.0 Seed-san）提供之官方示範模型。
+  - **4 隻合法示範角色**：
+    - **Vita** 與 **HairSample Male** — **pixiv Inc. (VRoid Studio)**（`CC0-1.0`）
+    - **Seed-san** — **VirtualCast, Inc.**（`VRM Public License 1.0`）
+    - **VRM1 Constraint Twist Sample** — **pixiv Inc.**（`VRM Public License 1.0`）
   - **12 支 MIT 授權通用 `.vrma` 動作包（`vrm_starter_anims`）**：
     - **TK256**（[`tk256ailab/vrm-viewer`](https://github.com/tk256ailab/vrm-viewer)，MIT License）
     - **ZaberKo**（[`ZaberKo/vrm-studio`](https://github.com/ZaberKo/vrm-studio)，MIT License — `idle.vrma`）

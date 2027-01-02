@@ -109,7 +109,10 @@ This is a standalone Horizon Native Mod built with a pure Rust `std` dependency 
 - **Community Avatar Packs**:
   [horizon-vrm-packs](https://github.com/vtlinneverdie-max/horizon-vrm-packs) — Official community index for compliant avatar packs, config-only patches, and `.vrma` animation packs.
 - **Optional 1-Click Starter Pack Credits** *(not bundled inside `.hmod`; downloaded only when clicked in the `Y` menu)*:
-  - **4 Sample Avatars**: Official sample VRM models by **pixiv Inc. / VRoid Studio** (CC0-1.0) and **VRM Consortium** (VRM 1.0 Seed-san).
+  - **4 Sample Avatars**:
+    - **Vita** & **HairSample Male** — **pixiv Inc. (VRoid Studio)** (`CC0-1.0`)
+    - **Seed-san** — **VirtualCast, Inc.** (`VRM Public License 1.0`)
+    - **VRM1 Constraint Twist Sample** — **pixiv Inc.** (`VRM Public License 1.0`)
   - **12 General `.vrma` Animations (`vrm_starter_anims`, MIT License)**:
     - **TK256** ([`tk256ailab/vrm-viewer`](https://github.com/tk256ailab/vrm-viewer), MIT License)
     - **ZaberKo** ([`ZaberKo/vrm-studio`](https://github.com/ZaberKo/vrm-studio), MIT License — `idle.vrma`)
